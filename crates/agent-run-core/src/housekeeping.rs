@@ -6,7 +6,7 @@
 //! behind, plus a fixed set of other agent-run-owned disposable artifacts. It
 //! never sweeps by modification time alone: every candidate must be a
 //! recognized, named, currently effective-user-owned shape inside the
-//! configured home, and run trees additionally require the store to prove no
+//! configured home or a declared harness home. Run trees require the store to prove no
 //! retained row still owns or references them. Unknown names, foreign
 //! ownership, unreadable metadata and unrecognized categories are always
 //! retained (fail closed). Permanent configuration, accounts, credentials,
@@ -404,7 +404,7 @@ pub fn sweep_account_runtime(
             if proof.retains(id, &candidate) {
                 continue;
             }
-            remove_root(&runs, id, false, &mut pass, false);
+            remove_root(&runs, id, false, &mut pass, false, None);
         }
     }
     let more = pass.finish()?;
@@ -456,11 +456,39 @@ async fn sweep_inner<B: crate::runtime_storage::LayoutBackend>(
         ));
     }
     let mut proof = store.storage_protection()?;
-    let config = current_config(home, &root)
+    let (config, harness_homes) = current_config(home, &root)
         .ok_or_else(|| invalid("current configuration cannot prove filesystem retention safety"))?;
     collect_config_paths(&config, &mut proof);
+    for base in &harness_homes {
+        if let Some(path) = base.to_str() {
+            proof.protect_path(path);
+        }
+    }
     let mut pass = Pass::new(home, &root)?;
     run_directories(home, &root, now, &proof, store.reader(), &mut pass, shared);
+    let mut seen = BTreeSet::new();
+    default_runtime_directories(
+        home,
+        &root,
+        now,
+        &proof,
+        store.reader(),
+        &mut pass,
+        &mut seen,
+    );
+    for base in harness_homes {
+        if let Ok(dir) = fs::Dir::open_searchable(&base) {
+            sweep_runtime_runs(
+                &base,
+                &dir,
+                now,
+                &proof,
+                store.reader(),
+                &mut pass,
+                &mut seen,
+            );
+        }
+    }
     standalone_backups(home, &root, now, &proof, &mut pass);
     migration_snapshots(home, &root, now, &proof, &mut pass);
     config_profile_backups(home, &root, now, &config, &proof, &mut pass);
@@ -490,15 +518,22 @@ fn older_than(created: f64, now: f64, window: f64) -> bool {
     created.is_finite() && now - created > window
 }
 
-/// Reads and parses the current configuration through the no-follow home descriptor.
+/// Reads the current configuration and its expanded harness homes through the home descriptor.
 /// Absence, invalid TOML, or an oversized file gives no deletion proof.
-fn current_config(home: &Path, root: &fs::Dir) -> Option<toml::Value> {
+fn current_config(home: &Path, root: &fs::Dir) -> Option<(toml::Value, BTreeSet<PathBuf>)> {
     let bytes = root
         .optional(Path::new("config.toml"), 1024 * 1024)
         .ok()??;
     let text = std::str::from_utf8(&bytes).ok()?;
     let raw: toml::Value = toml::from_str(text).ok()?;
-    if ProviderConfig::parse(text, home).is_err() {
+    if let Ok(config) = ProviderConfig::parse(text, home) {
+        let homes = config
+            .harnesses
+            .into_values()
+            .map(|harness| harness.home)
+            .collect();
+        Some((raw, homes))
+    } else {
         // Match the schema-1 loader's retired runtime handling and validate
         // the same bytes before they can authorize filesystem deletion.
         let mut parsed = raw.clone();
@@ -511,8 +546,8 @@ fn current_config(home: &Path, root: &fs::Dir) -> Option<toml::Value> {
         let rewritten = toml::to_string(&parsed).ok()?;
         let mut legacy: Config = toml::from_str(&rewritten).ok()?;
         legacy.validate(home).ok()?;
+        Some((raw, BTreeSet::new()))
     }
-    Some(raw)
 }
 
 /// Adds absolute paths and file credential references from the parsed live configuration.
@@ -552,7 +587,7 @@ pub fn config_paths(home: &Path) -> Result<Vec<PathBuf>> {
         .map_err(|_| invalid("current configuration is not valid UTF-8"))?;
     let _raw: toml::Value = toml::from_str(text)
         .map_err(|_| invalid("current configuration cannot prove store safety"))?;
-    let config = current_config(home, &root)
+    let (config, _) = current_config(home, &root)
         .ok_or_else(|| invalid("current configuration cannot prove store safety"))?;
     let mut proof = agent_run_store::retention::StorageProtection::empty();
     collect_config_paths(&config, &mut proof);
@@ -588,7 +623,7 @@ fn count_retired(store: &Store, boundary: Option<f64>, id: &str, created: f64) -
         && matches!(store.run_admitted(id), Ok(false))
 }
 
-/// Removes orphan `agents/<id>` trees and pruned runtime run directories.
+/// Removes orphan `agents/<id>` trees.
 ///
 /// A tree qualifies only when its canonical id encodes a creation older than
 /// fourteen days, or when the pass can prove it count-retired: the snapshot's
@@ -650,12 +685,31 @@ fn run_directories(
             continue;
         };
         if collect_worker_temp(&agent, id, proof, store, pass) {
-            remove_root(&agents, id, false, pass, shared);
+            remove_root(&agents, id, false, pass, shared, None);
         }
     }
+}
+
+/// Discovers default runtime namespaces within the shared pass budget.
+fn default_runtime_directories(
+    home: &Path,
+    root: &fs::Dir,
+    now: f64,
+    proof: &StorageProtection,
+    store: &Store,
+    pass: &mut Pass,
+    seen: &mut BTreeSet<(u64, u64)>,
+) {
+    let Ok(identity) = root.entry(None) else {
+        return;
+    };
+    let device = identity.device;
     let Some(runtimes) = open_owned(root, "runtimes") else {
         return;
     };
+    if runtimes.check_worker_temp_mount(device).is_err() {
+        return;
+    }
     let Some(names) = pass.list(&runtimes, "runtimes") else {
         return;
     };
@@ -666,6 +720,9 @@ fn run_directories(
         let Some(runtime_dir) = open_owned(&runtimes, runtime) else {
             continue;
         };
+        if runtime_dir.check_worker_temp_mount(device).is_err() {
+            continue;
+        }
         let Some(bases) = pass.list(&runtime_dir, &format!("runtime:{runtime}")) else {
             continue;
         };
@@ -677,39 +734,66 @@ fn run_directories(
             let Some(base_dir) = open_owned(&runtime_dir, base) else {
                 continue;
             };
-            let Some(runs) = open_owned(&base_dir, "runs") else {
+            if base_dir.check_worker_temp_mount(device).is_err() {
                 continue;
-            };
-            let Some(names) = pass.list(&runs, &format!("runs:{runtime}/{base}")) else {
-                continue;
-            };
-            for name in names {
-                if pass.roots == 0 {
-                    return;
-                }
-                let Some(id) = name.to_str() else { continue };
-                let Some(created) = run_id_created(id) else {
-                    continue;
-                };
-                if !older_than(created, now, STORAGE_SECONDS)
-                    && !count_retired(store, boundary, id, created)
-                {
-                    continue;
-                }
-                if proof.retains(
-                    id,
-                    &home
-                        .join("runtimes")
-                        .join(runtime)
-                        .join(base)
-                        .join("runs")
-                        .join(id),
-                ) {
-                    continue;
-                }
-                remove_root(&runs, id, false, pass, false);
             }
+            let path = home.join("runtimes").join(runtime).join(base);
+            sweep_runtime_runs(&path, &base_dir, now, proof, store, pass, seen);
         }
+    }
+}
+
+/// Reclaims direct run children once per namespace, using fresh admission evidence.
+fn sweep_runtime_runs(
+    base_path: &Path,
+    base: &fs::Dir,
+    now: f64,
+    proof: &StorageProtection,
+    store: &Store,
+    pass: &mut Pass,
+    seen: &mut BTreeSet<(u64, u64)>,
+) {
+    if pass.roots == 0 || pass.unlinks == 0 {
+        return;
+    }
+    let Ok(identity) = base.entry(None) else {
+        return;
+    };
+    if identity.uid != euid() || base.check_worker_temp_mount(identity.device).is_err() {
+        return;
+    }
+    let Some(runs) = open_owned(base, "runs") else {
+        return;
+    };
+    let Ok(entry) = runs.entry(None) else {
+        return;
+    };
+    if runs.check_worker_temp_mount(identity.device).is_err()
+        || !seen.insert((entry.device, entry.inode))
+    {
+        return;
+    }
+    let key = format!("runtime-runs:{}:{}", entry.device, entry.inode);
+    let Some(names) = pass.list(&runs, &key) else {
+        return;
+    };
+    let path = base_path.join("runs");
+    for name in names {
+        let Some(id) = name.to_str() else { continue };
+        let Some(created) = run_id_created(id) else {
+            continue;
+        };
+        if !older_than(created, now, STORAGE_SECONDS)
+            && !proof
+                .count_boundary()
+                .is_some_and(|boundary| created < boundary)
+        {
+            continue;
+        }
+        if proof.retains(id, &path.join(id)) || !matches!(store.run_admitted(id), Ok(false)) {
+            continue;
+        }
+        remove_root(&runs, id, false, pass, false, Some(entry.device));
     }
 }
 
@@ -781,7 +865,14 @@ fn collect_worker_temp(
                 &leaf,
                 parent.entry(None).map_or(u64::MAX, |entry| entry.device),
             ) || leaf.restore_owner_access().is_err()
-                || !drain(&leaf, false, 0, pass, false, Some(entry.device))
+                || !drain(
+                    &leaf,
+                    false,
+                    0,
+                    pass,
+                    false,
+                    DrainBoundary::WorkerTemp(entry.device),
+                )
                 || !parent.entry(Some(name)).is_ok_and(|current| {
                     record.matches(&current)
                         && (current.device, current.inode) == (entry.device, entry.inode)
@@ -905,7 +996,7 @@ fn standalone_backups(
         if proof.retains("", &home.join("standalone/backups").join(name)) {
             continue;
         }
-        remove_root(&backups, name, false, pass, false);
+        remove_root(&backups, name, false, pass, false, None);
     }
 }
 
@@ -974,7 +1065,7 @@ fn migration_snapshots(
                                 complete.kind == fs::EntryType::File && complete.uid == euid()
                             }))
                 {
-                    remove_root(&migrations, marker, true, pass, false);
+                    remove_root(&migrations, marker, true, pass, false, None);
                 }
             }
             // The snapshot is already gone; finish by removing its marker.
@@ -1149,7 +1240,8 @@ fn remove_owned_file(dir: &fs::Dir, name: &str, now: f64, window: f64, pass: &mu
 ///
 /// The root's identity is re-verified on the opened descriptor; every entry is
 /// then unlinked through no-follow parent descriptors with a fresh ownership
-/// check, recursing only into owned real directories. Special entries (FIFOs,
+/// check, recursing only into owned real directories. A supplied device also
+/// limits the traversal to the original mount. Special entries (FIFOs,
 /// devices, sockets) inside a tree are left in place, so a tree holding one
 /// stays recognizable but harmless. When the unlink budget runs out the tree
 /// remains partially removed and eligible again on the next pass, because
@@ -1160,6 +1252,7 @@ fn remove_root(
     preserve_complete: bool,
     pass: &mut Pass,
     shared: bool,
+    device: Option<u64>,
 ) {
     if pass.roots == 0 || pass.unlinks == 0 {
         return;
@@ -1176,13 +1269,17 @@ fn remove_root(
         Ok(current) if current.device == entry.device && current.inode == entry.inode => {}
         _ => return,
     }
+    if device.is_some_and(|device| dir.check_worker_temp_mount(device).is_err()) {
+        return;
+    }
     pass.roots -= 1;
     // Owner-read-only snapshot directories need write permission to unlink
     // their contents; this fchmod can only ever affect this owned descriptor.
     if !shared && dir.permit_owner_write().is_err() {
         return;
     }
-    if !drain(&dir, preserve_complete, 0, pass, shared, None) {
+    let boundary = device.map_or(DrainBoundary::Unrestricted, DrainBoundary::Runtime);
+    if !drain(&dir, preserve_complete, 0, pass, shared, boundary) {
         return;
     }
     match parent.entry(Some(rel)) {
@@ -1218,16 +1315,35 @@ fn warn_worker_temp_mount() {
     }
 }
 
+/// Mount and permission policy for recursively draining a tree.
+#[derive(Clone, Copy)]
+enum DrainBoundary {
+    Unrestricted,
+    Runtime(u64),
+    WorkerTemp(u64),
+}
+
+impl DrainBoundary {
+    /// Returns the device that bounds this tree, if one is required.
+    fn device(self) -> Option<u64> {
+        match self {
+            Self::Unrestricted => None,
+            Self::Runtime(device) | Self::WorkerTemp(device) => Some(device),
+        }
+    }
+}
+
 /// Unlinks every entry of `dir` under the pass budget; true when it became empty.
-/// Worker temp leaves also allow special entries and stay on their original device.
+/// A device boundary forbids crossing mounts. Worker temp leaves also allow special entries.
 fn drain(
     dir: &fs::Dir,
     preserve_complete: bool,
     depth: usize,
     pass: &mut Pass,
     shared: bool,
-    worker_temp_device: Option<u64>,
+    boundary: DrainBoundary,
 ) -> bool {
+    let worker_temp = matches!(boundary, DrainBoundary::WorkerTemp(_));
     if depth >= 32 || Instant::now() >= pass.deadline {
         pass.failed = true;
         return false;
@@ -1248,8 +1364,13 @@ fn drain(
         let Ok(entry) = dir.entry(Some(&rel)) else {
             return false;
         };
-        if worker_temp_device.is_some_and(|device| entry.device != device) {
-            warn_worker_temp_mount();
+        if boundary
+            .device()
+            .is_some_and(|device| entry.device != device)
+        {
+            if worker_temp {
+                warn_worker_temp_mount();
+            }
             return false;
         }
         if entry.uid != euid()
@@ -1258,7 +1379,7 @@ fn drain(
             return false;
         }
         match entry.kind {
-            fs::EntryType::Special if worker_temp_device.is_none() => empty = false,
+            fs::EntryType::Special if !worker_temp => empty = false,
             fs::EntryType::File | fs::EntryType::Symlink | fs::EntryType::Special => {
                 if pass.unlinks == 0 {
                     return false;
@@ -1280,13 +1401,13 @@ fn drain(
                 if pass.unlinks == 0 {
                     return false;
                 }
-                let child = if let Some(device) = worker_temp_device {
+                let child = if let DrainBoundary::WorkerTemp(device) = boundary {
                     dir.open_worker_temp_for_retention(&rel, &entry, device)
                 } else {
                     dir.subdir(&rel)
                 };
                 let Ok(child) = child else {
-                    if worker_temp_device.is_some() {
+                    if worker_temp {
                         warn_worker_temp_mount();
                     }
                     return false;
@@ -1296,8 +1417,13 @@ fn drain(
                         if current.device == entry.device && current.inode == entry.inode => {}
                     _ => return false,
                 }
+                if let DrainBoundary::Runtime(device) = boundary
+                    && child.check_worker_temp_mount(device).is_err()
+                {
+                    return false;
+                }
                 // Nested owner-read-only directories relax the same narrow way.
-                let restored = if worker_temp_device.is_some() {
+                let restored = if worker_temp {
                     child.restore_owner_access()
                 } else if !shared {
                     child.permit_owner_write()
@@ -1307,7 +1433,7 @@ fn drain(
                 if restored.is_err() {
                     return false;
                 }
-                if !drain(&child, false, depth + 1, pass, shared, worker_temp_device) {
+                if !drain(&child, false, depth + 1, pass, shared, boundary) {
                     empty = false;
                     continue;
                 }
@@ -1622,7 +1748,14 @@ mod tests {
         );
         assert_eq!(child.entry(None).unwrap().mode & 0o777, 0);
         let mut pass = Pass::new(home.path(), &leaf).unwrap();
-        assert!(drain(&leaf, false, 0, &mut pass, false, Some(device)));
+        assert!(drain(
+            &leaf,
+            false,
+            0,
+            &mut pass,
+            false,
+            DrainBoundary::WorkerTemp(device)
+        ));
         assert_eq!(child.entry(None).unwrap().mode & 0o777, 0o700);
         assert!(!home.path().join("nested").exists());
     }

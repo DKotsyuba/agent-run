@@ -12,6 +12,11 @@ All notable changes are documented here. Versions follow Semantic Versioning.
   the producer grant advertises it. Older Bridge daemons and grants without
   urgent publishing receive ordinary messages.
 
+### Fixed
+
+- History retention reclaims expired, unreferenced run directories under
+  configured harness homes outside the default runtime layout.
+
 ## 0.36.5
 
 ### Fixed
