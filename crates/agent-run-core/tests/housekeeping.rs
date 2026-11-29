@@ -150,6 +150,60 @@ fn configured_harness_homes_reclaim_only_eligible_runs() {
     assert!(target.join(orphan).join("data").is_file());
 }
 
+/// A depth refusal stays local to its run while later harnesses still drain.
+#[test]
+fn configured_harness_depth_refusal_does_not_fail_sweep() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let home = common::Home::new();
+    let external = tempfile::Builder::new().prefix("gc").tempdir().unwrap();
+    let base = external.path().canonicalize().unwrap();
+    let claude = base.join("claude");
+    let codex = base.join("codex");
+    let id = "ag-20260101-000000-0000000001";
+    let blocked = claude.join("runs").join(id);
+    let healthy = codex.join("runs/ag-20260101-000000-0000000002");
+    let cache = blocked.join(".cache");
+    let deep = (0..31).fold(cache.clone(), |path, _| path.join("d"));
+    fs::private_dir(&deep).unwrap();
+    std::fs::write(deep.join("state"), "fixture").unwrap();
+    std::fs::write(blocked.join(".agent-run-snapshots.json"), "{}").unwrap();
+    let fifo = CString::new(cache.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the path is NUL-free and confined to the disposable fixture.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let socket = base.join("s");
+    drop(UnixListener::bind(&socket).unwrap());
+    std::fs::rename(socket, cache.join("socket")).unwrap();
+    let sentinel = base.join("sentinel");
+    std::fs::write(&sentinel, "keep").unwrap();
+    symlink(&sentinel, cache.join("symlink")).unwrap();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+    fs::private_dir(&healthy).unwrap();
+    std::fs::write(healthy.join("state"), "fixture").unwrap();
+    let config = format!(
+        "schema_version = 2\n[harnesses.claude-code]\nbinary = '/bin/true'\nhome = '{}'\n\
+         [harnesses.codex]\nbinary = '/bin/true'\nhome = '{}'\n\
+         [providers.fixture]\nharness = 'codex'\nconnection = {{kind = 'native'}}\n\
+         auth_family = 'openai'\nlimits_source = 'none'\n\
+         models = [{{id = 'fixture'}}]\nbindings = [{{label = 'fixture', account = 'fixture'}}]\n",
+        claude.display(),
+        codex.display(),
+    );
+    agent_run_config::provider_config::ProviderConfig::parse(&config, &home.path).unwrap();
+    std::fs::write(home.path.join("config.toml"), config).unwrap();
+
+    let mut store = home.store();
+    sweep(&home.path, NOW, &mut store).unwrap();
+    assert!(!healthy.exists());
+    assert!(deep.join("state").is_file());
+    assert!(cache.join("fifo").exists());
+    assert!(cache.join("socket").exists());
+    assert!(!cache.join("symlink").is_symlink());
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "keep");
+    // A permanent refusal alone does not request another immediate sweep.
+    assert_eq!(sweep(&home.path, NOW, &mut store).unwrap(), 0);
+}
+
 /// Inserts one terminal row that is its own logical session, admitted at
 /// `created` and finished one second later, so count-retirement proofs and
 /// database retention both see a chosen session boundary.

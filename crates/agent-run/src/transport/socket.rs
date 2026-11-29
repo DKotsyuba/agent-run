@@ -628,7 +628,7 @@ impl MaintenanceSchedules {
 /// [`agent_run_store::retention::sqlite_codes`]: SQLite messages, SQL text,
 /// paths and payloads are never printed because they can echo configuration
 /// or transcript content. Writer contention (busy, locked or interrupted) is
-/// reported as a deferral; every other failure keeps its stable public kind.
+/// reported as a deferral. Filesystem failures can also report allowlisted reasons.
 fn maintenance_diagnostic(operation: &str, stage: &str, error: &Error) {
     match crate::state::retention::sqlite_codes(error) {
         Some(codes) => {
@@ -647,9 +647,34 @@ fn maintenance_diagnostic(operation: &str, stage: &str, error: &Error) {
             );
         }
         None => eprintln!(
-            "{operation} maintenance failed: stage={stage} error={}",
-            error.public().kind
+            "{operation} maintenance failed: stage={stage} error={}{}",
+            error.public().kind,
+            if operation == "filesystem" {
+                filesystem_maintenance_detail(error)
+            } else {
+                ""
+            }
         ),
+    }
+}
+
+/// Reports only known, path-free filesystem and protection-snapshot failures.
+fn filesystem_maintenance_detail(error: &Error) -> &'static str {
+    let Error::Validation(message) = error else {
+        return "";
+    };
+    match message.as_str() {
+        "filesystem retention round exceeds bound" => " reason=scan_round_limit",
+        "filesystem retention scan incomplete" => " reason=namespace_scan_failed",
+        "current configuration cannot prove filesystem retention safety" => {
+            " reason=config_unverified"
+        }
+        "filesystem retention requires an owned home directory" => " reason=home_owner",
+        "filesystem retention requires a finite Unix time" => " reason=invalid_clock",
+        "invalid storage protection metadata" => " reason=invalid_protection_metadata",
+        "storage protection evidence exceeds bound" => " reason=protection_limit",
+        "storage protection deadline exceeded" => " reason=protection_deadline",
+        _ => "",
     }
 }
 
@@ -3474,6 +3499,21 @@ async fn client_with_wait_deadlines(
 
 #[cfg(test)]
 mod tests {
+    /// Maintenance can report known categories without echoing arbitrary validation text.
+    #[test]
+    fn filesystem_maintenance_details_are_allowlisted() {
+        assert_eq!(
+            filesystem_maintenance_detail(&Error::Validation(
+                "filesystem retention round exceeds bound".into()
+            )),
+            " reason=scan_round_limit"
+        );
+        assert_eq!(
+            filesystem_maintenance_detail(&Error::Validation("private fixture data".into())),
+            ""
+        );
+    }
+
     /// A pending Unix socket connection must not outlive the broker probe budget.
     #[tokio::test]
     async fn broker_socket_probe_times_out() {
