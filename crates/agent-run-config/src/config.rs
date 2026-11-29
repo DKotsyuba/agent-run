@@ -80,7 +80,8 @@ pub struct Config {
 }
 
 /// Projects verified historical configuration to current execution and Bridge-only policy.
-/// Retired execution/warning keys and the obsolete queue executable are discarded.
+/// Retired execution/warning keys, the obsolete queue executable, and a stored
+/// default notice TTL are omitted from the projection.
 /// The caller verifies the original snapshot before projection;
 /// unknown fields remain available for strict decoding to reject. No bytes,
 /// paths, grants or credentials are rewritten, and no live config is accepted
@@ -104,6 +105,13 @@ pub fn historical_config(mut document: serde_json::Value) -> serde_json::Value {
         .and_then(serde_json::Value::as_object_mut)
     {
         delivery.remove("codex_queue_bin");
+        if delivery
+            .get("notice_ttl_seconds")
+            .and_then(serde_json::Value::as_u64)
+            == Some(u64::from(DEFAULT_NOTICE_TTL_SECONDS))
+        {
+            delivery.remove("notice_ttl_seconds");
+        }
     }
     document
 }
@@ -163,6 +171,13 @@ pub struct QuotaEndpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_service_uid: Option<u32>,
 }
+const DEFAULT_NOTICE_TTL_SECONDS: u32 = 7 * 24 * 60 * 60;
+
+/// Omits the implicit lifetime so older normalized configurations retain their bytes.
+fn is_default_notice_ttl(value: &u32) -> bool {
+    *value == DEFAULT_NOTICE_TTL_SECONDS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 /// Bridge publication retry policy and optional deployment configuration; credentials stay outside TOML.
@@ -173,6 +188,9 @@ pub struct Delivery {
     pub retry_cap_seconds: f64,
     /// Budgeted publication attempts; zero is unlimited and unconfigured holds do not count.
     pub max_attempts: u32,
+    /// Bridge lifetime in seconds for completion and worker-report notices; zero disables expiry.
+    #[serde(skip_serializing_if = "is_default_notice_ttl")]
+    pub notice_ttl_seconds: u32,
     /// Bridge deployment; absent configuration retains new notices with bridge_unconfigured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeDelivery>,
@@ -184,6 +202,7 @@ impl Default for Delivery {
             retry_base_seconds: 2.,
             retry_cap_seconds: 60.,
             max_attempts: 0,
+            notice_ttl_seconds: DEFAULT_NOTICE_TTL_SECONDS,
             bridge: None,
         }
     }

@@ -459,6 +459,15 @@ async fn check_bridge_lost_ack(question: bool, supports_urgent: bool) {
     let frozen = frozen_intent();
     let intent: agent_run_domain::bridge::BridgeIntent = serde_json::from_str(&frozen).unwrap();
     assert_eq!(intent.urgent, expected_urgent);
+    assert!(intent.expires_at_ms.is_some());
+    {
+        let publications = publications.lock().unwrap();
+        assert_eq!(publications[0].1.expires_at_ms, intent.expires_at_ms);
+        assert_eq!(
+            publication_intent_fingerprint(&publications[0].1).unwrap(),
+            intent.intent_hash
+        );
+    }
     if question {
         assert!(intent.message.contains("Which branch?"));
     } else {
@@ -510,7 +519,9 @@ async fn check_bridge_lost_ack(question: bool, supports_urgent: bool) {
     std::fs::write(&token, "synthetic-rotated-same-publisher-credential").unwrap();
     std::fs::write(
         home.path.join("config.toml"),
-        configured.replace("codex-main", "changed-store"),
+        configured
+            .replace("codex-main", "changed-store")
+            .replace("[delivery]", "[delivery]\nnotice_ttl_seconds = 0"),
     )
     .unwrap();
     make_due(&home.path, "ntf_bridge");

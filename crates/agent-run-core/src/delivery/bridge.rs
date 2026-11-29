@@ -15,7 +15,7 @@ pub(super) fn requests_urgency(payload: &NoticePayload) -> bool {
     matches!(payload, NoticePayload::Worker(report) if report.kind == WorkerMessageKind::Question)
 }
 
-/// Freeze the notice and the existing binding's explicitly mapped
+/// Freeze the notice, its expiry, and the existing binding's explicitly mapped
 /// destination. Unknown transports/namespaces or invalid content refuse before socket I/O;
 /// the protected credential file is read to freeze its deployment association.
 pub(super) fn intent(
@@ -74,6 +74,9 @@ pub(super) fn intent(
         )
     };
     let identity = agent_run_platform::fs::sha256(claim.delivery_id.as_bytes());
+    let ttl = u64::from(claim.policy.notice_ttl_seconds);
+    let expires_at_ms = (ttl != 0 && !matches!(claim.payload, NoticePayload::Restart(_)))
+        .then(|| (agent_run_domain::domain::now() * 1_000.) as u64 + ttl * 1_000);
     let mut intent = BridgeIntent {
         owner,
         request_id: format!("ar-publish-{identity}"),
@@ -81,6 +84,7 @@ pub(super) fn intent(
         address,
         kind: kind.into(),
         message,
+        expires_at_ms,
         urgent: false,
         predecessor: None,
         intent_hash: String::new(),
@@ -93,7 +97,7 @@ pub(super) fn intent(
 }
 
 /// Convert a frozen intention to the sole supported publication policy.
-/// Message/KeepAll with any ordering metadata already frozen by an older build.
+/// Message/KeepAll with the frozen expiry and any legacy ordering metadata.
 fn params(intent: &BridgeIntent) -> std::result::Result<PublishParams, ClientError> {
     let mut metadata = Metadata::default();
     if let Some(predecessor) = &intent.predecessor {
@@ -109,7 +113,7 @@ fn params(intent: &BridgeIntent) -> std::result::Result<PublishParams, ClientErr
         mode: Mode::Message,
         policy: Policy::KeepAll,
         metadata,
-        expires_at_ms: None,
+        expires_at_ms: intent.expires_at_ms,
         delivery_scope_key: None,
         urgent: intent.urgent,
     })
@@ -465,7 +469,7 @@ mod tests {
                 codex: Some("codex-pluto".into()),
             },
         );
-        for (payload, kind, marker) in [
+        for (payload, kind, marker, expires) in [
             (
                 NoticePayload::Completion(super::super::Notice::legacy(
                     "ntf_done",
@@ -474,6 +478,7 @@ mod tests {
                 )),
                 "agent-run.completion",
                 "agent-run/completion",
+                true,
             ),
             (
                 NoticePayload::Worker(WorkerNotice {
@@ -487,6 +492,13 @@ mod tests {
                 }),
                 "agent-run.worker-report",
                 "agent-run/worker-message",
+                true,
+            ),
+            (
+                NoticePayload::Restart("restart scheduled".into()),
+                "agent-run.maintenance",
+                "restart scheduled",
+                false,
             ),
         ] {
             let mut claim = Claim {
@@ -502,7 +514,42 @@ mod tests {
                 bridge_unknown: false,
                 restart_before: None,
             };
+            let now_ms = || (agent_run_domain::domain::now() * 1_000.) as u64;
+            let before = now_ms();
             let frozen = intent(&claim, &config, None).unwrap();
+            let original = params(&frozen).unwrap();
+            let ttl_ms = 7 * 24 * 60 * 60 * 1_000;
+            if expires {
+                assert!(
+                    (before + ttl_ms..=now_ms() + ttl_ms)
+                        .contains(&original.expires_at_ms.unwrap())
+                );
+            } else {
+                assert_eq!(original.expires_at_ms, None);
+            }
+
+            claim.policy = toml::from_str("notice_ttl_seconds = 0").unwrap();
+            let disabled = intent(&claim, &config, None).unwrap();
+            assert_eq!(params(&disabled).unwrap().expires_at_ms, None);
+            let historical = serde_json::to_value(&disabled).unwrap();
+            assert!(historical.get("expires_at_ms").is_none());
+            let restored: BridgeIntent = serde_json::from_value(historical).unwrap();
+            assert_eq!(
+                restored.intent_hash,
+                publication_intent_fingerprint(&params(&restored).unwrap()).unwrap()
+            );
+
+            let restored: BridgeIntent =
+                serde_json::from_slice(&serde_json::to_vec(&frozen).unwrap()).unwrap();
+            let replay = params(&restored).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&replay).unwrap(),
+                serde_json::to_vec(&original).unwrap()
+            );
+            assert_eq!(
+                publication_intent_fingerprint(&replay).unwrap(),
+                frozen.intent_hash
+            );
             assert_eq!(frozen.kind, kind);
             assert!(frozen.message.contains(marker));
             assert_eq!(

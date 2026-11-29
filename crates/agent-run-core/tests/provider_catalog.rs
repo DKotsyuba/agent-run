@@ -180,6 +180,7 @@ impl agent_run_core::system_launch::SystemLauncher for RoutedFixture {
 }
 
 /// A created execution freezes its route; replay and a changed launcher never start it twice.
+/// A 0.36.6 snapshot also reaches resume preflight without changing its sealed bytes.
 #[tokio::test]
 async fn system_route_is_frozen_and_handoff_never_falls_back() {
     use agent_run_core::system_launch::SystemRoute;
@@ -248,11 +249,59 @@ async fn system_route_is_frozen_and_handoff_never_falls_back() {
         let mut changed = launcher.route.lock().unwrap();
         changed.fingerprint = "b".repeat(64).parse().unwrap();
     }
+    // Use the serialized Delivery shape from 0.36.6 in the stored provider identity.
+    let mut historical_row = row.clone();
+    let identity = historical_row.identity.as_mut().unwrap();
+    identity["provider_config"]["delivery"] = json!({
+        "retry_base_seconds": 2.0,
+        "retry_cap_seconds": 60.0,
+        "max_attempts": 0,
+    });
+    let config = identity["provider_config"].clone();
+    let snapshot =
+        agent_run_config::provider_config::ProviderConfig::snapshot_document(&config).unwrap();
+    identity["provider_config_snapshot"] = snapshot.clone();
+    let historical =
+        agent_run_core::service::ProviderLaunchIdentity::read(&historical_row).unwrap();
+    assert_eq!(historical.provider_config_snapshot, snapshot);
+    assert_eq!(
+        historical.provider_config.delivery.notice_ttl_seconds,
+        604_800
+    );
+    assert_eq!(
+        agent_run_domain::canonical::dumps(
+            &serde_json::to_value(historical.provider_config).unwrap(),
+            true
+        ),
+        agent_run_domain::canonical::dumps(&config, true)
+    );
     let error = service
-        .admit_provider_resume(&row, "next".into(), None, None, None)
+        .admit_provider_resume(&historical_row, "next".into(), None, None, None)
         .await
         .unwrap_err();
     assert!(matches!(error, agent_run_domain::Error::ExecutionChanged));
+    // Early 0.36.7 snapshots sealed the explicit default. Preserve overrides as written.
+    for ttl in [604_800, 0, 3_600] {
+        let identity = historical_row.identity.as_mut().unwrap();
+        identity["provider_config"]["delivery"]["notice_ttl_seconds"] = json!(ttl);
+        let stored_snapshot = agent_run_config::provider_config::ProviderConfig::snapshot_document(
+            &identity["provider_config"],
+        )
+        .unwrap();
+        identity["provider_config_snapshot"] = stored_snapshot.clone();
+        let restored =
+            agent_run_core::service::ProviderLaunchIdentity::read(&historical_row).unwrap();
+        assert_eq!(restored.provider_config.delivery.notice_ttl_seconds, ttl);
+        assert_eq!(
+            restored.provider_config_snapshot,
+            if ttl == 604_800 {
+                &snapshot
+            } else {
+                &stored_snapshot
+            }
+            .clone()
+        );
+    }
     let local = Service::new(root).with_writer(writer.broker());
     let error = local
         .admit_provider_resume(&row, "next".into(), None, None, None)
