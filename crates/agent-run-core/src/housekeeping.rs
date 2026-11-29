@@ -125,7 +125,7 @@ struct Pass {
     scans: usize,
     /// A live scan has more entries, so broker maintenance should retry soon.
     pending: bool,
-    /// A directory read or safety limit failed; the pass cannot claim success.
+    /// A namespace scan failed; the pass needs the broker's error retry.
     failed: bool,
     /// Home path and inode prefix that prevents cross-home cursor reuse.
     home_key: String,
@@ -180,37 +180,38 @@ impl Pass {
         })
     }
 
-    /// Scans one finite batch, advancing a live DIR even when entries are retained.
+    /// Scans a namespace, preserving pass-level failure for unreadable listings.
     fn list(&mut self, dir: &fs::Dir, key: &str) -> Option<Vec<OsString>> {
-        let full_key = format!("{}:{key}", self.home_key);
-        if Instant::now() >= self.deadline {
-            self.pending = true;
-            scans()
-                .lock()
-                .expect("scan lock is not poisoned")
-                .needed
-                .insert(full_key);
-            return None;
+        match self.scan_batch(dir, key) {
+            Ok(names) => names,
+            Err(_) => {
+                self.failed = true;
+                None
+            }
         }
-        if self.scans == 0 {
+    }
+
+    /// Advances a live stream; budget exhaustion defers, while scan errors are local.
+    fn scan_batch(
+        &mut self,
+        dir: &fs::Dir,
+        key: &str,
+    ) -> std::result::Result<Option<Vec<OsString>>, &'static str> {
+        let full_key = format!("{}:{key}", self.home_key);
+        if Instant::now() >= self.deadline || self.scans == 0 {
             self.pending = true;
             scans()
                 .lock()
                 .expect("scan lock is not poisoned")
                 .needed
                 .insert(full_key);
-            return None;
+            return Ok(None);
         }
         // Match the tree-root budget so an undeletable first batch cannot
         // consume every removal slot and reset the scan cursor at EOF.
         let limit = self.scans.min(TREE_ROOTS_PER_PASS);
-        let identity = match dir.entry(None) {
-            Ok(entry) => (entry.device, entry.inode),
-            Err(_) => {
-                self.failed = true;
-                return None;
-            }
-        };
+        let entry = dir.entry(None).map_err(|_| "directory_stat_failed")?;
+        let identity = (entry.device, entry.inode);
         let mut registry = scans().lock().expect("scan lock is not poisoned");
         if registry
             .active
@@ -242,8 +243,8 @@ impl Pass {
             let scan = match dir.scan() {
                 Ok(scan) => scan,
                 Err(_) => {
-                    self.failed = true;
-                    return None;
+                    registry.needed.remove(&full_key);
+                    return Err("directory_open_failed");
                 }
             };
             registry.active.insert(
@@ -269,11 +270,12 @@ impl Pass {
                     registry.needed.insert(full_key.clone());
                     self.pending = true;
                 }
-                Some(names)
+                Ok(Some(names))
             }
             Err(_) => {
-                self.failed = true;
-                None
+                registry.active.remove(&full_key);
+                registry.needed.remove(&full_key);
+                Err("directory_read_failed")
             }
         }
     }
@@ -296,7 +298,7 @@ impl Pass {
         registry.needed.remove(&key);
     }
 
-    /// Completes the round once every discovered namespace reached EOF.
+    /// Completes the round after EOF, or errors on a namespace failure or registry overflow.
     fn finish(&self) -> Result<bool> {
         let prefix = format!("{}:", self.home_key);
         let mut registry = scans().lock().expect("scan lock is not poisoned");
@@ -682,6 +684,7 @@ fn run_directories(
             continue;
         }
         let Some(agent) = open_owned(&agents, id) else {
+            warn_run_retention(id, "root_open_or_owner");
             continue;
         };
         if collect_worker_temp(&agent, id, proof, store, pass) {
@@ -861,23 +864,34 @@ fn collect_worker_temp(
                 return false;
             };
             pass.roots -= 1;
-            if !worker_temp_mount_ok(
+            let device = parent.entry(None).map_or(u64::MAX, |entry| entry.device);
+            if leaf.check_worker_temp_mount(device).is_err() {
+                warn_run_retention(id, "worker_temp_mount_boundary");
+                return false;
+            }
+            if leaf.restore_owner_access().is_err() {
+                warn_run_retention(id, "worker_temp_permissions");
+                return false;
+            }
+            match drain(
                 &leaf,
-                parent.entry(None).map_or(u64::MAX, |entry| entry.device),
-            ) || leaf.restore_owner_access().is_err()
-                || !drain(
-                    &leaf,
-                    false,
-                    0,
-                    pass,
-                    false,
-                    DrainBoundary::WorkerTemp(entry.device),
-                )
-                || !parent.entry(Some(name)).is_ok_and(|current| {
-                    record.matches(&current)
-                        && (current.device, current.inode) == (entry.device, entry.inode)
-                })
-                || parent.remove_directory(name).is_err()
+                false,
+                0,
+                pass,
+                false,
+                DrainBoundary::WorkerTemp(entry.device),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(reason) => {
+                    warn_run_retention(id, reason);
+                    return false;
+                }
+            }
+            if !parent.entry(Some(name)).is_ok_and(|current| {
+                record.matches(&current)
+                    && (current.device, current.inode) == (entry.device, entry.inode)
+            }) || parent.remove_directory(name).is_err()
             {
                 return false;
             }
@@ -886,7 +900,7 @@ fn collect_worker_temp(
         }
         Ok(None) => {}
         Err(_) => {
-            warn_worker_temp_mount();
+            warn_run_retention(id, "worker_temp_identity_or_access");
             return false;
         }
     }
@@ -1254,63 +1268,70 @@ fn remove_root(
     shared: bool,
     device: Option<u64>,
 ) {
+    if let Err(reason) = try_remove_root(parent, name, preserve_complete, pass, shared, device) {
+        warn_run_retention(name, reason);
+    }
+}
+
+/// Attempts a single eligible root and returns only static refusal categories.
+fn try_remove_root(
+    parent: &fs::Dir,
+    name: &str,
+    preserve_complete: bool,
+    pass: &mut Pass,
+    shared: bool,
+    device: Option<u64>,
+) -> std::result::Result<(), &'static str> {
     if pass.roots == 0 || pass.unlinks == 0 {
-        return;
+        return Ok(());
     }
     let rel = Path::new(name);
-    let Ok(entry) = parent.entry(Some(rel)) else {
-        return;
-    };
+    let entry = parent.entry(Some(rel)).map_err(|_| "root_stat_failed")?;
     if entry.kind != fs::EntryType::Directory || entry.uid != euid() {
-        return;
+        return Err("root_type_or_owner");
     }
-    let Ok(dir) = parent.subdir(rel) else { return };
+    let dir = parent.subdir(rel).map_err(|_| "root_open_failed")?;
     match dir.entry(None) {
         Ok(current) if current.device == entry.device && current.inode == entry.inode => {}
-        _ => return,
+        _ => return Err("root_identity_changed"),
     }
     if device.is_some_and(|device| dir.check_worker_temp_mount(device).is_err()) {
-        return;
+        return Err("mount_boundary");
     }
     pass.roots -= 1;
     // Owner-read-only snapshot directories need write permission to unlink
     // their contents; this fchmod can only ever affect this owned descriptor.
     if !shared && dir.permit_owner_write().is_err() {
-        return;
+        return Err("root_permissions");
     }
     let boundary = device.map_or(DrainBoundary::Unrestricted, DrainBoundary::Runtime);
-    if !drain(&dir, preserve_complete, 0, pass, shared, boundary) {
-        return;
+    if !drain(&dir, preserve_complete, 0, pass, shared, boundary)? {
+        return Ok(());
     }
-    match parent.entry(Some(rel)) {
-        Ok(current)
-            if current.device == entry.device
-                && current.inode == entry.inode
-                && current.kind == fs::EntryType::Directory
-                && parent.remove_directory(rel).is_ok() =>
-        {
-            pass.removed += 1;
-            pass.forget_tree(entry.device, entry.inode);
-        }
-        _ => {}
+    if !parent.entry(Some(rel)).is_ok_and(|current| {
+        current.device == entry.device
+            && current.inode == entry.inode
+            && current.uid == entry.uid
+            && current.kind == fs::EntryType::Directory
+    }) {
+        return Err("root_identity_changed");
     }
+    parent
+        .remove_directory(rel)
+        .map_err(|_| "root_unlink_failed")?;
+    pass.removed += 1;
+    pass.forget_tree(entry.device, entry.inode);
+    Ok(())
 }
 
-/// Defers mounted or unverified temp directories without descending into them.
-fn worker_temp_mount_ok(dir: &fs::Dir, device: u64) -> bool {
-    if dir.check_worker_temp_mount(device).is_ok() {
-        return true;
-    }
-    warn_worker_temp_mount();
-    false
-}
-
-/// Records the retention refusal without including a worker-controlled path.
-fn warn_worker_temp_mount() {
-    if let Some(logger) = logging::configured() {
+/// Logs a refused run using only a canonical run id and a static category.
+fn warn_run_retention(id: &str, reason: &'static str) {
+    if let Some(logger) = logging::configured()
+        && id.parse::<AgentId>().is_ok()
+    {
         logger.log(
             logging::Level::Warning,
-            "worker temp retention refused a mount boundary or could not verify directory identity and access",
+            &format!("housekeeping skipped run_id={id} reason={reason}"),
         );
     }
 }
@@ -1333,7 +1354,7 @@ impl DrainBoundary {
     }
 }
 
-/// Unlinks every entry of `dir` under the pass budget; true when it became empty.
+/// Drains one tree, returning true when empty, false on deferral, or a safe refusal category.
 /// A device boundary forbids crossing mounts. Worker temp leaves also allow special entries.
 fn drain(
     dir: &fs::Dir,
@@ -1342,85 +1363,73 @@ fn drain(
     pass: &mut Pass,
     shared: bool,
     boundary: DrainBoundary,
-) -> bool {
+) -> std::result::Result<bool, &'static str> {
     let worker_temp = matches!(boundary, DrainBoundary::WorkerTemp(_));
-    if depth >= 32 || Instant::now() >= pass.deadline {
-        pass.failed = true;
-        return false;
+    if depth >= 32 {
+        return Err("tree_depth_limit");
     }
-    let Ok(identity) = dir.entry(None) else {
-        return false;
-    };
+    let identity = dir.entry(None).map_err(|_| "directory_stat_failed")?;
     let key = format!("tree:{}:{}", identity.device, identity.inode);
-    let Some(names) = pass.list(dir, &key) else {
-        return false;
+    let Some(names) = pass.scan_batch(dir, &key)? else {
+        return Ok(false);
     };
     let mut empty = true;
+    let mut refused = None;
     for name in names {
         let rel = PathBuf::from(name);
         if preserve_complete && rel == Path::new("COMPLETE") {
             continue;
         }
-        let Ok(entry) = dir.entry(Some(&rel)) else {
-            return false;
-        };
+        let entry = dir.entry(Some(&rel)).map_err(|_| "entry_stat_failed")?;
         if boundary
             .device()
             .is_some_and(|device| entry.device != device)
         {
-            if worker_temp {
-                warn_worker_temp_mount();
-            }
-            return false;
+            return Err("mount_boundary");
         }
         if entry.uid != euid()
             && !(shared && matches!(entry.kind, fs::EntryType::File | fs::EntryType::Symlink))
         {
-            return false;
+            return Err("entry_owner");
         }
         match entry.kind {
-            fs::EntryType::Special if !worker_temp => empty = false,
+            fs::EntryType::Special if !worker_temp => {
+                refused.get_or_insert("special_entry");
+            }
             fs::EntryType::File | fs::EntryType::Symlink | fs::EntryType::Special => {
                 if pass.unlinks == 0 {
-                    return false;
+                    return Ok(false);
                 }
                 match dir.entry(Some(&rel)) {
                     Ok(current)
                         if current.device == entry.device
                             && current.inode == entry.inode
                             && current.kind == entry.kind => {}
-                    _ => return false,
+                    _ => return Err("entry_identity_changed"),
                 }
-                if dir.remove(&rel).is_err() {
-                    return false;
-                }
+                dir.remove(&rel).map_err(|_| "entry_unlink_failed")?;
                 pass.unlinks -= 1;
                 pass.removed += 1;
             }
             fs::EntryType::Directory => {
                 if pass.unlinks == 0 {
-                    return false;
+                    return Ok(false);
                 }
                 let child = if let DrainBoundary::WorkerTemp(device) = boundary {
                     dir.open_worker_temp_for_retention(&rel, &entry, device)
                 } else {
                     dir.subdir(&rel)
                 };
-                let Ok(child) = child else {
-                    if worker_temp {
-                        warn_worker_temp_mount();
-                    }
-                    return false;
-                };
+                let child = child.map_err(|_| "directory_open_or_mount_refused")?;
                 match child.entry(None) {
                     Ok(current)
                         if current.device == entry.device && current.inode == entry.inode => {}
-                    _ => return false,
+                    _ => return Err("entry_identity_changed"),
                 }
                 if let DrainBoundary::Runtime(device) = boundary
                     && child.check_worker_temp_mount(device).is_err()
                 {
-                    return false;
+                    return Err("mount_boundary");
                 }
                 // Nested owner-read-only directories relax the same narrow way.
                 let restored = if worker_temp {
@@ -1430,25 +1439,30 @@ fn drain(
                 } else {
                     Ok(())
                 };
-                if restored.is_err() {
-                    return false;
-                }
-                if !drain(&child, false, depth + 1, pass, shared, boundary) {
-                    empty = false;
-                    continue;
+                restored.map_err(|_| "directory_permissions")?;
+                match drain(&child, false, depth + 1, pass, shared, boundary) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        empty = false;
+                        continue;
+                    }
+                    Err(reason) => {
+                        refused.get_or_insert(reason);
+                        continue;
+                    }
                 }
                 match dir.entry(Some(&rel)) {
                     Ok(current)
                         if current.device == entry.device
                             && current.inode == entry.inode
                             && current.kind == fs::EntryType::Directory => {}
-                    _ => return false,
+                    _ => return Err("entry_identity_changed"),
                 }
                 if pass.unlinks == 0 {
-                    return false;
+                    return Ok(false);
                 }
                 if dir.remove_directory(&rel).is_err() {
-                    empty = false;
+                    refused.get_or_insert("directory_unlink_failed");
                 } else {
                     pass.unlinks -= 1;
                     pass.removed += 1;
@@ -1457,8 +1471,11 @@ fn drain(
             }
         }
     }
+    if let Some(reason) = refused {
+        return Err(reason);
+    }
     if pass.pending_for(&key) || !empty {
-        return false;
+        return Ok(false);
     }
     if preserve_complete {
         // Earlier pages may have contained a retained special entry. A fresh
@@ -1468,30 +1485,28 @@ fn drain(
             done && (names.is_empty() || (names.len() == 1 && names[0] == "COMPLETE"))
         });
         if !only_marker {
-            return false;
+            return Ok(false);
         }
         let rel = Path::new("COMPLETE");
         match dir.entry(Some(rel)) {
             Ok(entry) if entry.kind == fs::EntryType::File && entry.uid == euid() => {
                 if pass.unlinks == 0 {
-                    return false;
+                    return Ok(false);
                 }
                 match dir.entry(Some(rel)) {
                     Ok(current)
                         if current.device == entry.device && current.inode == entry.inode => {}
-                    _ => return false,
+                    _ => return Err("entry_identity_changed"),
                 }
-                if dir.remove(rel).is_err() {
-                    return false;
-                }
+                dir.remove(rel).map_err(|_| "marker_unlink_failed")?;
                 pass.unlinks -= 1;
                 pass.removed += 1;
             }
             Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return false,
+            _ => return Err("entry_identity_changed"),
         }
     }
-    empty
+    Ok(true)
 }
 
 /// [`sweep_on`] over a raw store held under the caller's offline authority.
@@ -1737,7 +1752,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o550)).unwrap();
         let device = leaf.entry(None).unwrap().device;
-        assert!(worker_temp_mount_ok(&leaf, device));
+        assert!(leaf.check_worker_temp_mount(device).is_ok());
         leaf.restore_owner_access().unwrap();
         assert_eq!(leaf.entry(None).unwrap().mode & 0o777, 0o750);
         let nested = Path::new("nested");
@@ -1748,16 +1763,57 @@ mod tests {
         );
         assert_eq!(child.entry(None).unwrap().mode & 0o777, 0);
         let mut pass = Pass::new(home.path(), &leaf).unwrap();
-        assert!(drain(
-            &leaf,
-            false,
-            0,
-            &mut pass,
-            false,
-            DrainBoundary::WorkerTemp(device)
-        ));
+        assert!(
+            drain(
+                &leaf,
+                false,
+                0,
+                &mut pass,
+                false,
+                DrainBoundary::WorkerTemp(device)
+            )
+            .unwrap()
+        );
         assert_eq!(child.entry(None).unwrap().mode & 0o777, 0o700);
         assert!(!home.path().join("nested").exists());
+    }
+
+    /// An elapsed tree budget leaves the pass retryable without an error.
+    #[test]
+    fn tree_deadline_defers_without_failing_pass() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("state"), "fixture").unwrap();
+        let root = fs::Dir::open(home.path()).unwrap();
+        let mut pass = Pass::new(home.path(), &root).unwrap();
+        pass.deadline = Instant::now();
+        assert!(
+            !drain(
+                &root,
+                false,
+                0,
+                &mut pass,
+                false,
+                DrainBoundary::Unrestricted
+            )
+            .unwrap()
+        );
+        assert!(pass.finish().unwrap());
+        assert!(home.path().join("state").is_file());
+
+        let mut retry = Pass::new(home.path(), &root).unwrap();
+        assert!(
+            drain(
+                &root,
+                false,
+                0,
+                &mut retry,
+                false,
+                DrainBoundary::Unrestricted
+            )
+            .unwrap()
+        );
+        assert!(!retry.finish().unwrap());
+        assert!(!home.path().join("state").exists());
     }
 
     /// Evicting the least recently used stream resets only that traversal and allows progress.

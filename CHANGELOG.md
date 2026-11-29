@@ -9,6 +9,14 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 - Preserve the sealed provider configuration of older lineages during resume
   when the Bridge notice lifetime uses its default.
 
+## 0.36.8
+
+### Fixed
+
+- Keep filesystem retention moving past refused run trees and resume promptly
+  after the sweep reaches its time budget. Maintenance logs include safe
+  failure categories and identify skipped runs.
+
 ## 0.36.7
 
 ### Fixed
