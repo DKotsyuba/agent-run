@@ -4,6 +4,11 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve the sealed provider configuration of older lineages during resume
+  when the Bridge notice lifetime uses its default.
+
 ## 0.36.7
 
 ### Fixed
