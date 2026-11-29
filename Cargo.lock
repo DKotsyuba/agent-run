@@ -296,8 +296,8 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bridge-protocol"
-version = "0.7.0"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=c12376fe8a89fd18dd4bb21e0c55aec1308e1e5f#c12376fe8a89fd18dd4bb21e0c55aec1308e1e5f"
+version = "0.9.0"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=86570857b80a3ea9cf383af19afa8bfccd2f6d99#86570857b80a3ea9cf383af19afa8bfccd2f6d99"
 dependencies = [
  "serde",
  "serde_json",
@@ -306,8 +306,8 @@ dependencies = [
 
 [[package]]
 name = "bridge-sdk"
-version = "0.7.0"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=c12376fe8a89fd18dd4bb21e0c55aec1308e1e5f#c12376fe8a89fd18dd4bb21e0c55aec1308e1e5f"
+version = "0.9.0"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=86570857b80a3ea9cf383af19afa8bfccd2f6d99#86570857b80a3ea9cf383af19afa8bfccd2f6d99"
 dependencies = [
  "bridge-protocol",
  "serde",
