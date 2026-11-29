@@ -657,8 +657,18 @@ async fn dispatch_one(home: &Path) -> Result<Option<(String, bool)>> {
     } else {
         Err(invalid("Bridge owner remains unconfigured"))
     };
+    // A capability read can only select the wire operation before the intent is frozen.
+    let intent = match (intent, &claim.policy.bridge) {
+        (Ok(intent), Some(config))
+            if claim.bridge_intent.is_none() && bridge::requests_urgency(&claim.payload) =>
+        {
+            Ok(bridge::negotiate(config.clone(), intent).await)
+        }
+        (intent, _) => intent.map(Ok),
+    };
     let (mut evidence, bridge_receipt) = match intent {
-        Ok(intent) => {
+        Ok(Err(error)) => bridge::observation(Err(error), claim.bridge_unknown),
+        Ok(Ok(intent)) => {
             let intent = crate::persist::operator_producer(home)
                 .call(
                     agent_run_store::ops::PrepareBridgeDelivery {

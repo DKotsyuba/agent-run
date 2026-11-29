@@ -14,7 +14,7 @@ exclude = ["vendor/tokio-rusqlite"]
 resolver = "3"
 
 [workspace.package]
-version = "0.36.5"
+version = "0.36.6"
 edition = "2024"
 license = "MIT"
 rust-version = "1.98.1"
@@ -22,7 +22,7 @@ publish = false
 
 [workspace.dependencies]
 # Agent Bridge v0.7.0
-bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "c12376fe8a89fd18dd4bb21e0c55aec1308e1e5f" }
+bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "86570857b80a3ea9cf383af19afa8bfccd2f6d99" }
 jsonschema = { version = "=0.33.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive", "env"] }

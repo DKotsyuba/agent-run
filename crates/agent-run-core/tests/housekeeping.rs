@@ -77,6 +77,79 @@ fn retained(store: &agent_run_store::Store, id: &str, identity: &str) {
         .unwrap();
 }
 
+/// Live harness declarations authorize only expired, unreferenced run directories.
+#[test]
+fn configured_harness_homes_reclaim_only_eligible_runs() {
+    use std::os::unix::fs::symlink;
+
+    let home = common::Home::new();
+    let external = tempfile::tempdir().unwrap();
+    let external_path = external.path().canonicalize().unwrap();
+    let base = external_path.join("codex");
+    let linked_base = external_path.join("claude");
+    let default_base = home.path.join("runtimes/codex/home");
+    let target = external_path.join("target");
+    let orphan = "ag-20260101-000000-0000000001";
+    let live = "ag-20260101-000000-0000000002";
+    let referenced = "ag-20260101-000000-0000000003";
+    let linked = "ag-20260101-000000-0000000004";
+    let recent = "ag-20330518-033320-0000000005";
+    for tree in [
+        base.join("runs").join(orphan),
+        base.join("runs").join(live),
+        base.join("runs").join(referenced),
+        base.join("runs").join(recent),
+        base.join("runs/not-an-agent-id"),
+        base.join(orphan),
+        default_base.join("runs").join(orphan),
+        target.join(orphan),
+        linked_base.clone(),
+    ] {
+        fs::private_dir(&tree).unwrap();
+        std::fs::write(tree.join("data"), "fixture").unwrap();
+    }
+    symlink(&target, linked_base.join("runs")).unwrap();
+    symlink(target.join(orphan), base.join("runs").join(linked)).unwrap();
+    let mut config = toml::Table::new();
+    config.insert("schema_version".into(), 2.into());
+    config.insert(
+        "harnesses".into(),
+        toml::Value::try_from(serde_json::json!({
+            "codex": {"binary": "/bin/true", "home": base},
+            "claude-code": {"binary": "/bin/true", "home": linked_base},
+        }))
+        .unwrap(),
+    );
+    let config = format!(
+        "{}\n[providers.fixture]\nharness = 'codex'\nconnection = {{kind = 'native'}}\n\
+         auth_family = 'openai'\nlimits_source = 'none'\n\
+         models = [{{id = 'fixture'}}]\nbindings = [{{label = 'fixture', account = 'fixture'}}]\n",
+        toml::to_string(&config).unwrap(),
+    );
+    agent_run_config::provider_config::ProviderConfig::parse(&config, &home.path).unwrap();
+    std::fs::write(home.path.join("config.toml"), config).unwrap();
+    let mut store = home.store();
+    retained(&store, live, "{}");
+    retained(
+        &store,
+        "ag-20260101-000000-0000000006",
+        &serde_json::json!({"runtime_home": base.join("runs").join(referenced)}).to_string(),
+    );
+    for _ in 0..4 {
+        sweep(&home.path, NOW, &mut store).unwrap();
+    }
+
+    assert!(!base.join("runs").join(orphan).exists());
+    assert!(!default_base.join("runs").join(orphan).exists());
+    for id in [live, referenced, recent, "not-an-agent-id"] {
+        assert!(base.join("runs").join(id).join("data").is_file(), "{id}");
+    }
+    assert!(base.join(orphan).join("data").is_file());
+    assert!(base.join("runs").join(linked).is_symlink());
+    assert!(linked_base.join("runs").is_symlink());
+    assert!(target.join(orphan).join("data").is_file());
+}
+
 /// Inserts one terminal row that is its own logical session, admitted at
 /// `created` and finished one second later, so count-retirement proofs and
 /// database retention both see a chosen session boundary.

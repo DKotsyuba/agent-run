@@ -44,6 +44,9 @@ pub struct BridgeIntent {
     pub kind: String,
     /// Immutable rendered message; private outbox data, never diagnostic output.
     pub message: String,
+    /// Negotiated wire urgency. Historical intentions default to ordinary publication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Ordering metadata from an already frozen legacy publication, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor: Option<String>,
@@ -72,6 +75,7 @@ mod tests {
         });
         let decoded: BridgeIntent = serde_json::from_value(value.clone()).unwrap();
         assert!(decoded.predecessor.is_none());
+        assert!(!decoded.urgent);
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
         value["predecessor"] = serde_json::json!("previous-event");
         let decoded: BridgeIntent = serde_json::from_value(value.clone()).unwrap();

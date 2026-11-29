@@ -287,6 +287,23 @@ async fn bridge_live_outbox_probe() {
 /// then recover the identical event. Local custody is never native delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridge_delivery_lost_ack_keeps_single_owner_and_frozen_intent() {
+    check_bridge_lost_ack(false, false).await;
+}
+
+/// An older Bridge receives ordinary question messages with the same replay guarantees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_question_falls_back_when_urgency_is_unsupported() {
+    check_bridge_lost_ack(true, false).await;
+}
+
+/// An urgent question reuses the exact publication and reconciles its original fingerprint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_urgent_question_replays_frozen_intent() {
+    check_bridge_lost_ack(true, true).await;
+}
+
+/// Exercises exact SDK retries and read-only recovery against the selected wire operation.
+async fn check_bridge_lost_ack(question: bool, supports_urgent: bool) {
     use bridge_sdk::bridge_protocol::*;
     use std::{
         os::unix::fs::PermissionsExt,
@@ -319,6 +336,13 @@ async fn bridge_delivery_lost_ack_keeps_single_owner_and_frozen_intent() {
     let configured = configuration();
     std::fs::write(home.path.join("config.toml"), &configured).unwrap();
     delivery(&home.path, "ntf_bridge", "codex_queue", "pending");
+    if question {
+        let connection = fixture_connection(home.path.join("state.db")).unwrap();
+        let agent = "ag-20260825-120000-0123456789";
+        connection.execute("INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at) VALUES('question-attempt',?,1,'finished','{}',?)", params![agent, now()]).unwrap();
+        connection.execute("INSERT INTO worker_notifications(delivery_id,agent_id,attempt_id,request_id,kind,message,created_at) VALUES('ntf_bridge',?,'question-attempt','question-report','question','Which branch?',?)", params![agent, now()]).unwrap();
+    }
+    let expected_urgent = question && supports_urgent;
     let publications = Arc::new(Mutex::new(Vec::<(String, PublishParams)>::new()));
     let allowed = Arc::new(AtomicBool::new(true));
     let visible = Arc::new(AtomicBool::new(true));
@@ -336,9 +360,24 @@ async fn bridge_delivery_lost_ack_keeps_single_owner_and_frozen_intent() {
             let request = decode_request(line.trim_end().as_bytes()).unwrap();
             let result = match &request.operation {
                 Operation::Capabilities(_) => {
-                    OperationResult::Capabilities(bridge_capabilities(grant.load(Ordering::SeqCst)))
+                    let mut caps = bridge_capabilities(grant.load(Ordering::SeqCst));
+                    if supports_urgent && caps.grant.direct_address {
+                        caps.operations.push(URGENT_PUBLICATION_CAPABILITY.into());
+                        caps.grant.allowed_modes.push(Mode::Inject);
+                        caps.modes.push(Mode::Inject);
+                    }
+                    OperationResult::Capabilities(caps)
                 }
-                Operation::Publish(params) => {
+                Operation::Publish(params) | Operation::PublishUrgent(params) => {
+                    assert_eq!(
+                        matches!(request.operation, Operation::PublishUrgent(_)),
+                        expected_urgent
+                    );
+                    assert_eq!(params.urgent, expected_urgent);
+                    assert_eq!(
+                        serde_json::to_value(params).unwrap().get("urgent"),
+                        expected_urgent.then_some(&json!(true))
+                    );
                     let attempts = {
                         let mut stored = observed.lock().unwrap();
                         if let Some((id, old)) = stored.first() {
@@ -351,10 +390,15 @@ async fn bridge_delivery_lost_ack_keeps_single_owner_and_frozen_intent() {
                     if attempts <= 2 {
                         continue;
                     } // Accept once, deliberately lose both SDK acknowledgements.
-                    OperationResult::Publish(PublishResult {
+                    let result = PublishResult {
                         replayed: true,
                         receipt: bridge_receipt(params),
-                    })
+                    };
+                    if expected_urgent {
+                        OperationResult::PublishUrgent(result)
+                    } else {
+                        OperationResult::Publish(result)
+                    }
                 }
                 Operation::Status(_) => OperationResult::Status(StatusResult::Event {
                     event: history.load(Ordering::SeqCst).then(|| EventStatus {
@@ -413,7 +457,13 @@ async fn bridge_delivery_lost_ack_keeps_single_owner_and_frozen_intent() {
         ).unwrap()
         };
     let frozen = frozen_intent();
-    assert!(frozen.contains("- Agent: Delicate Fox (review) · ag-20260825-120000-0123456789"));
+    let intent: agent_run_domain::bridge::BridgeIntent = serde_json::from_str(&frozen).unwrap();
+    assert_eq!(intent.urgent, expected_urgent);
+    if question {
+        assert!(intent.message.contains("Which branch?"));
+    } else {
+        assert!(frozen.contains("- Agent: Delicate Fox (review) · ag-20260825-120000-0123456789"));
+    }
     connection.execute(
         "UPDATE agents SET display_name='Changed name' WHERE id='ag-20260825-120000-0123456789'",
         [],
@@ -486,6 +536,10 @@ async fn bridge_delivery_lost_ack_keeps_single_owner_and_frozen_intent() {
     assert!(!diagnostic.contains("synthetic-only-producer-credential"));
     assert!(!diagnostic.contains("agent-run/completion"));
     assert!(!diagnostic.contains("codex-main/thread"));
+    assert_eq!(
+        diagnostic.contains(URGENT_PUBLICATION_CAPABILITY),
+        expected_urgent
+    );
     service.abort();
     let _ = service.await;
 }

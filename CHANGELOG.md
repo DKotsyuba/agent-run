@@ -4,6 +4,19 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+## 0.36.6
+
+### Added
+
+- Worker questions request urgent delivery through Agent Bridge 0.9.0 when
+  the producer grant advertises it. Older Bridge daemons and grants without
+  urgent publishing receive ordinary messages.
+
+### Fixed
+
+- History retention reclaims expired, unreferenced run directories under
+  configured harness homes outside the default runtime layout.
+
 ## 0.36.5
 
 ### Fixed

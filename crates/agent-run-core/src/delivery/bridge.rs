@@ -2,10 +2,18 @@
 use super::{Claim, Evidence, Payload as NoticePayload, VerifiedAnswer};
 use crate::{Result, error::invalid};
 use agent_run_config::config::BridgeDelivery;
-use agent_run_domain::bridge::{BridgeIntent, BridgeOwner};
+use agent_run_domain::{
+    bridge::{BridgeIntent, BridgeOwner},
+    worker::WorkerMessageKind,
+};
 use agent_run_platform::fs::Dir;
 use bridge_sdk::{Client, ClientError, TransportOutcome, bridge_protocol::*};
 use std::{io::Read, os::unix::fs::MetadataExt, path::Path, time::Duration};
+
+/// Selects urgency only for a worker's question. Other notices keep their original delivery.
+pub(super) fn requests_urgency(payload: &NoticePayload) -> bool {
+    matches!(payload, NoticePayload::Worker(report) if report.kind == WorkerMessageKind::Question)
+}
 
 /// Freeze the notice and the existing binding's explicitly mapped
 /// destination. Unknown transports/namespaces or invalid content refuse before socket I/O;
@@ -73,6 +81,7 @@ pub(super) fn intent(
         address,
         kind: kind.into(),
         message,
+        urgent: false,
         predecessor: None,
         intent_hash: String::new(),
     };
@@ -102,7 +111,42 @@ fn params(intent: &BridgeIntent) -> std::result::Result<PublishParams, ClientErr
         metadata,
         expires_at_ms: None,
         delivery_scope_key: None,
+        urgent: intent.urgent,
     })
+}
+
+/// Negotiates a question's effective urgency before any publication can affect Bridge.
+fn negotiate_question(
+    config: &BridgeDelivery,
+    mut intent: BridgeIntent,
+) -> std::result::Result<BridgeIntent, ClientError> {
+    let (client, fingerprint) = client(config)?;
+    if fingerprint != intent.owner.credential_sha256 {
+        return Err(ClientError::InvalidConfig(
+            "Bridge deployment owner changed",
+        ));
+    }
+    let capabilities = client.capabilities(format!("{}-urgent-cap", intent.request_id))?;
+    if capabilities
+        .operations
+        .iter()
+        .any(|operation| operation == URGENT_PUBLICATION_CAPABILITY)
+    {
+        intent.urgent = true;
+        intent.intent_hash = publication_intent_fingerprint(&params(&intent)?)
+            .map_err(ClientError::InvalidRequest)?;
+    }
+    Ok(intent)
+}
+
+/// Looks up urgency off the runtime thread while the outbox intent can still be finalized.
+pub(super) async fn negotiate(
+    config: BridgeDelivery,
+    intent: BridgeIntent,
+) -> std::result::Result<BridgeIntent, ClientError> {
+    tokio::task::spawn_blocking(move || negotiate_question(&config, intent))
+        .await
+        .map_err(|_| ClientError::InvalidConfig("Bridge capabilities task ended"))?
 }
 
 /// Read a bounded credential through existing no-follow descriptor helpers.
@@ -265,7 +309,7 @@ fn publish(
 
 /// Classify only safe effect facts, retaining a previously unknown custody outcome.
 /// No raw SDK error/response/payload enters immutable delivery evidence.
-fn observation(
+pub(super) fn observation(
     result: std::result::Result<EventReceipt, ClientError>,
     was_unknown: bool,
 ) -> (Evidence, Option<serde_json::Value>) {
@@ -334,28 +378,61 @@ pub(super) async fn send(
             was_unknown,
         );
     };
-    match tokio::task::spawn_blocking(move || publish(&config, &intent, was_unknown)).await {
-        Ok(result) => observation(result, was_unknown),
-        Err(_) => observation(
-            Err(ClientError::Transport {
-                outcome: TransportOutcome::OutcomeUnknown,
-                reconciliation: None,
-                reason: "Bridge sender task ended",
-            }),
-            true,
-        ),
+    let urgent = intent.urgent;
+    let (mut evidence, receipt) =
+        match tokio::task::spawn_blocking(move || publish(&config, &intent, was_unknown)).await {
+            Ok(result) => observation(result, was_unknown),
+            Err(_) => observation(
+                Err(ClientError::Transport {
+                    outcome: TransportOutcome::OutcomeUnknown,
+                    reconciliation: None,
+                    reason: "Bridge sender task ended",
+                }),
+                true,
+            ),
+        };
+    if urgent {
+        evidence.argv_shape[1] = URGENT_PUBLICATION_CAPABILITY.into();
     }
+    (evidence, receipt)
 }
 
 #[cfg(test)]
 mod tests {
     //! Synthetic namespace/rendering and protected-file controls; no native delivery claim.
     use super::*;
-    use agent_run_domain::{
-        domain::Status,
-        worker::{WorkerMessageKind, WorkerNotice},
-    };
+    use agent_run_domain::{domain::Status, worker::WorkerNotice};
     use std::os::unix::fs::PermissionsExt;
+
+    /// Urgency is reserved for questions regardless of the worker's message text.
+    #[test]
+    fn only_worker_questions_request_urgency() {
+        let agent: agent_run_domain::domain::AgentId =
+            "ag-20260825-120000-0123456789".parse().unwrap();
+        for (kind, expected) in [
+            (WorkerMessageKind::Notice, false),
+            (WorkerMessageKind::Risk, false),
+            (WorkerMessageKind::Blocker, false),
+            (WorkerMessageKind::Question, true),
+        ] {
+            assert_eq!(
+                requests_urgency(&NoticePayload::Worker(WorkerNotice {
+                    notification_id: "ntf_report".into(),
+                    agent_id: agent.clone(),
+                    run_id: agent.clone(),
+                    name: None,
+                    profile: None,
+                    kind,
+                    message: "urgent?".into(),
+                })),
+                expected
+            );
+        }
+        assert!(!requests_urgency(&NoticePayload::Completion(
+            super::super::Notice::legacy("ntf_done", agent, Status::Succeeded)
+        )));
+        assert!(!requests_urgency(&NoticePayload::Restart("restart".into())));
+    }
 
     /// All external notice categories retain their distinct rendering, stable IDs
     /// and explicitly configured lossless native namespaces without socket I/O.
