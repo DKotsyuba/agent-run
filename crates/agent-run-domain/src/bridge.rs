@@ -44,6 +44,9 @@ pub struct BridgeIntent {
     pub kind: String,
     /// Immutable rendered message; private outbox data, never diagnostic output.
     pub message: String,
+    /// Absolute Unix milliseconds frozen before publication; legacy intents have no expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// Negotiated wire urgency. Historical intentions default to ordinary publication.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,

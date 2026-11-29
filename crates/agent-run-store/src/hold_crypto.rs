@@ -10,12 +10,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 /// Parses a canonical, nonidentity prime-order Ed25519 public key.
 fn public_key(bytes: &[u8; 32]) -> Result<VerifyingKey> {
     let invalid_key = || invalid("invalid lineage hold public key");
-    let point = CompressedEdwardsY(*bytes)
-        .decompress()
+    CompressedEdwardsY(*bytes)
+        .decompress_nist_full()
         .ok_or_else(invalid_key)?;
-    if point.compress().to_bytes() != *bytes || point.is_small_order() || !point.is_torsion_free() {
-        return Err(invalid_key());
-    }
     VerifyingKey::from_bytes(bytes).map_err(|_| invalid_key())
 }
 

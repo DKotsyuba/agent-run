@@ -173,6 +173,8 @@ pub struct Delivery {
     pub retry_cap_seconds: f64,
     /// Budgeted publication attempts; zero is unlimited and unconfigured holds do not count.
     pub max_attempts: u32,
+    /// Bridge lifetime in seconds for completion and worker-report notices; zero disables expiry.
+    pub notice_ttl_seconds: u32,
     /// Bridge deployment; absent configuration retains new notices with bridge_unconfigured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeDelivery>,
@@ -184,6 +186,7 @@ impl Default for Delivery {
             retry_base_seconds: 2.,
             retry_cap_seconds: 60.,
             max_attempts: 0,
+            notice_ttl_seconds: 7 * 24 * 60 * 60,
             bridge: None,
         }
     }

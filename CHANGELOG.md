@@ -4,6 +4,16 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+## 0.36.7
+
+### Fixed
+
+- Completion and worker-report notices expire in Bridge after seven days by
+  default. Set `delivery.notice_ttl_seconds` to override the lifetime or to
+  zero to disable expiry for newly prepared notices.
+- Upgrade curve25519-dalek to 5.1.0 and ed25519-dalek to 3.0.0 to address
+  RUSTSEC-2026-0620.
+
 ## 0.36.6
 
 ### Added
