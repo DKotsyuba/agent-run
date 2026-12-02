@@ -11,6 +11,16 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 - Opt-in process watches for explicit-finish Codex workers. Watch receipts and
   completion bindings survive broker restarts, and a verified exit can wake the
   same worker session at its next idle boundary.
+- `delegation_guide` shows, for each tier, the exact "use now" row and a
+  one-line reason per row, ordered by Agent Quota's pace (burn, steady,
+  conserve; exhausted, unknown and owner-blocked rows are labeled), with the
+  configured skill-row order as the tie-break. Tier membership comes only from
+  the published `| model | effort | Tier X, row N: ... |` rows of a model's
+  `recommendations`. Rows respect the Claude 10% weekly owner reserve, the last-resort
+  Fable rule, filters, aliases, cooldowns and ordered fallbacks. Run requests Quota's
+  versioned `pace_snapshot` (schema 1, pace policy 1). An older Quota, an
+  unsupported version or an outage leaves today's guide plus one notice and no
+  "use now" claim. Existing quota reads and admission are unchanged.
 
 ### Fixed
 

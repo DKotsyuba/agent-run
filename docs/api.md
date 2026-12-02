@@ -796,7 +796,9 @@ Notes for the loop:
   schema 2 only) returns one compact plain-text
   routing guide — providers in configured order with each exact model id,
   admissible profiles, params, restrictions, configured guidance, and any
-  eligible Codex paid-credit fallback. Its result is a JSON string here and text content
+  eligible Codex paid-credit fallback. When recommendations carry published
+  tier rows, tier sections lead with the exact "use now" row and a reason per
+  row by Quota pace (see `agent-run doc models`). Its result is a JSON string here and text content
   on the MCP transport. The CLI equivalent is `agent-run delegation-guide` with optional
   `--provider`, `--model`, and `--profile` filters.
   Unknown filters are `ValidationError`; omitted filters keep default guidance.

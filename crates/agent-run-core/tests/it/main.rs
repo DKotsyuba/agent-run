@@ -67,6 +67,8 @@ mod native_publication;
 mod native_tree_cache;
 #[path = "../observation.rs"]
 mod observation;
+#[path = "../pace_guide.rs"]
+mod pace_guide;
 #[path = "../persist_batches.rs"]
 mod persist_batches;
 #[path = "../persist_diagnostics.rs"]
