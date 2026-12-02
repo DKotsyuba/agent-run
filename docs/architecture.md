@@ -271,7 +271,8 @@ quota windows and capacity to operators and orchestrators. With schema 2, each
 admission decision reads one fresh Quota snapshot and combines it with local
 account, cooldown, multiplier and reservation state. Native Codex accounts with
 reported paid or unlimited credits rank last when their plan window is
-exhausted. The `delegation_guide` can flag that fallback, and the
+exhausted. The `delegation_guide` can flag that fallback, shows per-tier "use now" rows
+from Quota's versioned pace read (no claim when Quota is older or unavailable), and the
 UserPromptSubmit context carries only active agents. Missing, stale or
 unavailable quota is unknown, so Run may still attempt a launch.
 

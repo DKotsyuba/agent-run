@@ -2,13 +2,14 @@
 //!
 //! Projection combines one validated immutable config revision with one
 //! committed local read. The guide can also annotate paid-credit fallback from
-//! a supplied Quota snapshot. Agent Quota owns general capacity presentation. The orchestrator alone chooses provider, model,
-//! effort and profile; this view reports configured facts, declared
-//! recommendation prose and canonical role grants — no automatic choice or
-//! score of model ability. No account id, label, or credential reference is
+//! a supplied Quota snapshot and per-tier "use now" rows from Quota's pace read
+//! ([`super::tier_guide`]). Agent Quota owns general capacity presentation. The
+//! orchestrator alone chooses provider, model, effort and profile; the catalog
+//! reports configured facts, declared recommendation prose and canonical role
+//! grants — no automatic choice or score of model ability. No account id, label, or credential reference is
 //! emitted.
 
-use super::quota_adapter;
+use super::{pace_adapter, quota_adapter, tier_guide};
 use crate::{Result, error::invalid, quota_client};
 use agent_run_config::{policy, profiles, provider_config::ProviderConfig, role_plan};
 use agent_run_domain::{
@@ -219,7 +220,12 @@ pub fn catalog_at(
     }))
 }
 
-/// Renders the account-free guide with optional notes for eligible Codex credit fallbacks.
+/// Renders the account-free guide with optional notes for eligible Codex credit fallbacks
+/// and, when the configuration lists tier rows, per-tier "use now" rows by Quota pace.
+///
+/// `pace` is one pace read: with usable data every tier row is evaluated through
+/// the same local candidate order a start uses; otherwise the guide keeps today's
+/// shape plus one unavailable notice and makes no "use now" claim.
 pub fn delegation_guide_at(
     store: &Store,
     home: &Path,
@@ -227,6 +233,31 @@ pub fn delegation_guide_at(
     revision: &str,
     query: &ModelsQuery,
     snapshot: Option<&quota_client::Snapshot>,
+    pace: &pace_adapter::PaceRead,
+) -> Result<Value> {
+    delegation_guide_with_clock(
+        store,
+        home,
+        config,
+        revision,
+        query,
+        snapshot,
+        pace,
+        agent_run_domain::domain::now(),
+    )
+}
+
+/// Like [`delegation_guide_at`] with an explicit evaluation clock for deterministic tests.
+#[allow(clippy::too_many_arguments)] // The guide's catalog inputs plus its two Quota reads and clock.
+pub fn delegation_guide_with_clock(
+    store: &Store,
+    home: &Path,
+    config: &ProviderConfig,
+    revision: &str,
+    query: &ModelsQuery,
+    snapshot: Option<&quota_client::Snapshot>,
+    pace: &pace_adapter::PaceRead,
+    at: f64,
 ) -> Result<Value> {
     let _read = if store.conn.is_autocommit() {
         Some(store.conn.unchecked_transaction()?)
@@ -234,9 +265,8 @@ pub fn delegation_guide_at(
         None
     };
     let mut guide = catalog_at(store, home, config, revision, query)?;
+    let catalog = resolve(config, store)?;
     if let Some(snapshot) = snapshot {
-        let catalog = resolve(config, store)?;
-        let at = agent_run_domain::domain::now();
         for provider in guide["providers"].as_array_mut().into_iter().flatten() {
             let id = provider["provider"].as_str().unwrap_or_default().parse()?;
             let Some(definition) = catalog.provider(&id) else {
@@ -263,5 +293,54 @@ pub fn delegation_guide_at(
             }
         }
     }
-    Ok(Value::String(crate::delegation_guide::render(&guide)?))
+    // Admission under the profile filter alone: provider and model filters only
+    // hide rows, never change which rows an evaluated tier contains.
+    let whole = if query.provider.is_some() || query.model.is_some() {
+        let profile_only = ModelsQuery {
+            provider: None,
+            model: None,
+            profile: query.profile.clone(),
+        };
+        catalog_at(store, home, config, revision, &profile_only)?
+    } else {
+        guide.clone()
+    };
+    let admitted = admitted_models(&whole);
+    let tiers = tier_guide::build(&tier_guide::TierInput {
+        store,
+        catalog: &catalog,
+        pace,
+        admitted: &admitted,
+        query,
+        at,
+    })?;
+    Ok(Value::String(crate::delegation_guide::render_with_tiers(
+        &guide,
+        &serde_json::to_value(&tiers)?,
+    )?))
+}
+
+/// Maps each launchable `(provider, model)` of a catalog projection to its admissible profiles.
+fn admitted_models(catalog: &Value) -> tier_guide::Admitted {
+    let mut admitted = tier_guide::Admitted::new();
+    for provider in catalog["providers"].as_array().into_iter().flatten() {
+        let provider_id = provider["provider"].as_str().unwrap_or_default();
+        for model in provider["models"].as_array().into_iter().flatten() {
+            let profiles = model["profiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            admitted.insert(
+                (
+                    provider_id.to_owned(),
+                    model["model"].as_str().unwrap_or_default().to_owned(),
+                ),
+                profiles,
+            );
+        }
+    }
+    admitted
 }

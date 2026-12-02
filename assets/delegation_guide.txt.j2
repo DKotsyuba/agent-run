@@ -9,6 +9,21 @@ Use start for new work, resume for continuation, and keep the same agent_id acro
 Rows and order: the model-tiers skill. Delegation practice: working agreement, "Subagents". This guide shows live availability only.
 Pools: use Agent Pool's tool descriptions for eligible profiles and leadership; follow its lifecycle notices.
 
+{% if tiers.notice %}
+{{ tiers.notice }}
+{% endif %}
+{% if tiers.sections %}
+Tier rows by Quota pace at read time (burn before steady before conserve; ties: skill order). Classify the subtask, then take its tier's first "use now" row; "fallback" rows have unverified pace; "skip" rows lose to a fitting row. Claude rows need more than 10% of the shared weekly allowance left. Pace is an estimate, not a reservation: the broker rechecks at start.
+{% for section in tiers.sections %}
+{% for row in section.rows %}
+{{ section.tier }} · {{ row.status }} {{ row.provider }} / {{ row.model }} / {{ row.effort }} — {{ row.reason }}
+{% endfor %}
+{% if section.note %}
+{{ section.note }}
+{% endif %}
+{% endfor %}
+
+{% endif %}
 {% if providers %}
 {% for provider in providers %}
 provider {{ provider.id }} (harness {{ provider.harness }}){% if provider.profiles %} — all models admit: {{ provider.profiles }}{% endif %}{{ "" }}

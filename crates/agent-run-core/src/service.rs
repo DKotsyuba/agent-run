@@ -2990,6 +2990,35 @@ impl Service {
                 } else {
                     None
                 };
+                // One versioned pace read, only when a visible tier row could use it.
+                // An older or unreachable Quota leaves today's guide plus one notice.
+                let pace = if crate::capacity::tier_guide::has_rows(
+                    config
+                        .providers
+                        .iter()
+                        .filter(|(id, _)| {
+                            query
+                                .provider
+                                .as_deref()
+                                .is_none_or(|wanted| wanted == id.as_str())
+                        })
+                        .flat_map(|(id, provider)| {
+                            provider
+                                .models
+                                .iter()
+                                .map(move |model| (id.as_str(), model))
+                        })
+                        .filter(|(_, model)| {
+                            query
+                                .model
+                                .as_deref()
+                                .is_none_or(|wanted| wanted == model.id)
+                        }),
+                ) {
+                    crate::capacity::pace_adapter::fetch_pace(config.capacity.quota.as_ref()).await
+                } else {
+                    crate::capacity::pace_adapter::PaceRead::NotConfigured
+                };
                 self.read(move |store| {
                     crate::capacity::provider_catalog::delegation_guide_at(
                         store,
@@ -2998,6 +3027,7 @@ impl Service {
                         &active.revision,
                         &query,
                         snapshot.as_ref(),
+                        &pace,
                     )
                 })
                 .await
