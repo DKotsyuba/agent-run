@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## 0.37.1
+
+### Fixed
+
+- Codex explicit-finish starts no longer fail with "worker MCP declaration is not built in" when process watches are enabled.
+
 ## 0.37.0
 
 ### Added
