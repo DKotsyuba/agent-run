@@ -785,11 +785,7 @@ fn materialize_with_provider(
         if name == agent_run_domain::worker::SERVER_NAME
             && (server.command != std::env::current_exe()?
                 || server.args != ["_worker-mcp"]
-                || server.env_from
-                    != agent_run_domain::worker::ENV_NAMES
-                        .iter()
-                        .map(|name| (*name).to_owned())
-                        .collect::<Vec<_>>())
+                || !worker_env_is_built_in(&server.env_from))
         {
             return Err(invalid("worker MCP declaration is not built in"));
         }
@@ -1274,5 +1270,40 @@ mod tests {
         .expect("materialize Claude home");
         assert!(!root.join("home/mcp/mcp-config.json").exists());
         std::fs::remove_dir_all(root).expect("remove owned test root");
+    }
+}
+
+/// Accepts the built-in worker MCP environment, optionally followed by the
+/// process-watch flag that Codex explicit-finish launches add when watches are enabled.
+fn worker_env_is_built_in(env_from: &[String]) -> bool {
+    let base = agent_run_domain::worker::ENV_NAMES;
+    env_from.len() >= base.len()
+        && env_from[..base.len()].iter().map(String::as_str).eq(base)
+        && matches!(&env_from[base.len()..], [] | [_])
+        && env_from[base.len()..]
+            .iter()
+            .all(|name| name == agent_run_domain::worker::WATCH_ENV)
+}
+
+#[cfg(test)]
+mod worker_env_tests {
+    use super::worker_env_is_built_in;
+    use agent_run_domain::worker::{ENV_NAMES, WATCH_ENV};
+
+    /// The base environment and the watch-enabled variant are built in; nothing else is.
+    #[test]
+    fn worker_env_accepts_base_and_watch_flag_only() {
+        let base: Vec<String> = ENV_NAMES.iter().map(|n| (*n).to_owned()).collect();
+        assert!(worker_env_is_built_in(&base));
+        let mut watch = base.clone();
+        watch.push(WATCH_ENV.to_owned());
+        assert!(worker_env_is_built_in(&watch));
+        let mut extra = watch.clone();
+        extra.push("AGENT_RUN_OTHER".to_owned());
+        assert!(!worker_env_is_built_in(&extra));
+        let mut wrong = base.clone();
+        wrong.push("HOME".to_owned());
+        assert!(!worker_env_is_built_in(&wrong));
+        assert!(!worker_env_is_built_in(&base[..3]));
     }
 }
