@@ -190,6 +190,22 @@ pub trait SystemLauncher: Send + Sync {
         })
     }
 
+    /// Execute a bounded observation under the already configured account UID.
+    fn observe_process(
+        &self,
+        _route: SystemRoute,
+        _uid: u32,
+        _request: crate::process_watches::AccountObservation,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::process_watches::AccountObservationResult>>
+                + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(async { Err(crate::Error::Unsupported("observation_unavailable".into())) })
+    }
+
     /// Launch one already admitted execution with its frozen route.
     fn launch(
         &self,

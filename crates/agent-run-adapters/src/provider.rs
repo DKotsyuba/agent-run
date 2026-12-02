@@ -402,7 +402,16 @@ pub fn materialize_selected_for_route(
         .otel
         .as_ref()
         .filter(|_| same_uid_otel(config_owner_uid));
-    let config = shared(config, role.worker_mcp)?;
+    let watch = definition.harness == HarnessId::Codex
+        && config.process_observation.watch_enabled
+        && request.explicit_finish
+        && !role.research_tools_only();
+    let mut config = shared(config, role.worker_mcp)?;
+    if watch && let Some(worker) = config.mcp.get_mut(agent_run_domain::worker::SERVER_NAME) {
+        worker
+            .env_from
+            .push(agent_run_domain::worker::WATCH_ENV.into());
+    }
     if role_profile
         .mcp
         .iter()

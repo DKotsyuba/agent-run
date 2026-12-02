@@ -187,3 +187,18 @@ fn journal_copy_hides_secret_in_nested_json_summary() {
         r#"{"note":"x <redacted> y"}"#
     );
 }
+
+/// Wake tails screen known literals, credential forms, and terminal escapes
+/// before applying line and UTF-8 byte bounds.
+#[test]
+fn process_watch_tail_screens_before_truncating() {
+    let environment =
+        std::collections::BTreeMap::from([("API_TOKEN".into(), "s3cr3t-value".into())]);
+    let redactor = agent_run_adapters::redact::Redactor::from_environment(&environment);
+    let input = "token=unknown\nhttps://person:pass@example.com/\n--api-key value\n\x1b[31mred\ns3cr3t-value\ns3cr3t-val";
+    let safe = redactor.screen_process_text(input, 20, 2048);
+    for secret in ["unknown", "person", "pass", "value", "\x1b", "s3cr3t"] {
+        assert!(!safe.contains(secret));
+    }
+    assert_eq!(redactor.screen_process_text("αβγ", 20, 5), "βγ");
+}

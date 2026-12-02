@@ -39,6 +39,7 @@ pub mod ops;
 /// Durable one-effect owner-v2 reservation and recovery journal.
 pub mod owner_v2;
 pub mod process_ownership;
+pub mod process_watches;
 /// Read projections, stable pages, and cursor-based transcript views.
 pub mod projections;
 pub mod provider_admission;

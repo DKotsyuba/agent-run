@@ -245,6 +245,8 @@ inventory! {
     131 AdmitManagedEnrollment "admit_managed_enrollment" L N n;
     132 BindOrchestratorPeer "bind_orchestrator_peer" L N n;
     133 ClearCooldown "clear_cooldown" L N n;
+    134 RegisterProcessWatch "register_process_watch" L N n;
+    135 SettleProcessWatches "settle_process_watches" L B n;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -342,6 +344,8 @@ op! {
     FinishTerminal => String;
     PersistRunStats => ();
     RegisterWorkerCatalog => ();
+    RegisterProcessWatch => agent_run_domain::process_watch::WatchReceipt;
+    SettleProcessWatches => ();
     AcceptWorkerFinish => agent_run_domain::worker::FinishReceipt;
     HealthTick => bool;
     AcceptHealthReply => bool;
@@ -525,6 +529,8 @@ op_enum! {
         BeginSupervisorHandoff,
         SetOwner,
         RegisterWorkerCatalog,
+        RegisterProcessWatch,
+        SettleProcessWatches,
         AcceptWorkerFinish,
         HealthTick,
         AcceptHealthReply,
@@ -622,6 +628,7 @@ impl OpKindRef {
         let supervisor = matches!(authority, A::Supervisor { .. });
         match self {
             Self::RegisterWorkerCatalog
+            | Self::RegisterProcessWatch
             | Self::AcceptWorkerFinish
             | Self::AcceptHealthReply
             | Self::NotifyOrchestrator => matches!(authority, A::Worker { .. }),

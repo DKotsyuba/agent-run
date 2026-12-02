@@ -68,6 +68,40 @@ fn v43_migration_leaves_existing_orchestrator_owner_unknown() {
     assert_eq!(store.health().unwrap()["schema_version"], VERSION);
 }
 
+/// v45 data and command identities survive without inventing watch provenance.
+#[test]
+fn v45_migration_preserves_existing_commands_and_has_no_watches() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("state.db");
+    let conn = build_fixture(&path, 45);
+    let commands = conn
+        .query_row("SELECT count(*) FROM commands", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+    drop(conn);
+    let store = agent_run_store::fixture::initialize(home.path()).unwrap();
+    assert_eq!(user_version(&store.conn), 46);
+    assert_eq!(
+        store
+            .conn
+            .query_row("SELECT count(*) FROM commands", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        commands
+    );
+    for table in ["process_watches", "process_watch_requests"] {
+        assert_eq!(
+            store
+                .conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
 fn insert_v1_agents(conn: &Connection) {
     for (index, id) in V1_AGENTS.iter().enumerate() {
         conn.execute(

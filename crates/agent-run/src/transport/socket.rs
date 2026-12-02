@@ -2510,6 +2510,18 @@ async fn serve_endpoints(
             }
         }
     });
+    let watch_service = service.clone();
+    workers.spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sampler = agent_run_core::process_watches::ProcessWatchSampler::default();
+        loop {
+            ticker.tick().await;
+            if let Err(error) = sampler.tick(&watch_service).await {
+                maintenance_diagnostic("process_watch", "observe", &error);
+            }
+        }
+    });
     let refresher = service.clone();
 
     let home = service.home.clone();

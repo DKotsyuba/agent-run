@@ -56,6 +56,15 @@ pub(super) enum ScopePreflightOperation {
     ScopePreflight,
 }
 
+/// Bounded observation with a route fence and request/reply correlation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ObserveProcess {
+    pub observation_id: String,
+    pub route_fingerprint: String,
+    pub request: agent_run_core::process_watches::AccountObservation,
+}
+
 /// Existing start frames stay wire-compatible with the read-only request.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -63,6 +72,7 @@ pub(super) enum Request {
     Start(Start),
     ResumePreflight(ResumePreflight),
     ScopePreflight(ScopePreflight),
+    ObserveProcess(ObserveProcess),
 }
 
 /// The broker permits release only after its startup-owner write is durable.
@@ -81,6 +91,10 @@ pub(super) enum Reply {
         backend: Backend,
     },
     Ready,
+    ProcessObservation {
+        observation_id: String,
+        result: agent_run_core::process_watches::AccountObservationResult,
+    },
     ScopeChecked {
         warnings: Vec<String>,
     },

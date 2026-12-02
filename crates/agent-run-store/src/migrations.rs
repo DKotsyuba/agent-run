@@ -219,6 +219,10 @@ const PENDING_FILES: &[(i64, &str)] = &[
         45,
         include_str!("../../../sql/migrations/045_binding_cooldown_releases.sql"),
     ),
+    (
+        46,
+        include_str!("../../../sql/migrations/046_process_watches.sql"),
+    ),
 ];
 
 /// Every migration file, ordered by the version it produces.

@@ -2,6 +2,7 @@
 use agent_run_domain::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+pub mod watch;
 /// Kernel process identity; optional program metadata never grants signalling rights.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Identity {

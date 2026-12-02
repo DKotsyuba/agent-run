@@ -23,6 +23,33 @@ pub const WORKER_CATALOG_VERSION: u32 = 1;
 /// Reviewed explicit-completion catalog; ordinary/research catalogs stay v1.
 /// v5 adds the optional structured finish result; v4 stays recognized.
 pub const FINISH_CATALOG_VERSION: u32 = 5;
+/// Explicit Codex completion catalog with process observation.
+pub const WATCH_CATALOG_VERSION: u32 = 6;
+/// Selects the supervisor-frozen watch-capable catalog for the native MCP.
+pub const WATCH_ENV: &str = "AGENT_RUN_WORKER_WATCH";
+
+/// Catalog for an explicit worker with the process-observation opt-in.
+pub fn watch_tools_json(managed: bool) -> Vec<Value> {
+    let mut tools = if managed {
+        managed_tools_json()
+    } else {
+        finish_tools_json(false)
+    };
+    tools.push(crate::process_watch::tool_json());
+    tools
+}
+
+/// Fingerprint the v6 inventory including the role-specific watch schema.
+pub fn watch_catalog_digest(managed: bool) -> String {
+    crate::canonical::sha256_hex(&serde_json::json!(watch_tools_json(managed)), true)
+}
+
+/// Test whether a digest represents either exact watch-capable tool inventory.
+pub fn known_watch_catalog(digest: &str) -> bool {
+    [false, true]
+        .into_iter()
+        .any(|managed| watch_catalog_digest(managed) == digest)
+}
 /// Explicit-completion catalog versions that remain health-capable: the
 /// current one and v4, registered by workers launched before the upgrade.
 pub const HEALTH_CATALOG_VERSIONS: [u32; 2] = [4, FINISH_CATALOG_VERSION];
@@ -332,6 +359,7 @@ fn known_v4_catalog(digest: &str) -> bool {
 pub fn known_worker_catalog(version: u32, digest: &str) -> bool {
     (version == WORKER_CATALOG_VERSION
         && (digest == worker_catalog_digest() || digest == research_catalog_digest()))
+        || (version == WATCH_CATALOG_VERSION && known_watch_catalog(digest))
         || (version == 4 && known_v4_catalog(digest))
         || (version == FINISH_CATALOG_VERSION
             && (digest == finish_catalog_digest(false)
@@ -547,6 +575,8 @@ pub enum WorkerTool {
     Notify,
     /// Atomically save a report within frozen research workdir authority.
     SaveReport,
+    /// Register a process watch for this worker session.
+    WatchProcess,
 }
 
 impl WorkerTool {
@@ -557,6 +587,7 @@ impl WorkerTool {
             Self::HealthReply => "health_reply",
             Self::Notify => "notify_orchestrator",
             Self::SaveReport => "save_report",
+            Self::WatchProcess => "watch_process",
         }
     }
 
@@ -567,6 +598,7 @@ impl WorkerTool {
             (Self::HealthReply.as_str(), Self::HealthReply),
             (Self::Notify.as_str(), Self::Notify),
             (Self::SaveReport.as_str(), Self::SaveReport),
+            (Self::WatchProcess.as_str(), Self::WatchProcess),
         ]
         .into_iter()
         .find(|(candidate, _)| *candidate == name)
@@ -576,7 +608,7 @@ impl WorkerTool {
 
 /// Private broker envelope for one named worker tool; the credentials are the
 /// same hidden capability fields as [`WorkerCall`] and are never echoed back.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerToolCall {
     /// Exact execution that owns the capability.

@@ -114,6 +114,48 @@ pub(super) async fn preflight_resume(
     }
 }
 
+/// Execute one bounded account observation, checking the configured UID and
+/// the exact request correlation before consuming its result.
+pub(super) async fn observe_process(
+    route: agent_run_core::system_launch::SystemRoute,
+    uid: u32,
+    request: agent_run_core::process_watches::AccountObservation,
+) -> agent_run_domain::Result<agent_run_core::process_watches::AccountObservationResult> {
+    let unavailable = || agent_run_domain::Error::Unsupported("observation_unavailable".into());
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let stream = tokio::time::timeout_at(
+        deadline.into(),
+        tokio::net::UnixStream::connect(&route.worker_socket),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+    if stream.peer_cred().map_err(|_| unavailable())?.uid() != uid {
+        return Err(unavailable());
+    }
+    let mut stream = stream.into_std().map_err(|_| unavailable())?;
+    let observation_id = uuid::Uuid::new_v4().simple().to_string();
+    let request = wire::ObserveProcess {
+        observation_id: observation_id.clone(),
+        route_fingerprint: route.fingerprint.as_str().to_owned(),
+        request,
+    };
+    let reply = tokio::task::spawn_blocking(move || {
+        wire::write_until(&mut stream, &request, deadline)?;
+        wire::read_until::<Reply>(&mut stream, deadline)
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+    match reply {
+        Reply::ProcessObservation {
+            observation_id: observed,
+            result,
+        } if observation_id == observed => Ok(result),
+        _ => Err(unavailable()),
+    }
+}
+
 /// Keeps native I/O errors out of the public continuation response.
 fn preflight_io_error(error: io::Error) -> agent_run_domain::Error {
     use agent_run_core::system_launch::ResumePreflightFailure as Failure;

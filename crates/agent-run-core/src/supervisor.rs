@@ -2059,6 +2059,16 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             None
         };
         if planned.role.worker_mcp {
+            if identity.authority.harness == HarnessId::Codex
+                && identity.provider_config.process_observation.watch_enabled
+                && row.request.explicit_finish
+                && !planned.role.research_tools_only()
+            {
+                planned
+                    .launch
+                    .environment
+                    .insert(agent_run_domain::worker::WATCH_ENV.into(), "1".into());
+            }
             let pooled =
                 managed_selection.is_none() && crate::pool_chat::has_seat(store.conn(), id)?;
             planned.launch.environment.insert(

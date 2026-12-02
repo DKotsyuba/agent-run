@@ -1,6 +1,8 @@
 //! Descriptor-anchored local storage. No symlinks are followed inside an owned tree.
 mod cloning;
+pub mod observation;
 mod temp_authority;
+
 use agent_run_domain::{Error, Result, error::invalid};
 use sha2::{Digest, Sha256};
 use std::{

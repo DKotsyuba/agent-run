@@ -4,6 +4,12 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in process watches for explicit-finish Codex workers. Watch receipts and
+  completion bindings survive broker restarts, and a verified exit can wake the
+  same worker session at its next idle boundary.
+
 ### Fixed
 
 - Preserve the sealed provider configuration of older lineages during resume

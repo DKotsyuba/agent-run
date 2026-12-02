@@ -612,6 +612,11 @@ impl Process {
         self.redactor.redact(text)
     }
 
+    /// Screen process text using this supervisor's original launch context.
+    pub fn screen_process_text(&self, text: &str, lines: usize, bytes: usize) -> String {
+        self.redactor.screen_process_text(text, lines, bytes)
+    }
+
     /// Reports whether `text` contains this launch's secret material, per
     /// [`Redactor::contains_secret`]; harmless JSON formatting does not count.
     pub fn contains_secret(&self, text: &str) -> bool {

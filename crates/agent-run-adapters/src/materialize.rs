@@ -948,10 +948,15 @@ fn materialize_with_provider(
                 if managed && name == agent_run_domain::worker::SERVER_NAME {
                     t.insert(
                         "enabled_tools".into(),
-                        toml::Value::Array(vec![
-                            toml::Value::String("finish".into()),
-                            toml::Value::String("health_reply".into()),
-                        ]),
+                        toml::Value::Array(
+                            managed_selection
+                                .and_then(|selection| selection.inventory.get(name))
+                                .ok_or_else(|| invalid("managed worker catalog is missing"))?
+                                .iter()
+                                .cloned()
+                                .map(toml::Value::String)
+                                .collect(),
+                        ),
                     );
                 }
                 servers.insert(name.clone(), toml::Value::Table(t));

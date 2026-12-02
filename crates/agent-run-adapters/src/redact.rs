@@ -71,6 +71,40 @@ impl Redactor {
             .unwrap_or_else(|_| redact_literals(text, &self.literals))
     }
 
+    /// Screen bounded process text for the native wake. Conservative line
+    /// suppression covers credential-shaped prose and malformed structures;
+    /// launch literals are removed across lines before that filter.
+    pub fn screen_process_text(&self, text: &str, max_lines: usize, max_bytes: usize) -> String {
+        static CREDENTIAL_FORM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)([a-z0-9_-]*(?:key|token|secret|password|credential)[a-z0-9_-]*[\s\x22]*[:=]|--[a-z0-9_-]*(?:key|token|secret|password|credential)[a-z0-9_-]*|://[^\s/@]+@|\b(?:bearer|basic)\s+\S+)")
+                .expect("fixed credential forms")
+        });
+        let safe = redact_literals(text, &self.literals);
+        let mut lines = Vec::new();
+        for line in safe.lines().rev().take(max_lines.min(200)) {
+            if line.chars().any(|c| c.is_control() && c != '\t')
+                || CREDENTIAL_FORM.is_match(line)
+                || self.contains_secret(line)
+                || self.literals.iter().any(|literal| {
+                    let end = line.len().min(literal.len().saturating_sub(1));
+                    (1..=end)
+                        .any(|len| literal.is_char_boundary(len) && line.ends_with(&literal[..len]))
+                })
+            {
+                lines.push("<redacted>".to_owned());
+            } else {
+                lines.push(self.redact(line));
+            }
+        }
+        lines.reverse();
+        let text = lines.join("\n");
+        let mut start = text.len().saturating_sub(max_bytes);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text[start..].to_owned()
+    }
+
     /// The finish-summary admission predicate: whether `text` holds a
     /// launch-secret literal in its raw bytes, or, when the trimmed text is
     /// one JSON document, a literal in any decoded key or string, or a string

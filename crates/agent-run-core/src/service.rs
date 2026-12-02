@@ -234,7 +234,9 @@ pub struct Service {
     /// Pool-owned schemas shared by all MCP clients of an active attempt.
     pub(crate) pool_catalogs: crate::pool_chat::CatalogCache,
     /// Optional root-coordinated launcher; ordinary per-user services keep `None`.
-    system_launcher: Option<Arc<dyn crate::system_launch::SystemLauncher>>,
+    pub(crate) system_launcher: Option<Arc<dyn crate::system_launch::SystemLauncher>>,
+    /// Limits concurrent account-local watch admissions, including blocking I/O.
+    pub(crate) watch_admission: Arc<tokio::sync::Semaphore>,
 }
 /// One immutable configuration revision retained between service calls.
 #[derive(Clone)]
@@ -429,6 +431,7 @@ impl Service {
             config: Arc::new(RwLock::new(None)),
             writer: None,
             system_launcher: None,
+            watch_admission: Arc::new(tokio::sync::Semaphore::new(4)),
             peer_uid: None,
             pool_catalogs: Default::default(),
         }

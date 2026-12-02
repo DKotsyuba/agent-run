@@ -299,6 +299,16 @@ impl Store<'_> {
         id: &AgentId,
         allow_native_wake: bool,
     ) -> Result<Option<(i64, String, Value)>> {
+        self.claim_command_for_attempt(id, allow_native_wake, None)
+    }
+
+    /// Claim through the exact supervisor writer authority when available.
+    pub(crate) fn claim_command_for_attempt(
+        &mut self,
+        id: &AgentId,
+        allow_native_wake: bool,
+        attempt: Option<&str>,
+    ) -> Result<Option<(i64, String, Value)>> {
         crate::persistence(
             agent_run_domain::error::PersistenceOperation::CommandClaim,
             || {
@@ -319,6 +329,10 @@ impl Store<'_> {
                     tx.commit()?;
                     return Ok(None);
                 };
+                if !crate::process_watches::claim(&tx, id.as_str(), command_id, attempt)? {
+                    tx.commit()?;
+                    return Ok(None);
+                }
                 let changed = tx.execute(
             "UPDATE commands SET state='claimed',claimed_at=? WHERE id=? AND state='pending'",
             params![now(), command_id],
@@ -344,10 +358,13 @@ impl Store<'_> {
         crate::persistence(
             agent_run_domain::error::PersistenceOperation::CommandWrite,
             || {
-                let changed = self.conn.execute("UPDATE commands SET state='completed',completed_at=?,result_json=? WHERE id=? AND agent_id=? AND state='claimed'", params![now(), serde_json::to_string(result)?, command_id, id.as_str()])?;
+                let tx = crate::writer::WriteTx::begin(&self.conn)?;
+                let changed = tx.execute("UPDATE commands SET state='completed',completed_at=?,result_json=? WHERE id=? AND agent_id=? AND state='claimed'", params![now(), serde_json::to_string(result)?, command_id, id.as_str()])?;
                 if changed != 1 {
                     return Err(Error::Conflict);
                 }
+                crate::process_watches::record_input(&tx, command_id, result)?;
+                tx.commit()?;
                 Ok(())
             },
         )

@@ -772,3 +772,28 @@ matcher to Codex's native tool names (see Codex tool names); an ordinary Codex
 launch receives configured matchers verbatim, and Codex names the leader's
 tools `mcp__agent_pool_leader__<tool>`, so the hook above would not gate them.
 Do not run a pool leader on Codex.
+
+
+## Process observation
+
+The optional credential-free section has three independent switches. Their
+defaults are false.
+
+```toml
+[process_observation]
+watch_enabled = true
+owner_view_enabled = false
+file_output_enabled = false
+```
+
+`watch_enabled` admits new process watches in eligible explicit-finish Codex
+executions. The worker catalog is frozen at admission. Current policy can
+disable new registrations without discarding existing observations.
+
+`file_output_enabled` permits a screened wake tail from an admitted log under
+an eligible workdir. Disable it to suppress further file reads. The Linux file
+reader requires an existing worker-owned, single-link regular file on a
+supported local filesystem.
+
+`owner_view_enabled` reserves the independent owner-view policy. Owner socket
+reads are introduced separately.

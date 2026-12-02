@@ -588,6 +588,9 @@ pub struct ProviderConfig {
     /// Absent configurations preserve the existing temporary-directory behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_temp: Option<WorkerTemp>,
+    /// Independent process observation opt-ins.
+    #[serde(default, skip_serializing_if = "ProcessObservation::is_disabled")]
+    pub process_observation: ProcessObservation,
     /// Existing service lifecycle controls.
     #[serde(default)]
     pub core: Core,
@@ -620,6 +623,23 @@ pub struct ProviderConfig {
     /// Arbitrary named providers, resolved against the account registry.
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
+}
+
+/// Independent opt-ins for process observation. Omission preserves historical
+/// snapshot digests and leaves all process features disabled.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessObservation {
+    pub watch_enabled: bool,
+    pub owner_view_enabled: bool,
+    pub file_output_enabled: bool,
+}
+
+impl ProcessObservation {
+    /// Whether omission would preserve all policy values.
+    pub fn is_disabled(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl ProviderConfig {

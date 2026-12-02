@@ -65,6 +65,22 @@ impl SystemLauncher for BrokerLauncher {
         })
     }
 
+    /// Sample through the configured account-owned launcher.
+    fn observe_process(
+        &self,
+        route: SystemRoute,
+        uid: u32,
+        request: agent_run_core::process_watches::AccountObservation,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<agent_run_core::process_watches::AccountObservationResult>>
+                + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(super::client::observe_process(route, uid, request))
+    }
+
     /// Records the launch, requests one supervisor, and releases its capability
     /// only after the broker and frozen-route ownership fence is durable.
     fn launch(
