@@ -784,16 +784,20 @@ defaults are false.
 watch_enabled = true
 owner_view_enabled = false
 file_output_enabled = false
+owner_peer_uids = []
 ```
 
 `watch_enabled` admits new process watches in eligible explicit-finish Codex
 executions. The worker catalog is frozen at admission. Current policy can
 disable new registrations without discarding existing observations.
 
-`file_output_enabled` permits a screened wake tail from an admitted log under
-an eligible workdir. Disable it to suppress further file reads. The Linux file
-reader requires an existing worker-owned, single-link regular file on a
+`file_output_enabled` permits screened tails for watch notices and the owner
+process view. Disable it to suppress further file reads. Eligible files are
+worker-owned, single-link regular files under frozen output roots on a
 supported local filesystem.
 
-`owner_view_enabled` reserves the independent owner-view policy. Owner socket
-reads are introduced separately.
+`owner_view_enabled` enables the versioned process view on the Unix socket.
+The private endpoint uses its verified same-UID peer. Linux shared and group
+endpoints also require the peer UID in `owner_peer_uids`. The list defaults
+to empty and accepts up to 256 UIDs. Assigning a socket group grants transport
+access. Process observation additionally requires an owner UID.

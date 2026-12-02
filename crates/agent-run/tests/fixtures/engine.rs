@@ -573,6 +573,23 @@ fn main() {
         // descendant while this leader is still alive.
         std::thread::sleep(Duration::from_millis(500));
     }
+    if task == "fixture:owner-processes" {
+        let log = std::fs::OpenOptions::new()
+            .append(true)
+            .open("process.log")
+            .expect("fixture process log");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--child-sleep", "20"])
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("fixture process spawn");
+        std::fs::write("process.pid", child.id().to_string()).unwrap();
+        wait_marker("process-release");
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
     if task == "fixture:escaped-descendant" {
         use std::os::unix::process::CommandExt;
 

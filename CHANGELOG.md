@@ -6,6 +6,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ### Added
 
+- Add an opt-in Unix socket process view for owners, with exact execution
+  fencing, bounded resource samples and screened tails from eligible files.
 - Opt-in process watches for explicit-finish Codex workers. Watch receipts and
   completion bindings survive broker restarts, and a verified exit can wake the
   same worker session at its next idle boundary.

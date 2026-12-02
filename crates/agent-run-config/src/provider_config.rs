@@ -627,12 +627,15 @@ pub struct ProviderConfig {
 
 /// Independent opt-ins for process observation. Omission preserves historical
 /// snapshot digests and leaves all process features disabled.
-#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessObservation {
     pub watch_enabled: bool,
     pub owner_view_enabled: bool,
     pub file_output_enabled: bool,
+    /// Kernel peer UIDs authorized on group-accessible sockets.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub owner_peer_uids: Box<std::collections::BTreeSet<u32>>,
 }
 
 impl ProcessObservation {
@@ -710,6 +713,12 @@ impl ProviderConfig {
     /// A file with neither harnesses nor providers is the explicitly empty
     /// catalog a fresh `init` writes: valid, with nothing to start or collect.
     pub fn validate(&mut self, home: &Path) -> Result<()> {
+        let owners = &self.process_observation.owner_peer_uids;
+        if owners.len() > 256 || owners.contains(&u32::MAX) {
+            return Err(invalid(
+                "process observation permits at most 256 valid owner peer UIDs",
+            ));
+        }
         if self.worker_temp.as_ref().is_some_and(|temp| {
             !temp.root.is_absolute()
                 || temp.root == Path::new("/")

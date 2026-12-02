@@ -71,10 +71,25 @@ impl AdmittedLog {
         self.root.join(&self.relative)
     }
 
+    /// Compare a safely admitted file to a separately observed device/inode.
+    pub fn file_identity(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
+
+    /// Read the bounded owner suffix, including text present at admission.
+    pub fn read_owner_suffix(&self) -> Result<LogSuffix> {
+        self.read_window(0, None)
+    }
+
     /// Read the bounded suffix after admission EOF. This discards incomplete
     /// lines at the read boundary and reports whether a full marker line was
     /// present. The caller must screen the raw text before projecting it.
     pub fn read_suffix(&self, marker_digest: Option<&str>) -> Result<LogSuffix> {
+        self.read_window(self.original_eof, marker_digest)
+    }
+
+    /// Reopen the pinned inode and read a stable suffix at or above the floor.
+    fn read_window(&self, floor: u64, marker_digest: Option<&str>) -> Result<LogSuffix> {
         let reopen = || {
             let directory = super::Dir::open_searchable(&self.root).map_err(|_| unavailable())?;
             let metadata = directory.0.metadata().map_err(|_| unavailable())?;
@@ -93,7 +108,7 @@ impl AdmittedLog {
         if eof < self.original_eof {
             return Err(unavailable());
         }
-        let offset = self.original_eof.max(eof.saturating_sub(WINDOW));
+        let offset = floor.max(eof.saturating_sub(WINDOW - 1));
         let preceding = if offset == 0 {
             b'\n'
         } else {
@@ -115,13 +130,16 @@ impl AdmittedLog {
             return Err(unavailable());
         }
         let (bytes, truncated) = if preceding == b'\n' {
-            (&bytes[..], offset > self.original_eof)
+            (&bytes[..], offset > floor)
         } else {
             let first = bytes.iter().position(|byte| *byte == b'\n');
             (first.map_or(&[][..], |index| &bytes[index + 1..]), true)
         };
         let text = std::str::from_utf8(bytes).map_err(|_| unavailable())?;
-        if text.contains('\0') {
+        if text
+            .bytes()
+            .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\r' | b'\n' | 0x1b))
+        {
             return Err(unavailable());
         }
         let marker_seen = marker_digest.is_some_and(|digest| {

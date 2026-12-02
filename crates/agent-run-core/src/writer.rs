@@ -198,6 +198,39 @@ impl WriterHandle {
             );
     }
 
+    /// Screen a transient projection using only the currently verified launch.
+    pub(crate) fn screen_process_text(
+        &self,
+        execution: &AgentId,
+        attempt: &str,
+        text: &str,
+        lines: usize,
+        bytes: usize,
+    ) -> Option<String> {
+        let guards = self.finish_guards.lock().ok()?;
+        let guard = guards.get(&(execution.clone(), attempt.to_owned()))?;
+        Some(guard.redactor.screen_process_text(text, lines, bytes))
+    }
+
+    /// Screen a bounded file window with the currently verified launch context.
+    pub(crate) fn screen_process_window(
+        &self,
+        execution: &AgentId,
+        attempt: &str,
+        raw: &agent_run_platform::fs::observation::LogSuffix,
+        lines: usize,
+        bytes: usize,
+    ) -> Option<(String, bool)> {
+        let redactor = self
+            .finish_guards
+            .lock()
+            .ok()?
+            .get(&(execution.clone(), attempt.to_owned()))?
+            .redactor
+            .clone();
+        Some(redactor.screen_process_window(&raw.text, raw.truncated, lines, bytes))
+    }
+
     /// Removes the context only if `connection` installed the current one, so
     /// a stale connection closing never deletes its replacement's context.
     pub(crate) fn retire_finish_guard(&self, execution: &AgentId, attempt: &str, connection: u64) {

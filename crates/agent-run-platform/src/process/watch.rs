@@ -112,7 +112,7 @@ fn ancestry(harness: &Identity, target: &Identity) -> io::Result<Vec<String>> {
 
 /// Capture the exact incarnation and validate Linux namespace and effective UID.
 #[cfg(target_os = "linux")]
-fn capture(identity: &Identity) -> io::Result<WatchIdentity> {
+pub fn capture(identity: &Identity) -> io::Result<WatchIdentity> {
     let incarnation = super::kernel_incarnation(identity)?;
     Ok(WatchIdentity {
         pid: identity.pid,
@@ -132,7 +132,7 @@ fn boot_id() -> io::Result<String> {
 
 /// Capture macOS identity and effective UID using the kernel BSD record.
 #[cfg(target_os = "macos")]
-fn capture(identity: &Identity) -> io::Result<WatchIdentity> {
+pub fn capture(identity: &Identity) -> io::Result<WatchIdentity> {
     // SAFETY: proc_bsdinfo is plain data and the call fills at most one record.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as libc::c_int;

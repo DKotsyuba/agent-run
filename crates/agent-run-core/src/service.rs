@@ -230,7 +230,9 @@ pub struct Service {
     config: Arc<RwLock<Option<CachedConfig>>>,
     /// Producer lanes of the resident writer; `None` until the broker attaches
     /// its writer (a service without one cannot mutate durable state).
-    writer: Option<BrokerWriter>,
+    pub(crate) writer: Option<BrokerWriter>,
+    /// Shared owner process sampler and admission budgets.
+    pub(crate) owner_processes: Arc<crate::owner_processes::Sampler>,
     /// Pool-owned schemas shared by all MCP clients of an active attempt.
     pub(crate) pool_catalogs: crate::pool_chat::CatalogCache,
     /// Optional root-coordinated launcher; ordinary per-user services keep `None`.
@@ -430,6 +432,7 @@ impl Service {
             home,
             config: Arc::new(RwLock::new(None)),
             writer: None,
+            owner_processes: Arc::default(),
             system_launcher: None,
             watch_admission: Arc::new(tokio::sync::Semaphore::new(4)),
             peer_uid: None,

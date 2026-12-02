@@ -247,7 +247,7 @@ fn prepare(
 
 /// Admit from the frozen workdir, native writable roots or the verified
 /// execution-specific scratch directory. All roots exclude private state.
-fn admit_log(
+pub(crate) fn admit_log(
     home: &Path,
     private: &Path,
     row: &agent_run_store::Record,
@@ -659,4 +659,14 @@ fn reclaim_prepared(conn: &rusqlite::Connection, directory: &fs::Dir, at: f64) -
         }
     }
     Ok(())
+}
+
+/// Retrieve a sealed local watch projection for screening by its caller.
+pub(crate) fn owner_log(
+    home: &Path,
+    run: &crate::domain::AgentId,
+    key: &str,
+) -> Option<(Option<String>, Option<AdmittedLog>)> {
+    let locator = read_locator(home, home, run, key)?;
+    Some((locator.label, locator.file))
 }

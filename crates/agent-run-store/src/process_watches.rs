@@ -661,6 +661,87 @@ pub fn predecessor(
     ).optional()?.ok_or_else(|| invalid("stale_process_watch"))
 }
 
+/// Retained watch evidence and its account-private locator reference.
+pub struct OwnerWatch {
+    pub id: String,
+    pub identity: WatchIdentity,
+    pub attempt: String,
+    pub source_ref: Option<String>,
+    pub state: String,
+    pub observed_exit_at: Option<f64>,
+    pub exit_reason: Option<String>,
+}
+
+/// Read exact-origin watches in bounded display order.
+pub fn owner_watches(conn: &Connection, run: &str) -> Result<Vec<OwnerWatch>> {
+    let mut statement = conn.prepare(
+        "SELECT w.id,w.pid,w.uid,w.boot_id,w.namespace_inode,w.start_token,w.started_at_ms,
+                t.id,w.source_ref,w.state,w.observed_exit_at,w.exit_reason
+         FROM process_watches w JOIN attempts t ON t.id=w.origin_attempt_id
+         WHERE t.agent_id=?1 AND w.state IN ('live','unavailable','exited')
+         ORDER BY w.state='exited',w.observed_exit_at DESC,w.id LIMIT 65",
+    )?;
+    Ok(statement
+        .query_map([run], |row| {
+            Ok(OwnerWatch {
+                id: row.get(0)?,
+                identity: read_identity(row, 1)?,
+                attempt: row.get(7)?,
+                source_ref: row.get(8)?,
+                state: row.get(9)?,
+                observed_exit_at: row.get(10)?,
+                exit_reason: row.get(11)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Resolve the same provider execution fence used by versioned status.
+pub fn owner_execution_ref(
+    conn: &Connection,
+    run: &agent_run_domain::domain::AgentId,
+) -> Result<Option<agent_run_domain::batch::ExecutionRef>> {
+    if crate::status::verified_provider_request(conn, run)?.is_none() {
+        return Ok(None);
+    }
+    let first: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT id,selected_account_id FROM attempts WHERE agent_id=? AND number=1",
+            [run.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(first.and_then(|(id, account)| {
+        account?
+            .parse::<agent_run_domain::catalog::AccountId>()
+            .ok()?;
+        agent_run_domain::batch::ExecutionRef::from_first_provider_attempt(run, &id).ok()
+    }))
+}
+
+/// Read bounded exact-attempt harness and captured descendant identities.
+pub fn owner_members(
+    conn: &Connection,
+    run: &str,
+) -> Result<Vec<(String, bool, agent_run_platform::process::Identity)>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id,1,p.leader_json FROM attempts t JOIN process_ownership p
+           ON p.owner_kind='attempt' AND p.owner_id=t.id WHERE t.agent_id=?1
+         UNION ALL
+         SELECT t.id,0,p.identity_json FROM attempts t JOIN process_members p
+           ON p.owner_kind='attempt' AND p.owner_id=t.id WHERE t.agent_id=?1
+         LIMIT 4097",
+    )?;
+    let rows = stmt.query_map([run], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+    })?;
+    rows.map(|row| {
+        let (attempt, root, identity) = row?;
+        Ok((attempt, root, serde_json::from_str(&identity)?))
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

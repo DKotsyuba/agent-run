@@ -241,6 +241,9 @@ fn process_watch_log_is_positional_and_inode_fenced() {
     let suffix = log.read_suffix(Some(&sha256(b"done"))).unwrap();
     assert_eq!(suffix.text, "done\n");
     assert!(suffix.marker_seen);
+    let owner = log.read_owner_suffix().unwrap();
+    assert_eq!(owner.text, "old\ndone\n");
+    assert!(!owner.truncated);
     assert_eq!(writer.stream_position().unwrap(), before);
     let alias = dir.path().join("hard-link");
     std::fs::hard_link(&file, &alias).unwrap();
@@ -249,6 +252,12 @@ fn process_watch_log_is_positional_and_inode_fenced() {
     let symlink = dir.path().join("symbolic-link");
     std::os::unix::fs::symlink(&file, &symlink).unwrap();
     assert!(AdmittedLog::admit(dir.path(), &symlink, uid, &[]).is_err());
+    let magic = dir.path().join("magic-link");
+    use std::os::fd::AsRawFd;
+    std::os::unix::fs::symlink(format!("/proc/self/fd/{}", writer.as_raw_fd()), &magic).unwrap();
+    assert!(AdmittedLog::admit(dir.path(), &magic, uid, &[]).is_err());
+    writer.write_all(b"binary:\x01\n").unwrap();
+    assert!(log.read_owner_suffix().is_err());
     std::fs::rename(&file, dir.path().join("rotated")).unwrap();
     std::fs::write(&file, "replacement\n").unwrap();
     assert!(log.read_suffix(None).is_err());

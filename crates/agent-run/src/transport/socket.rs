@@ -1235,6 +1235,8 @@ async fn respond_with_access(service: &Service, v: Value, access: SocketAccess) 
             | "batch_receipt"
             | "transcript_exact"
             | "initial_task"
+            | "agent_processes"
+            | "agent_process_output"
             | "_lineage_hold_acquire"
             | "_lineage_hold_lookup"
             | "_lineage_hold_list"
@@ -1269,7 +1271,13 @@ async fn respond_with_access(service: &Service, v: Value, access: SocketAccess) 
     {
         return None;
     }
-    let known = dispatch::is_tool(method)
+    let process_read = matches!(method, "agent_processes" | "agent_process_output");
+    let group_socket = !matches!(access, SocketAccess::Private);
+    if notification && process_read {
+        return None;
+    }
+    let known = process_read
+        || dispatch::is_tool(method)
         || CLI_READ_METHODS.contains(&method)
         || COOLDOWN_METHODS.contains(&method)
         || SERVICE_RESTART_METHODS.contains(&method)
@@ -1315,6 +1323,18 @@ async fn respond_with_access(service: &Service, v: Value, access: SocketAccess) 
             } else {
                 Err(crate::error::invalid("MCP discovery takes no parameters"))
             }
+        } else if process_read {
+            service
+                .owner_process_read(params, method == "agent_process_output", group_socket)
+                .await
+        } else if method == "capabilities" {
+            let mut result = dispatch::call(service, method, params).await;
+            if let Ok(value) = &mut result
+                && let Some(capability) = service.owner_process_capability(group_socket)
+            {
+                value["agent_processes"] = capability;
+            }
+            result
         } else if method == "_runtime_retention" {
             runtime_retention_config(service, &params)
         } else if method == "_system_policy" {
@@ -3991,6 +4011,107 @@ mod tests {
         let slot = gates.accept().unwrap();
         assert_eq!(slot.kind, SlotKind::Full);
         (gates, slot)
+    }
+
+    /// The shared socket authenticates its actual peer and filters both
+    /// discovery and dispatch when the current allowlist changes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owner_process_shared_socket_filters_kernel_peer() {
+        let (_temp, service, id, _) = answer_fixture("fixture");
+        let (execution, store_id) = {
+            let mut store = agent_run_store::fixture::open(&service.home).unwrap();
+            let request = json!({"provider":"mock","model":"fixture","profile":"review",
+                "task":"fixture","workdir":service.home});
+            let mut role_payload = json!({"role_name":"review"});
+            role_payload["config_revision"] =
+                json!(agent_run_domain::canonical::sha256_hex(&role_payload, true));
+            let role = json!({"provider":"mock","harness":"claude-code","connection":{"kind":"native"},
+                "model":"fixture","profile":"review","workdir":service.home,
+                "role_payload":role_payload,"assets_sha256":"0".repeat(64),"eligible_accounts":["fixture"]});
+            let identity = json!({"provider_identity_version":2,"provider_request":request,
+                "replay_request_sha256":agent_run_domain::canonical::sha256_hex(&request,true),
+                "authority":role,"system_route":{"fixture":true}});
+            store
+                .conn
+                .execute(
+                    "UPDATE agents SET identity_json=? WHERE id=?",
+                    rusqlite::params![identity.to_string(), id.as_str()],
+                )
+                .unwrap();
+            let attempt = store.create_attempt(&id, "failed", &json!({})).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE attempts SET selected_account_id='fixture' WHERE id=?",
+                    [&attempt],
+                )
+                .unwrap();
+            (
+                agent_run_domain::batch::ExecutionRef::from_first_provider_attempt(&id, &attempt)
+                    .unwrap(),
+                agent_run_store::store_identity::read(&store.conn).unwrap(),
+            )
+        };
+        let config = service.home.join("config.toml");
+        let base = "schema_version=2\n[process_observation]\nowner_view_enabled=true\n";
+        std::fs::write(&config, base).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        let (gates, slot) = ordinary_slot();
+        let serving = tokio::spawn(connection(
+            server,
+            service,
+            Lanes::new(1),
+            gates,
+            slot,
+            ServeOptions::default(),
+            SocketAccess::SystemGroup,
+        ));
+        let (input, mut output) = client.into_split();
+        let mut input = BufReader::new(input);
+        let selector = json!({"version":1,"agent_id":id,"sequence":1,
+            "expected_store_id":store_id,"expected_execution_ref":execution});
+        for (index, (method, params)) in [
+            ("capabilities", json!({})),
+            ("agent_processes", selector.clone()),
+            ("capabilities", json!({})),
+            ("agent_processes", selector),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 2 {
+                // SAFETY: geteuid reads the effective identity of this socket client.
+                let uid = unsafe { libc::geteuid() };
+                std::fs::write(&config, format!("{base}owner_peer_uids=[{uid}]\n")).unwrap();
+            }
+            frame::write(
+                &mut output,
+                &json!({"jsonrpc":"2.0","id":index,"method":method,"params":params}),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let raw = frame::read(&mut input, MAX_FRAME).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&raw).unwrap();
+            match index {
+                0 => assert!(reply["result"].get("agent_processes").is_none()),
+                1 => assert_eq!(reply["error"]["message"], "owner_peer_required"),
+                2 => assert_eq!(reply["result"]["agent_processes"]["version"], 1),
+                3 => {
+                    assert_eq!(reply["result"]["items"], json!([]), "{reply}");
+                    assert!(
+                        reply["result"]["coverage"]["reasons"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("account_observation_partial"))
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        drop(output);
+        serving.await.unwrap().unwrap();
     }
 
     /// A real framed connection exercises metadata fallback and chunk recovery,

@@ -1821,3 +1821,125 @@ async fn cooldowns_cli_lists_and_clears_with_authenticated_audit() {
         1
     );
 }
+
+/// Sample a real owned descendant and read its shared stdout/stderr inode from
+/// the live broker without reading the harness protocol pipe.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn owner_processes_and_tail_over_live_broker() {
+    let broker = Broker::start_seeded(|home| {
+        let config = home.join("config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(
+            "\n[process_observation]\nowner_view_enabled=true\nfile_output_enabled=true\n",
+        );
+        std::fs::write(config, text).unwrap();
+    })
+    .await;
+    let workdir = tempfile::tempdir().unwrap();
+    let path = workdir.path().canonicalize().unwrap();
+    std::fs::write(
+        path.join("process.log"),
+        "synthetic-token\nowner fixture ✓\n",
+    )
+    .unwrap();
+    let socket = BrokerClient::new(broker.home.join("api.sock"));
+    let caps = socket
+        .call("capabilities", Some(json!({"include_store_id":true})))
+        .await
+        .unwrap();
+    assert_eq!(caps["agent_processes"]["sources"]["stdout"], true);
+    let admitted = socket
+        .call(
+            "start_batch",
+            Some(json!({
+                "request_id":"owner-processes-fixture",
+                "expected_store_id":caps["store_id"],
+                "jobs":[{"provider":"glm-user","model":"fixture","profile":"review",
+                    "explicit_finish":false,"task":"fixture:owner-processes","workdir":path}]
+            })),
+        )
+        .await
+        .unwrap();
+    let job = &admitted["receipt"]["jobs"][0];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(path.join("process.pid"))
+            && let Ok(pid) = pid.parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "fixture did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let selector = json!({"version":1,"agent_id":job["agent_id"],"sequence":job["sequence"],
+        "expected_store_id":caps["store_id"],"expected_execution_ref":job["execution_ref"]});
+    let snapshot = socket
+        .call("agent_processes", Some(selector.clone()))
+        .await
+        .unwrap();
+    let rows = snapshot["items"].as_array().unwrap();
+    let child = rows
+        .iter()
+        .find(|row| row["pid"] == pid)
+        .expect("attributed descendant");
+    let harness = rows
+        .iter()
+        .find(|row| row["attribution"] == "harness")
+        .unwrap();
+    assert_eq!(harness["sources"], json!([]));
+    assert_eq!(child["attribution"], "descendant");
+    assert!(child["cpu_percent"].is_null());
+    assert!(child["rss_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(child["sources"].as_array().unwrap().len(), 1);
+    let mut tail_request = selector.clone();
+    tail_request["process_id"] = child["process_id"].clone();
+    tail_request["source_id"] = child["sources"][0]["source_id"].clone();
+    let tail = socket
+        .call("agent_process_output", Some(tail_request.clone()))
+        .await
+        .unwrap();
+    assert_eq!(tail["text"], "<redacted>\nowner fixture ✓");
+    assert_eq!(tail["availability"], "available");
+    assert_eq!(tail["kind"], "stdout");
+    println!("agent_processes {snapshot}\nagent_process_output {tail}");
+    let rate = socket
+        .call("agent_processes", Some(selector.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        rate.to_string().contains("observation_rate_limited"),
+        "{rate}"
+    );
+    tokio::time::sleep(Duration::from_millis(5250)).await;
+    let second = socket
+        .call("agent_processes", Some(selector.clone()))
+        .await
+        .unwrap();
+    let repeated = second["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["process_id"] == child["process_id"])
+        .unwrap();
+    assert!(repeated["cpu_percent"].as_f64().unwrap() >= 0.0);
+    std::fs::rename(path.join("process.log"), path.join("archived.log")).unwrap();
+    std::fs::write(path.join("process.log"), "new inode\n").unwrap();
+    let rotated = socket
+        .call("agent_process_output", Some(tail_request))
+        .await
+        .unwrap();
+    assert_eq!(rotated["availability"], "unavailable");
+    assert!(rotated["text"].is_null());
+    let mut stale = selector;
+    stale["expected_execution_ref"] = json!(format!("ex1_{}", "0".repeat(64)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let error = socket
+        .call("agent_processes", Some(stale))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, agent_run_domain::Error::Broker { broker_error_code: Some(code), .. } if code == "ExecutionChanged")
+    );
+    std::fs::write(path.join("process-release"), "").unwrap();
+}
