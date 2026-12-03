@@ -2,7 +2,7 @@
 //!
 //! The pace order is quota-only and Run applies the same local eligibility,
 //! cooldowns, pins and ordered fallbacks as the legacy adapter by reusing
-//! [`provider_ranking`](super::provider_ranking). Quota owns every number: this
+//! [`provider_ranking`](crate::capacity::provider_ranking). Quota owns every number: this
 //! module maps each exact binding's decision to a lane verdict and never
 //! recomputes pace. Paid and reset credits stay separate from pace and never
 //! revive an exhausted or reserve-blocked binding.
