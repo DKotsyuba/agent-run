@@ -425,6 +425,9 @@ pub struct ProviderSettings {
     /// Optional OpenCode provider ID, matching each native model reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_provider: Option<String>,
+    /// Absolute Markdown source for system instructions on Claude Code or OpenCode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_instructions_file: Option<PathBuf>,
     /// Protocol credential family, matched against harness and accounts.
     pub auth_family: AuthFamily,
     /// Explicit model offerings and native model aliases.
@@ -1164,6 +1167,21 @@ impl ProviderConfig {
             }
         }
         for (id, provider) in &self.providers {
+            if let Some(path) = &provider.worker_instructions_file {
+                if !path.is_absolute() || !path.is_file() {
+                    return Err(invalid(
+                        "worker_instructions_file must be an absolute path to an existing regular file",
+                    ));
+                }
+                if !matches!(
+                    provider.harness,
+                    HarnessId::ClaudeCode | HarnessId::OpenCode
+                ) {
+                    return Err(invalid(
+                        "worker_instructions_file requires Claude Code or OpenCode",
+                    ));
+                }
+            }
             if matches!(
                 provider.limits_source,
                 LimitsSource::Lua | LimitsSource::CodexAppserver

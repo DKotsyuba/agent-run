@@ -510,6 +510,7 @@ struct ProviderAssets<'a> {
     native_model: &'a str,
     config_sha256: &'a str,
     opencode: Option<&'a super::provider::OpenCodeProviderSeal>,
+    worker_instructions: Option<&'a str>,
 }
 
 /// Seals provider-specific native settings (including optional Codex telemetry) and launch metadata into
@@ -532,6 +533,7 @@ pub(crate) fn materialize_provider(
     native_model: &str,
     config_sha256: &str,
     opencode: Option<&super::provider::OpenCodeProviderSeal>,
+    worker_instructions: Option<&str>,
     admitted_skills: &[ResolvedSkill],
     managed: Option<&super::managed_role::Selection>,
     codex_otel: Option<&agent_run_config::provider_config::CodexOtel>,
@@ -548,6 +550,7 @@ pub(crate) fn materialize_provider(
             native_model,
             config_sha256,
             opencode,
+            worker_instructions,
         }),
         Some(admitted_skills),
         managed,
@@ -1177,6 +1180,7 @@ fn materialize_with_provider(
         native_model,
         config_sha256,
         opencode,
+        worker_instructions,
     }) = provider
     {
         let mut launch = json!({
@@ -1196,6 +1200,11 @@ fn materialize_with_provider(
         });
         if let Some(opencode) = opencode {
             launch["opencode"] = serde_json::to_value(opencode)?;
+        }
+        if let Some(instructions) = worker_instructions {
+            let bytes = instructions.as_bytes();
+            p.file(super::provider::WORKER_INSTRUCTIONS_ASSET, bytes, 0o600)?;
+            launch["worker_instructions_sha256"] = json!(fs::sha256(bytes));
         }
         p.json("provider-launch.json", &launch)?;
     }

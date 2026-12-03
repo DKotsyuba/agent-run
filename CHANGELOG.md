@@ -2,6 +2,14 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## Unreleased
+
+### Added
+
+- Claude Code and OpenCode providers can set `worker_instructions_file` to
+  append provider-wide Markdown rules to each worker's system prompt. Resumes
+  reuse the rules captured at the original launch.
+
 ## 0.37.2
 
 ### Added

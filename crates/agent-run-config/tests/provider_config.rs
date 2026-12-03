@@ -66,6 +66,39 @@ account = "acct-glm"
     )
 }
 
+/// Live configuration requires an existing absolute source and hashes its path.
+#[test]
+fn worker_instructions_file_config() {
+    let home = tempfile::tempdir().unwrap();
+    let text = document(home.path());
+    let with_path = |path: &Path| {
+        text.replace(
+            "[providers.glm]\n",
+            &format!("[providers.glm]\nworker_instructions_file = {:?}\n", path),
+        )
+    };
+    let path = home.path().join("rules.md");
+    for invalid_path in [Path::new("rules.md"), &path] {
+        let error = ProviderConfig::parse(&with_path(invalid_path), home.path()).unwrap_err();
+        assert!(error.to_string().contains("worker_instructions_file"));
+    }
+    fs::write(&path, "Check the results.").unwrap();
+    let configured = ProviderConfig::parse(&with_path(&path), home.path()).unwrap();
+    let absent = ProviderConfig::parse(&text, home.path()).unwrap();
+    assert_eq!(
+        configured.providers[&"glm".parse().unwrap()]
+            .worker_instructions_file
+            .as_ref(),
+        Some(&path),
+    );
+    assert!(
+        serde_json::to_value(&absent).unwrap()["providers"]["glm"]
+            .get("worker_instructions_file")
+            .is_none()
+    );
+    assert_ne!(configured.snapshot().unwrap(), absent.snapshot().unwrap());
+}
+
 /// Ordered Claude bindings are opt-in and leave legacy normalized snapshots unchanged.
 #[test]
 fn ordered_accounts_preserve_snapshots_and_validate_connections() {
