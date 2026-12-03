@@ -27,6 +27,8 @@ const READ_BUDGET: Duration = Duration::from_millis(250);
 /// Existing maximum wait for the writer acknowledgement.
 const WRITE_BUDGET: Duration = Duration::from_millis(500);
 const MAX_LISTED_AGENTS: usize = 5;
+/// Most unrated agents one reminder line names (task records v1, section 8.5).
+const MAX_UNRATED: usize = 3;
 const SILENCE_THRESHOLD_SECONDS: f64 = 60.0;
 
 /// The visible context outcome for one host turn.
@@ -126,6 +128,10 @@ async fn build_inner(
         return Err(invalid("now must be a finite nonnegative number"));
     }
     let budget = max_chars.min(CONTEXT_HARD_LIMIT_CHARS);
+    // The unrated-agent reminder runs only with the Stats exporter enabled.
+    let reminders = providers
+        .as_ref()
+        .is_some_and(|(config, _)| config.stats.enabled_socket().is_some());
     if budget == 0 && advisory {
         return Ok(ContextResult {
             orchestrator_session_id: None,
@@ -159,6 +165,28 @@ async fn build_inner(
         };
         Ok::<_, Error>((session, agents))
     })();
+    let unrated = match active
+        .as_ref()
+        .ok()
+        .and_then(|(session, _)| session.as_ref())
+    {
+        Some(session) if reminders => {
+            match agent_run_store::task_records::unrated_candidates(
+                &store.conn,
+                session,
+                now,
+                MAX_UNRATED,
+            ) {
+                Ok(candidates) => candidates,
+                Err(error) if advisory => {
+                    log_failure(&error, None);
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        _ => Vec::new(),
+    };
     let (prior_session, agents, active_unavailable) = match active {
         Ok((session, agents)) => (session, agents, false),
         Err(error) if advisory => {
@@ -181,6 +209,19 @@ async fn build_inner(
             digest(&format!("{active_slot}:{active_key}")),
         );
     }
+    // At most one reminder line naming each unrated execution once; it is
+    // shown only when it fits the remaining character budget.
+    let (unrated_text, reminded) = match agent_run_store::task_records::reminder_line(&unrated) {
+        Some((line, count)) if line.chars().count() + active_text.chars().count() < budget => {
+            components.insert("unrated".into(), digest(&line));
+            let reminded: Vec<_> = unrated[..count]
+                .iter()
+                .map(|candidate| candidate.execution_id.clone())
+                .collect();
+            (line, reminded)
+        }
+        _ => (String::new(), Vec::new()),
+    };
     drop(snapshot);
     drop(store);
     let context_key = combine_key("", components.get("active").map_or("", String::as_str));
@@ -210,24 +251,32 @@ async fn build_inner(
                     reference: reference.clone(),
                     components: components.clone(),
                     at: now,
+                    reminded: reminded.clone(),
                 },
                 write_budget,
             )
             .await
     };
-    let (session_id, changed) = match persisted {
-        Ok((session_id, changed)) => (Some(session_id), changed),
+    let (session_id, changed, recorded) = match persisted {
+        Ok((session_id, changed)) => (Some(session_id), changed, true),
         Err(error) if advisory => {
             log_failure(&error, None);
-            (prior_session, components.keys().cloned().collect())
+            (prior_session, components.keys().cloned().collect(), false)
         }
         Err(error) => return Err(error),
     };
-    let text = if changed.iter().any(|name| name == "active") {
+    let mut text = if changed.iter().any(|name| name == "active") {
         active_text
     } else {
         String::new()
     };
+    // The reminder names an execution only after its once-only mark committed.
+    if recorded && !unrated_text.is_empty() && changed.iter().any(|name| name == "unrated") {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&unrated_text);
+    }
     Ok(ContextResult {
         orchestrator_session_id: session_id,
         context_key,

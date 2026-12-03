@@ -105,6 +105,8 @@ mod status_wiring;
 mod storage_gc;
 #[path = "../supervisor_main.rs"]
 mod supervisor_main;
+#[path = "../task_export.rs"]
+mod task_export;
 #[path = "../unlimited_executions.rs"]
 mod unlimited_executions;
 #[path = "../verification.rs"]

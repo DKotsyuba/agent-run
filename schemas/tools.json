@@ -102,6 +102,10 @@
           },
           "type": "array"
         },
+        "replaces": {
+          "description": "Optional agent_id this new agent replaces (an escalation to another model or a retry). The named agent must exist, its latest execution must be terminal, and it can be replaced only once. Recorded for task statistics.",
+          "type": "string"
+        },
         "request_id": {
           "type": [
             "string",
@@ -477,6 +481,15 @@
           ],
           "type": "object"
         },
+        "reason": {
+          "description": "Why this continuation is started, recorded for task statistics: rework (the previous result was not acceptable and this round fixes it), follow_up (the result stood; more work on the same topic) or next_step (the result stood; the next planned step). Omission is recorded as unknown, which is never counted as a failure. Part of the request_id replay identity only when present.",
+          "enum": [
+            "rework",
+            "follow_up",
+            "next_step"
+          ],
+          "type": "string"
+        },
         "recover_after_crash": {
           "description": "Explicitly recover an unsealed lost Claude Code or Codex session.",
           "type": "boolean"
@@ -737,6 +750,10 @@
                 },
                 "type": "array"
               },
+              "replaces": {
+                "description": "Optional agent_id this new agent replaces (an escalation to another model or a retry). The named agent must exist, its latest execution must be terminal, and it can be replaced only once. Recorded for task statistics.",
+                "type": "string"
+              },
               "request_id": {
                 "description": "Individual batch jobs cannot have a request_id.",
                 "type": "null"
@@ -985,5 +1002,58 @@
       ],
       "type": "object"
     }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Record your verdict on a finished agent execution for task statistics: accept or reject, with an optional reason and a private note. Rate the latest execution by default (it must be terminal) or a given sequence. Repeating the same verdict changes nothing; a different verdict replaces the earlier one. Rework is not a verdict: resume with reason=rework instead. The note stays in Run and is never exported.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "description": "Stable agent ID returned by start; a historical execution alias is also accepted.",
+          "type": "string"
+        },
+        "note": {
+          "description": "Optional private note: at most 200 characters, no control characters.",
+          "maxLength": 200,
+          "type": "string"
+        },
+        "reason": {
+          "description": "Optional qualification, allowed with either verdict.",
+          "enum": [
+            "wrong_solution",
+            "incomplete",
+            "missing_access",
+            "broke_other",
+            "environment",
+            "other"
+          ],
+          "type": "string"
+        },
+        "sequence": {
+          "description": "Execution to rate; defaults to the agent's latest execution.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "verdict": {
+          "enum": [
+            "accept",
+            "reject"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "verdict"
+      ],
+      "type": "object"
+    },
+    "name": "rate"
   }
 ]

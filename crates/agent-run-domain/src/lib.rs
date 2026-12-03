@@ -33,6 +33,8 @@ pub mod provider_start;
 pub mod status;
 /// Protocol types of the single resident SQLite writer.
 pub mod storage;
+/// Task-record v1 vocabulary: resume reasons, verdicts and labels.
+pub mod task_record;
 pub mod tools;
 /// Shared transcript bounds and representation options.
 pub mod transcript;

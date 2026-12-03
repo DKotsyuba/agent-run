@@ -78,6 +78,10 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::ClaimServiceProcessIdentity
             | K::RegisterProcessWatch
             | K::SettleProcessWatches
+            | K::RateExecution
+            | K::StoreTaskRecords
+            | K::RecordTaskExports
+            | K::ResetTaskExports
             | K::RegisterWorkerCatalog
             | K::AcceptWorkerFinish
             | K::HealthTick
@@ -499,7 +503,10 @@ pub(crate) fn run_remote(
             out(store.bind_orchestrator_with_owner(&op.execution, &op.reference, op.at, uid)?)
         }
         R::RecordContextComponents(op) => {
-            out(store.record_context_components_for_ref(&op.reference, &op.components, op.at)?)
+            let result =
+                store.record_context_components_for_ref(&op.reference, &op.components, op.at)?;
+            store.mark_rate_reminded(&result.0, &op.reminded, op.at)?;
+            out(result)
         }
         R::RecordContextReceipt(op) => out(match &op.target {
             SessionTarget::Id { id } => (
@@ -628,6 +635,10 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
         L::SetOwner(op) => out(store.set_owner(&op.execution, op.pid, &op.identity, op.birth)?),
         L::RegisterProcessWatch(op) => out(store.register_process_watch(&op)?),
         L::SettleProcessWatches(op) => out(store.settle_process_watches(&op)?),
+        L::RateExecution(op) => out(store.rate_execution(&op.root, &op.request, op.at)?),
+        L::StoreTaskRecords(op) => out(store.store_task_records(&op.items, op.at)?),
+        L::RecordTaskExports(op) => out(store.record_task_exports(&op.results, &op.producer)?),
+        L::ResetTaskExports(op) => out(store.reset_task_exports(op.since)?),
         L::RegisterWorkerCatalog(op) => out(store.register_worker_catalog(&op.proof, op.at)?),
         L::AcceptWorkerFinish(op) => out(store.accept_worker_finish(
             &op.execution,

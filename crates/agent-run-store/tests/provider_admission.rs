@@ -3603,3 +3603,152 @@ fn restart_resume_uses_the_existing_provider_admission() {
     ).unwrap(), child.agent_id.as_str());
     assert!(!admission(&mut store, Some(restart)).unwrap().created);
 }
+
+/// Task records v1: `start.replaces` names a terminal agent once; `resume`
+/// stores its reason; both are part of the replay digest only when present.
+#[test]
+fn replacements_and_resume_reasons_are_admitted_with_their_lineage() {
+    use agent_run_store::provider_admission::ProviderResume;
+    let home = home();
+    let mut store = agent_run_store::fixture::open(home.path()).unwrap();
+    let catalog = catalog(&store);
+    let authority = authority(&catalog, home.path());
+    let admit = |store: &mut Store, request: &ProviderStartRequest| {
+        store.admit_provider(
+            request,
+            &request.storage_projection(),
+            &catalog,
+            &authority,
+            &candidates(store.quota_capacity_revision().unwrap(), &[("acct-a", 0)]),
+            &identity(request, &authority),
+            8,
+            None,
+            None,
+        )
+    };
+    // Absent fields serialize absent, so historical replay digests stay equal.
+    let original = provider_request(home.path(), "rep-original");
+    let wire = serde_json::to_value(&original).unwrap();
+    assert!(wire.get("replaces").is_none() && wire.get("resume_reason").is_none());
+    let replaced = admit(&mut store, &original).unwrap();
+    let journal: Option<i64> = store
+        .conn
+        .query_row(
+            "SELECT turn_ref_journal FROM agents WHERE id=?",
+            [replaced.agent_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(journal, Some(1));
+
+    let mut escalation = provider_request(home.path(), "rep-escalation");
+    escalation.replaces = Some(replaced.agent_id.clone());
+    let error = admit(&mut store, &escalation).unwrap_err();
+    assert!(
+        error.to_string().contains("replaces_not_terminal"),
+        "{error}"
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='failed',finished_at=2.0,runtime_session_id='sess-a' WHERE id=?",
+            [replaced.agent_id.as_str()],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute("DELETE FROM task_record_queue", [])
+        .unwrap();
+    let escalated = admit(&mut store, &escalation).unwrap();
+    assert!(escalated.created);
+    let (link, queued): (Option<String>, i64) = store
+        .conn
+        .query_row(
+            "SELECT replaces_agent_id,(SELECT COUNT(*) FROM task_record_queue WHERE execution_id=?1) \
+             FROM agents WHERE id=?2",
+            rusqlite::params![replaced.agent_id.as_str(), escalated.agent_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(link.as_deref(), Some(replaced.agent_id.as_str()));
+    assert_eq!(
+        queued, 1,
+        "the replaced agent's latest record is re-projected"
+    );
+    // An exact replay returns the same admission; another replacement is refused.
+    assert!(!admit(&mut store, &escalation).unwrap().created);
+    let mut second = provider_request(home.path(), "rep-second");
+    second.replaces = Some(replaced.agent_id.clone());
+    let error = admit(&mut store, &second).unwrap_err();
+    assert!(error.to_string().contains("already_replaced"), "{error}");
+    let mut unknown = provider_request(home.path(), "rep-unknown");
+    unknown.replaces = Some("ag-20990101-000000-0000000000".parse().unwrap());
+    assert!(matches!(
+        admit(&mut store, &unknown),
+        Err(Error::NotFound(_))
+    ));
+    // A new start cannot claim to be a continuation.
+    let mut claimed = provider_request(home.path(), "rep-claimed");
+    claimed.resume_reason = Some(agent_run_domain::task_record::ResumeReason::Rework);
+    assert!(matches!(
+        admit(&mut store, &claimed),
+        Err(Error::Validation(_))
+    ));
+
+    // Resume the replaced agent with a reason.
+    store
+        .conn
+        .execute(
+            "UPDATE attempts SET phase='cleanup_complete',process_identity='p',\
+             cleanup_proof_json='{\"confirmed\":true}' WHERE id=?",
+            [&replaced.attempt_id],
+        )
+        .unwrap();
+    let mut continuation = provider_request(home.path(), "rep-continue");
+    continuation.resume_reason = Some(agent_run_domain::task_record::ResumeReason::Rework);
+    let resume = |store: &mut Store, request: &ProviderStartRequest| {
+        store.admit_provider_resume(
+            request,
+            &request.storage_projection(),
+            &catalog,
+            &authority,
+            &candidates(store.quota_capacity_revision().unwrap(), &[("acct-a", 0)]),
+            &identity(request, &authority),
+            8,
+            None,
+            None,
+            ProviderResume {
+                recover_after_crash: false,
+                parent: &replaced.agent_id,
+                prefer: &"acct-a".parse().unwrap(),
+                preflight_digest: None,
+                restart_id: None,
+            },
+        )
+    };
+    store
+        .conn
+        .execute("DELETE FROM task_record_queue", [])
+        .unwrap();
+    let child = resume(&mut store, &continuation).unwrap();
+    assert!(child.created);
+    let (reason, queued): (Option<String>, i64) = store
+        .conn
+        .query_row(
+            "SELECT resume_reason,(SELECT COUNT(*) FROM task_record_queue WHERE execution_id=?1) \
+             FROM agents WHERE id=?2",
+            rusqlite::params![replaced.agent_id.as_str(), child.agent_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(reason.as_deref(), Some("rework"));
+    assert_eq!(queued, 1);
+    assert!(!resume(&mut store, &continuation).unwrap().created);
+    // The same request id with a different reason is an intent mismatch.
+    let mut changed = continuation.clone();
+    changed.resume_reason = Some(agent_run_domain::task_record::ResumeReason::FollowUp);
+    assert!(matches!(resume(&mut store, &changed), Err(Error::Conflict)));
+    let mut missing = continuation.clone();
+    missing.resume_reason = None;
+    assert!(matches!(resume(&mut store, &missing), Err(Error::Conflict)));
+}

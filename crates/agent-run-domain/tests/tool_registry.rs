@@ -9,8 +9,9 @@ use serde_json::Value;
 
 /// Tools added after the frozen Python table: the guide read and native
 /// integration and observation reads, pinned separately.
-const ADDITIVE: [&str; 11] = [
+const ADDITIVE: [&str; 12] = [
     "delegation_guide",
+    "rate",
     "agent_integration",
     "capabilities",
     "answer_chunk",
@@ -58,6 +59,7 @@ fn orchestrator_surface_excludes_socket_only_service_methods() {
             "doc",
             "delegation_guide",
             "start_batch",
+            "rate",
         ]
     );
     let service = [
@@ -489,6 +491,19 @@ fn registry_matches_python_golden_field_by_field() {
                     "{} Executions have no wall-clock limit; completion, failure or explicit cancellation ends a run. Native continuations may be resumed repeatedly.",
                     expected["description"].as_str().unwrap()
                 ));
+                // Task records v1: the optional resume reason.
+                expected["inputSchema"]["properties"]["reason"] = serde_json::json!({
+                    "description":"Why this continuation is started, recorded for task statistics: rework (the previous result was not acceptable and this round fixes it), follow_up (the result stood; more work on the same topic) or next_step (the result stood; the next planned step). Omission is recorded as unknown, which is never counted as a failure. Part of the request_id replay identity only when present.",
+                    "type":"string",
+                    "enum":["rework","follow_up","next_step"]
+                });
+            }
+            if definition.name == "start" {
+                // Task records v1: the optional replaced agent.
+                expected["inputSchema"]["properties"]["replaces"] = serde_json::json!({
+                    "description":"Optional agent_id this new agent replaces (an escalation to another model or a retry). The named agent must exist, its latest execution must be terminal, and it can be replaced only once. Recorded for task statistics.",
+                    "type":"string"
+                });
             }
             let description = if definition.name == "start" {
                 "Optional human display label for the agent, shown in notices and views and inherited by resumes that omit it. At most 64 Unicode characters, no control or bidi formatting; without a label the name is generated from the stable agent ID."
@@ -674,7 +689,13 @@ fn annotations_preserve_effect_and_worker_boundaries() {
         let hints = &definition.annotations;
         let write = matches!(
             definition.name.as_str(),
-            "start" | "start_batch" | "history_pins_release" | "resume" | "cancel" | "steer"
+            "start"
+                | "start_batch"
+                | "history_pins_release"
+                | "resume"
+                | "cancel"
+                | "steer"
+                | "rate"
         );
         assert_eq!(hints.read_only_hint, !write, "{}", definition.name);
         assert_eq!(

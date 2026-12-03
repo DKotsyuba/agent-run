@@ -71,6 +71,8 @@ mod status_snapshot;
 mod store_corpus;
 #[path = "../store_identity.rs"]
 mod store_identity;
+#[path = "../task_records.rs"]
+mod task_records;
 #[path = "../terminal_delivery.rs"]
 mod terminal_delivery;
 #[path = "../transcript_blocks.rs"]

@@ -28,6 +28,7 @@ test-fixtures = []
 
 [dev-dependencies]
 agent-run-store = { path = ".", features = ["test-fixtures"] }
+jsonschema.workspace = true
 regex.workspace = true
 agent-run-core = { path = "../agent-run-core" }
 tempfile.workspace = true

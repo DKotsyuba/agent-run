@@ -58,6 +58,10 @@ pub mod status;
 pub mod store_identity;
 /// Supervisor bootstrap, ownership and service-executor identity units.
 mod supervisor_units;
+/// Work metrics v1 and tool timing over an execution's journal.
+pub mod task_metrics;
+/// Task-record v1 projection, verdicts and export bookkeeping.
+pub mod task_records;
 /// Atomic terminal lifecycle transitions and their durable completion notices.
 pub mod terminal;
 /// Indexed bounded transcript blocks and native tool evidence views.

@@ -775,7 +775,7 @@ fn python_socket_surface_is_shared_tools_plus_controls() {
         .map(|tool| tool.name.clone())
         .collect();
     assert_eq!(names, registry, "the socket surface is the shared table");
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     for removed in [
         "models",
         "capacity_order",

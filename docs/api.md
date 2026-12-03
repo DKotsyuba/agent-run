@@ -205,6 +205,41 @@ Discover the authoritative surface at runtime:
   without that opt-in it needs no database and returns the existing shape.
   New observers should retain `ping`/`tools` fallback for older brokers.
 
+### Task-record facts (`resume.reason`, `start.replaces`, `rate`)
+
+These three inputs qualify executions for task statistics
+([task-records.md](task-records.md), [task-records-run.md](task-records-run.md)).
+CLI, MCP and the operator socket share one schema for each of them.
+
+- `resume.reason` (CLI `--reason`) is optional: `rework`, `follow_up` or
+  `next_step`. It is stored on the new execution, and an omitted reason is
+  exported as `unknown`. The request-id replay digest includes it only when
+  present, so earlier replays keep their digests; the same key with a
+  different (or newly omitted) reason is `RequestConflict`.
+- `start.replaces` (CLI `--replaces`, also each `start_batch` job) names the
+  agent this new agent replaces. The named agent must exist, its latest
+  execution must be terminal (`replaces_not_terminal`) and it may be replaced
+  only once (`already_replaced`); an unknown id is `AgentNotFound`. The replay
+  digest includes it only when present. `resume_reason` is not accepted on
+  new starts.
+- `rate {agent_id, verdict, reason?, note?, sequence?}` (CLI
+  `agent-run rate AGENT_ID accept|reject [--reason R] [--note TEXT] [--sequence N]`)
+  stores the latest verdict per execution. `verdict` is `accept` or `reject`;
+  `reason` is one of `wrong_solution`, `incomplete`, `missing_access`,
+  `broke_other`, `environment`, `other` (`invalid_reason` otherwise); `note`
+  holds at most 200 characters without control characters (`invalid_note`)
+  and is never exported. The default execution is the agent's latest, which
+  must be terminal (`not_terminal`); an unknown `sequence` is
+  `sequence_not_found`. The result is
+  `{agent_id, sequence, verdict, reason, replaced, rated_at}`; `replaced` is
+  true when an earlier, different verdict was overwritten. Repeating the same
+  verdict, reason and note changes nothing. Authorization is the same as for
+  `resume` (socket access).
+- `_task_records_reexport {"since": UNIX_SECONDS}` (CLI
+  `agent-run task-records reexport --since DATE|SECONDS`) is an operator-only
+  recovery method: it marks retained records of executions finished since
+  that time for re-export, for example after a lost Stats database.
+
 `start_batch` takes one `request_id` and an ordered `jobs` array of 1–20
 ordinary provider start requests. A job must omit its own `request_id` or set
 it to null. Optional `retain_history` defaults to false and is part of the

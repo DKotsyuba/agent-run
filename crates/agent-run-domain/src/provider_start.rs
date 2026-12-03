@@ -95,6 +95,15 @@ pub struct ProviderStartRequest {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub required_mcp: BTreeMap<String, Vec<String>>,
+    /// Public id of the agent this new agent replaces (an escalation or a
+    /// retry). Accepted on `start` and each `start_batch` job; omitted values
+    /// serialize absent so historical replay digests are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<crate::domain::AgentId>,
+    /// Why a continuation was admitted. Set only by `resume` (its `reason`
+    /// argument) and refused on new starts; absent values serialize absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_reason: Option<crate::task_record::ResumeReason>,
 }
 
 /// Decodes bounded MCP assertions without losing duplicate object keys or tools.
@@ -182,6 +191,9 @@ pub struct ResumeScope {
     pub needs_git_commit: Option<bool>,
     pub sockets: Option<Vec<PathBuf>>,
     pub tmpdir: Option<PathBuf>,
+    /// Why the continuation is admitted (`resume.reason`); stored on the
+    /// child and part of its replay digest only when present.
+    pub reason: Option<crate::task_record::ResumeReason>,
 }
 
 impl ResumeScope {
@@ -191,10 +203,15 @@ impl ResumeScope {
             && self.needs_git_commit.is_none()
             && self.sockets.is_none()
             && self.tmpdir.is_none()
+            && self.reason.is_none()
     }
 
-    /// Replace only requirements that the caller supplied.
+    /// Replace only requirements that the caller supplied. The child never
+    /// inherits its parent's replacement link or resume reason: the reason
+    /// is this call's, and only a new start may replace an agent.
     pub fn apply(self, request: &mut ProviderStartRequest) {
+        request.resume_reason = self.reason;
+        request.replaces = None;
         if let Some(roots) = self.write_roots {
             request.write_roots = roots;
         }

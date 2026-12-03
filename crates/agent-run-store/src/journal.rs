@@ -448,7 +448,57 @@ fn prepare_message_fragment_with_access(
         raw_ref,
         attempt: attempt.map(str::to_owned),
         error: error.map(|(failed, source)| (failed, source.to_owned())),
+        turn_ref: None,
+        parent_ref: None,
     })
+}
+
+/// Longest accepted model-response reference.
+pub const MAX_TURN_REF_BYTES: usize = 256;
+
+/// Whether `turn_ref` may label a row of `role`: only assistant and tool-call
+/// rows carry one, and it is a bounded nonblank control-free string.
+fn valid_turn_ref(role: &str, turn_ref: &str) -> bool {
+    matches!(role, "assistant" | "tool_call")
+        && !turn_ref.trim().is_empty()
+        && turn_ref.len() <= MAX_TURN_REF_BYTES
+        && !turn_ref.chars().any(char::is_control)
+}
+
+/// Whether `parent` is a bounded control-free native parent tool reference.
+fn valid_parent_ref(parent: &str) -> bool {
+    !parent.trim().is_empty()
+        && parent.len() <= MAX_TURN_REF_BYTES
+        && !parent.chars().any(char::is_control)
+}
+
+/// Attaches the native model-response reference (assistant and tool-call
+/// rows only) and the subagent parent tool reference (any transcript row) to
+/// a prepared fragment. Events and invalid references are left unchanged.
+pub fn with_turn_ref(
+    mut fragment: crate::ops::JournalFragment,
+    reference: Option<&str>,
+    parent: Option<&str>,
+) -> crate::ops::JournalFragment {
+    if let crate::ops::JournalFragment::Message {
+        role,
+        turn_ref,
+        parent_ref,
+        ..
+    } = &mut fragment
+    {
+        if let Some(reference) = reference
+            && valid_turn_ref(role, reference)
+        {
+            *turn_ref = Some(reference.to_owned());
+        }
+        if let Some(parent) = parent
+            && valid_parent_ref(parent)
+        {
+            *parent_ref = Some(parent.to_owned());
+        }
+    }
+    fragment
 }
 
 /// Native tool error provenance labels accepted on `tool_result` rows.
@@ -487,7 +537,18 @@ impl Store<'_> {
                 raw_ref,
                 attempt,
                 error,
+                turn_ref,
+                parent_ref,
             } => {
+                if turn_ref
+                    .as_deref()
+                    .is_some_and(|value| !valid_turn_ref(role, value))
+                    || parent_ref
+                        .as_deref()
+                        .is_some_and(|value| !valid_parent_ref(value))
+                {
+                    return Err(invalid("invalid transcript turn reference"));
+                }
                 if !["user", "assistant", "system", "tool_call", "tool_result"]
                     .contains(&role.as_str())
                 {
@@ -529,8 +590,8 @@ impl Store<'_> {
                     }
                 }
                 tx.execute(
-                    "INSERT INTO messages(agent_id,attempt_id,at,role,name,content,raw_ref,error,error_source,content_complete,root_agent_id) \
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?1))",
+                    "INSERT INTO messages(agent_id,attempt_id,at,role,name,content,raw_ref,error,error_source,content_complete,root_agent_id,turn_ref,parent_tool_ref) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?1),?11,?12)",
                     params![
                         id.as_str(),
                         attempt,
@@ -541,7 +602,9 @@ impl Store<'_> {
                         raw_ref,
                         error.as_ref().map(|(failed, _)| *failed),
                         error.as_ref().map(|(_, source)| source.as_str()),
-                        content_complete
+                        content_complete,
+                        turn_ref,
+                        parent_ref
                     ],
                 )?;
                 let seq = tx.last_insert_rowid();

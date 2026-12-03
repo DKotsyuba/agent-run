@@ -389,6 +389,28 @@ pub enum Command {
         command: CooldownsCommand,
     },
     Resume(Resume),
+    /// Record your verdict on a finished execution for task statistics.
+    Rate {
+        /// Stable agent id, or a historical run alias for that agent.
+        agent_id: AgentId,
+        /// The verdict.
+        #[arg(value_parser = ["accept", "reject"])]
+        verdict: String,
+        /// Optional qualification of either verdict.
+        #[arg(long, value_parser = ["wrong_solution", "incomplete", "missing_access", "broke_other", "environment", "other"])]
+        reason: Option<String>,
+        /// Optional private note (at most 200 characters; never exported).
+        #[arg(long)]
+        note: Option<String>,
+        /// Execution to rate; defaults to the latest execution.
+        #[arg(long)]
+        sequence: Option<std::num::NonZeroU32>,
+    },
+    /// Task-record export maintenance.
+    TaskRecords {
+        #[command(subcommand)]
+        command: TaskRecordsCommand,
+    },
     Bind(Bind),
     Cancel {
         /// Stable agent id, or a historical run alias for that agent.
@@ -689,6 +711,65 @@ pub enum AccountCommand {
         id: AccountId,
     },
 }
+/// Task-record export maintenance commands.
+#[derive(Subcommand, Debug)]
+pub enum TaskRecordsCommand {
+    /// Resend every retained record of executions finished since a time, to
+    /// repopulate a Stats database that was lost.
+    Reexport {
+        /// Unix seconds or a `YYYY-MM-DD` UTC date.
+        #[arg(long)]
+        since: String,
+    },
+}
+
+/// Parses a `--since` value: Unix seconds or a `YYYY-MM-DD` date (UTC midnight).
+fn parse_since(value: &str) -> Result<f64> {
+    if let Ok(seconds) = value.parse::<f64>()
+        && seconds.is_finite()
+        && seconds >= 0.0
+    {
+        return Ok(seconds);
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    if let [year, month, day] = parts.as_slice()
+        && year.len() == 4
+        && month.len() == 2
+        && day.len() == 2
+        && let (Ok(year), Ok(month), Ok(day)) = (
+            year.parse::<i64>(),
+            month.parse::<i64>(),
+            day.parse::<i64>(),
+        )
+        && (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+    {
+        // Days from the civil calendar (Howard Hinnant's algorithm).
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        return Ok((days * 86_400) as f64);
+    }
+    Err(invalid("since must be Unix seconds or a YYYY-MM-DD date"))
+}
+
+#[cfg(test)]
+mod since_tests {
+    #[test]
+    fn since_accepts_seconds_and_dates() {
+        assert_eq!(super::parse_since("1796311000").unwrap(), 1_796_311_000.0);
+        assert_eq!(super::parse_since("1970-01-01").unwrap(), 0.0);
+        assert_eq!(super::parse_since("2026-12-03").unwrap(), 1_796_256_000.0);
+        assert!(super::parse_since("yesterday").is_err());
+        assert!(super::parse_since("2026-13-01").is_err());
+    }
+}
+
 /// Optional orchestrator identity shared by public tool commands.
 #[derive(Args, Debug, Default)]
 pub struct SessionArgs {
@@ -772,6 +853,9 @@ pub struct Start {
     /// Use an existing writable directory instead of workspace scratch.
     #[arg(long)]
     pub tmpdir: Option<PathBuf>,
+    /// The agent this new agent replaces (an escalation or a retry).
+    #[arg(long)]
+    pub replaces: Option<AgentId>,
     #[command(flatten)]
     pub session: SessionArgs,
 }
@@ -812,6 +896,9 @@ pub struct Resume {
     /// Use an existing writable directory instead of workspace scratch.
     #[arg(long)]
     pub tmpdir: Option<PathBuf>,
+    /// Why this continuation is started: rework, follow_up or next_step.
+    #[arg(long, value_parser = ["rework", "follow_up", "next_step"])]
+    pub reason: Option<String>,
     #[command(flatten)]
     pub session: SessionArgs,
 }
@@ -1872,6 +1959,8 @@ fn client_command(command: &Command) -> bool {
             | Command::Cooldowns { .. }
             | Command::Restart(_)
             | Command::Resume(_)
+            | Command::Rate { .. }
+            | Command::TaskRecords { .. }
             | Command::Capabilities { .. }
             | Command::AnswerChunk { .. }
             | Command::Doc { .. }
@@ -2570,6 +2659,7 @@ async fn run_client_command(
                     "request_id": a.request_id,
                     "account": a.account,
                     "display_name": a.display_name,
+                    "replaces": a.replaces,
                 }))
                 .map_err(|_| invalid("invalid provider start arguments"))?;
             request.validate_intent()?;
@@ -2635,6 +2725,9 @@ async fn run_client_command(
             }
             if let Some(tmpdir) = a.tmpdir {
                 arguments["tmpdir"] = json!(absolute(&tmpdir)?);
+            }
+            if let Some(reason) = a.reason {
+                arguments["reason"] = json!(reason);
             }
             let result = broker.call("resume", arguments).await?;
             (output)(&admission_output(&result)?)?;
@@ -2917,6 +3010,35 @@ async fn run_client_command(
             (output)(
                 &broker
                     .call("cancel", json!({"agent_id":agent_id,"run_id":run_id}))
+                    .await?,
+            )?;
+        }
+        Command::Rate {
+            agent_id,
+            verdict,
+            reason,
+            note,
+            sequence,
+        } => {
+            let mut arguments = json!({"agent_id":agent_id,"verdict":verdict});
+            if let Some(reason) = reason {
+                arguments["reason"] = json!(reason);
+            }
+            if let Some(note) = note {
+                arguments["note"] = json!(note);
+            }
+            if let Some(sequence) = sequence {
+                arguments["sequence"] = json!(sequence);
+            }
+            (output)(&broker.call("rate", arguments).await?)?;
+        }
+        Command::TaskRecords {
+            command: TaskRecordsCommand::Reexport { since },
+        } => {
+            let since = parse_since(&since)?;
+            (output)(
+                &broker
+                    .call("_task_records_reexport", json!({"since":since}))
                     .await?,
             )?;
         }

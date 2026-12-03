@@ -28,14 +28,31 @@ async fn flush_assistant(
     id: &AgentId,
     redactor: &mut StreamingRedactor,
     message_id: Option<&str>,
+    parent: Option<&str>,
 ) -> Result<()> {
     let text = redactor.finish();
     if !text.is_empty() {
         store
-            .journal(id, "assistant", &text, None, message_id)
+            .journal_turn(
+                id,
+                "assistant",
+                &text,
+                None,
+                message_id,
+                None,
+                native_turn(message_id),
+                parent,
+            )
             .await?;
     }
     Ok(())
+}
+
+/// The native model-response reference (`turn_ref`) of a Claude message
+/// identity. Producer fallbacks minted for id-less boundaries identify no
+/// native response and stay unknown.
+fn native_turn(message_id: Option<&str>) -> Option<&str> {
+    message_id.filter(|id| !id.starts_with("stream-message-"))
 }
 
 /// Resolves the adapter environment and builds one isolated stream-JSON launch plan.
@@ -1287,6 +1304,7 @@ async fn run_inner(
                         &record.id,
                         &mut assistant_redactor,
                         message_id.as_deref(),
+                        None,
                     ))
                     .await;
                 return Err(error);
@@ -1298,6 +1316,7 @@ async fn run_inner(
                         &record.id,
                         &mut assistant_redactor,
                         message_id.as_deref(),
+                        None,
                     ))
                     .await?;
                 let code = process.reap().await;
@@ -1383,6 +1402,7 @@ async fn run_inner(
                         &record.id,
                         &mut assistant_redactor,
                         message_id.as_deref(),
+                        None,
                     ))
                     .await?;
                 let code = process.reap().await;
@@ -1586,6 +1606,13 @@ async fn run_inner(
         }
         // Only top-level protocol frames feed the native signal state.
         signals.observe(&v);
+        // Subagent frames name their parent tool call; task metrics exclude them.
+        let parent_tool = v
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let parent_tool = parent_tool.as_deref();
         match v.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
                 let event = &v["event"];
@@ -1597,6 +1624,7 @@ async fn run_inner(
                                 &record.id,
                                 &mut assistant_redactor,
                                 message_id.as_deref(),
+                                parent_tool,
                             ))
                             .await?;
                         assistant_redactor = process.stream_redactor();
@@ -1630,13 +1658,15 @@ async fn run_inner(
                             tool_names.insert(id.to_owned(), name.clone());
                         }
                         process
-                            .observing(store.journal_with_error(
+                            .observing(store.journal_turn(
                                 &record.id,
                                 "tool_call",
                                 "",
                                 name.as_deref(),
                                 native_id,
                                 None,
+                                native_turn(message_id.as_deref()),
+                                parent_tool,
                             ))
                             .await?;
                     }
@@ -1661,12 +1691,15 @@ async fn run_inner(
                             let safe = assistant_redactor.feed(text);
                             if !safe.is_empty() {
                                 process
-                                    .observing(store.journal(
+                                    .observing(store.journal_turn(
                                         &record.id,
                                         "assistant",
                                         &safe,
                                         None,
                                         message_id.as_deref(),
+                                        None,
+                                        native_turn(message_id.as_deref()),
+                                        parent_tool,
                                     ))
                                     .await?;
                             }
@@ -1699,7 +1732,7 @@ async fn run_inner(
                                 }
                                 process
                                     .observing(
-                                        store.journal_with_error(
+                                        store.journal_turn(
                                             &record.id,
                                             "tool_call",
                                             &process.redact(&serde_json::to_string(
@@ -1711,6 +1744,10 @@ async fn run_inner(
                                                 .and_then(Value::as_str)
                                                 .filter(|id| !id.is_empty()),
                                             None,
+                                            native_id
+                                                .as_deref()
+                                                .or(native_turn(message_id.as_deref())),
+                                            parent_tool,
                                         ),
                                     )
                                     .await?;
@@ -1744,12 +1781,15 @@ async fn run_inner(
                             let safe = assistant_redactor.feed(tail);
                             if !safe.is_empty() {
                                 process
-                                    .observing(store.journal(
+                                    .observing(store.journal_turn(
                                         &record.id,
                                         "assistant",
                                         &safe,
                                         None,
                                         identity.as_deref(),
+                                        None,
+                                        native_turn(identity.as_deref()),
+                                        parent_tool,
                                     ))
                                     .await?;
                             }
@@ -1760,16 +1800,20 @@ async fn run_inner(
                                 &record.id,
                                 &mut assistant_redactor,
                                 identity.as_deref(),
+                                parent_tool,
                             ))
                             .await?;
                     } else {
                         process
-                            .observing(store.journal(
+                            .observing(store.journal_turn(
                                 &record.id,
                                 "assistant",
                                 &process.redact(&text),
                                 None,
                                 identity.as_deref(),
+                                None,
+                                native_turn(identity.as_deref()),
+                                parent_tool,
                             ))
                             .await?;
                     }
@@ -1841,7 +1885,7 @@ async fn run_inner(
                             }
                             process
                                 .observing(
-                                    store.journal_with_error(
+                                    store.journal_turn(
                                         &record.id,
                                         "tool_result",
                                         &process.redact(&text),
@@ -1857,6 +1901,8 @@ async fn run_inner(
                                             .get("is_error")
                                             .and_then(Value::as_bool)
                                             .map(|error| (error, "claude.is_error")),
+                                        None,
+                                        parent_tool,
                                     ),
                                 )
                                 .await?;

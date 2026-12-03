@@ -81,7 +81,7 @@ fn v45_migration_preserves_existing_commands_and_has_no_watches() {
         .unwrap();
     drop(conn);
     let store = agent_run_store::fixture::initialize(home.path()).unwrap();
-    assert_eq!(user_version(&store.conn), 46);
+    assert_eq!(user_version(&store.conn), VERSION);
     assert_eq!(
         store
             .conn
@@ -99,6 +99,65 @@ fn v45_migration_preserves_existing_commands_and_has_no_watches() {
                 .unwrap(),
             0
         );
+    }
+}
+
+/// v46 history migrates with unknown task-record facts: no reason, no
+/// replacement, no verdict, no record and no turn references, and the
+/// projection queue only fills from later facts.
+#[test]
+fn v46_migration_leaves_task_record_facts_unknown() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("state.db");
+    let conn = build_fixture(&path, 46);
+    let agents = agent_count(&conn);
+    drop(conn);
+    let store = agent_run_store::fixture::initialize(home.path()).unwrap();
+    assert_eq!(user_version(&store.conn), VERSION);
+    assert_eq!(agent_count(&store.conn), agents);
+    let count = |sql: &str| {
+        store
+            .conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM agents WHERE resume_reason IS NOT NULL OR replaces_agent_id IS NOT NULL OR rate_reminded_at IS NOT NULL OR turn_ref_journal IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM messages WHERE turn_ref IS NOT NULL OR parent_tool_ref IS NOT NULL"
+        ),
+        0
+    );
+    for table in ["agent_verdicts", "task_records", "task_record_queue"] {
+        assert_eq!(
+            count(&format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+    // A verdict on a retained terminal execution enqueues its re-projection.
+    let terminal: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT id FROM agents WHERE status IN ('succeeded','failed','timed_out','cancelled','lost') LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(id) = terminal {
+        store
+            .conn
+            .execute(
+                "INSERT INTO agent_verdicts(execution_id,verdict,at) VALUES(?,'accept',1)",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(count("SELECT generation FROM task_record_queue"), 1);
     }
 }
 

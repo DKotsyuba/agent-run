@@ -355,6 +355,9 @@ struct Resume {
         deserialize_with = "agent_run_domain::batch::present_pool_chat"
     )]
     pool_chat: Option<agent_run_domain::pool_chat::PoolChat>,
+    /// Why this continuation is admitted: rework, follow_up or next_step.
+    #[serde(default)]
+    reason: Option<agent_run_domain::task_record::ResumeReason>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -454,6 +457,27 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
             service
                 .cooldowns_clear(request.provider, request.account, request.reason)
                 .await
+        }
+        "_task_records_reexport" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request {
+                since: f64,
+            }
+            let request: Request = args(raw)?;
+            if !request.since.is_finite() || request.since < 0.0 {
+                return Err(invalid("since must be finite nonnegative Unix seconds"));
+            }
+            let reset = service
+                .lane("retention")?
+                .local(
+                    agent_run_store::ops::ResetTaskExports {
+                        since: request.since,
+                    },
+                    BROKER_BUDGET,
+                )
+                .await?;
+            Ok(json!({"reset": reset}))
         }
         "_service_restart_begin" => {
             let request: ServiceRestartBegin = args(raw)?;
@@ -635,10 +659,46 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
                         needs_git_commit: a.needs_git_commit,
                         sockets: a.sockets,
                         tmpdir: a.tmpdir,
+                        reason: a.reason,
                     },
                     a.recover_after_crash,
                 )
                 .await
+        }
+        "rate" => {
+            // Keep the contract's typed code for an unknown reason; generic
+            // argument decoding would hide which field was wrong.
+            if raw
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| {
+                    agent_run_domain::task_record::VerdictReason::parse(reason).is_none()
+                })
+            {
+                return Err(invalid(
+                    "invalid_reason: reason must be one of wrong_solution, incomplete, missing_access, broke_other, environment, other",
+                ));
+            }
+            let request: agent_run_domain::task_record::RateRequest = args(raw)?;
+            request.validate()?;
+            let row = service.resolve_run(&request.agent_id, None)?;
+            let root: AgentId = if row.root_agent_id.as_str().is_empty() {
+                row.id.clone()
+            } else {
+                row.root_agent_id.clone()
+            };
+            let result = service
+                .lane("admission")?
+                .local(
+                    agent_run_store::ops::RateExecution {
+                        root,
+                        request,
+                        at: crate::domain::now(),
+                    },
+                    BROKER_BUDGET,
+                )
+                .await?;
+            Ok(serde_json::to_value(result)?)
         }
         "cancel" => {
             let a: Id = args(raw)?;

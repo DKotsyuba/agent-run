@@ -241,6 +241,13 @@ impl ToolDefinition {
                 MachineCode::IOError,
                 MachineCode::StorageError,
             ],
+            "rate" => &[
+                MachineCode::ValidationError,
+                MachineCode::AgentNotFound,
+                MachineCode::RuntimeError,
+                MachineCode::IOError,
+                MachineCode::StorageError,
+            ],
             "cancel" | "steer" => &[
                 MachineCode::ValidationError,
                 MachineCode::AgentNotFound,
