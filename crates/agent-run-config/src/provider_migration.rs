@@ -293,6 +293,7 @@ pub fn plan_v1(
     }
     let mut config = ProviderConfig {
         process_observation: Default::default(),
+        stats: Default::default(),
         pool_chat: None,
         worker_temp: None,
         schema_version: 2,

@@ -13,13 +13,13 @@ fn service() -> Service {
         "/nonexistent-agent-run-protocol-fixture",
     ))
 }
-/// Pins the orchestrator discovery projection: exactly the ten execution tools,
-/// guide and doc; the socket `tools` listing additionally carries the nine
-/// socket-only service methods.
+/// Pins the orchestrator discovery projection: exactly the eleven execution
+/// tools (including `rate`), guide and doc; the socket `tools` listing
+/// additionally carries the nine socket-only service methods.
 #[test]
-fn packaged_table_has_exactly_the_ten_orchestrator_tools() {
+fn packaged_table_has_exactly_the_eleven_orchestrator_tools() {
     let tools = dispatch::tools();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let names: std::collections::BTreeSet<_> =
         tools.iter().map(|v| v["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -50,7 +50,7 @@ async fn ping_and_discovery_do_not_require_database_access() {
     )
     .await
     .unwrap();
-    assert_eq!(response["result"].as_array().unwrap().len(), 19);
+    assert_eq!(response["result"].as_array().unwrap().len(), 20);
 }
 /// Mirrors `test_api_socket.py::test_unknown_method_and_validation_error`.
 #[tokio::test]

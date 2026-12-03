@@ -808,6 +808,44 @@ impl Persist {
         Ok(())
     }
 
+    /// [`Self::journal_with_error`] that also records the native
+    /// model-response reference (`turn_ref`, assistant and tool-call rows)
+    /// and a Claude subagent's parent tool reference. Every chunk of the text
+    /// carries the same references; absent references journal exactly like
+    /// [`Self::journal_with_error`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn journal_turn(
+        &mut self,
+        id: &AgentId,
+        role: &str,
+        text: &str,
+        name: Option<&str>,
+        raw_ref: Option<&str>,
+        error: Option<(bool, &str)>,
+        turn_ref: Option<&str>,
+        parent_ref: Option<&str>,
+    ) -> Result<()> {
+        let mut remaining = text;
+        loop {
+            let mut end = remaining.len().min(16 * 1024);
+            while !remaining.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.own(id)?;
+            let fragment = agent_run_store::journal::with_turn_ref(
+                self.message_fragment(id, role, &remaining[..end], name, raw_ref, error)?,
+                turn_ref,
+                parent_ref,
+            );
+            self.push(fragment).await?;
+            remaining = &remaining[end..];
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Prepares a transcript fragment using this execution's artifact policy.
     fn message_fragment(
         &self,
@@ -871,9 +909,14 @@ impl Persist {
         raw_ref: Option<&str>,
         error: Option<(bool, &str)>,
         marker: Value,
+        turn_ref: Option<&str>,
     ) -> Result<()> {
         self.own(id)?;
-        let fragment = self.message_fragment(id, role, text, name, raw_ref, error)?;
+        let fragment = agent_run_store::journal::with_turn_ref(
+            self.message_fragment(id, role, text, name, raw_ref, error)?,
+            turn_ref,
+            None,
+        );
         self.flush().await?;
         self.producer
             .call(

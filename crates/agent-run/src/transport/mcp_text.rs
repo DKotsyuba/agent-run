@@ -1268,6 +1268,16 @@ fn validate_result(tool: &str, value: &Value) -> Result<()> {
                 return Err(Error::Runtime("presentation_budget_exceeded".into()));
             }
         }
+        "rate" => {
+            required_reference(value, "agent_id")?;
+            positive_counter(value, "sequence")?;
+            if !matches!(value["verdict"].as_str(), Some("accept" | "reject"))
+                || !value["replaced"].is_boolean()
+                || !(value["reason"].is_null() || value["reason"].is_string())
+            {
+                return Err(shape_error());
+            }
+        }
         "doc" | "delegation_guide" => {
             let text = if tool == "doc" {
                 value["text"].as_str()
@@ -1417,6 +1427,24 @@ fn render(name: &str, value: &Value, limit: usize) -> Result<String> {
             },
             limit,
         ),
+        "rate" => {
+            let reason = value["reason"]
+                .as_str()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            let text = format!(
+                "agent-run rate recorded\n\n- Agent: {} execution {}\n- Verdict: {}{reason}\n{}",
+                exact_display(required_reference(value, "agent_id")?),
+                value["sequence"],
+                value["verdict"].as_str().ok_or_else(shape_error)?,
+                if value["replaced"] == true {
+                    "- Replaced an earlier, different verdict\n"
+                } else {
+                    ""
+                }
+            );
+            render_view("doc", &ExcerptTextView { text: &text }, limit)
+        }
         _ => Err(shape_error()),
     }
 }
@@ -1654,6 +1682,26 @@ fn exact_display(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `rate` renders a short confirmation and refuses malformed results.
+    #[test]
+    fn rate_result_renders_verdict_and_replacement() {
+        let value = json!({"agent_id":"ag-20261203-105322-cdd7329fb6","sequence":2,
+            "verdict":"reject","reason":"incomplete","replaced":true,"rated_at":1.0});
+        let result = success_result("rate", &value);
+        assert_ne!(result.is_error, Some(true));
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("agent-run rate recorded"), "{text}");
+        assert!(
+            text.contains("ag-20261203-105322-cdd7329fb6 execution 2"),
+            "{text}"
+        );
+        assert!(text.contains("Verdict: reject (incomplete)"), "{text}");
+        assert!(text.contains("Replaced an earlier"), "{text}");
+        let mut bad = value.clone();
+        bad["verdict"] = json!("maybe");
+        assert!(crate::transport::mcp_text::validate_result("rate", &bad).is_err());
+    }
+
     /// A socket-only credential never crosses the MCP presentation boundary.
     #[test]
     fn batch_presentation_omits_socket_release_bearer() {

@@ -118,6 +118,7 @@ async fn item(
     name: Option<&str>,
     native_ref: Option<&str>,
     error: Option<bool>,
+    turn: Option<&str>,
 ) -> Result<()> {
     let text = process.redact(text);
     let name = name.map(|value| process.redact(value));
@@ -139,6 +140,7 @@ async fn item(
             native_ref,
             error.map(|value| (value, "opencode.tool.state")),
             json!({"key":key,"sha256":digest}),
+            turn,
         ))
         .await?;
     seen.insert(key, digest);
@@ -156,6 +158,10 @@ enum Projected {
         name: Option<String>,
         native_ref: Option<String>,
         error: Option<bool>,
+        /// Model-response reference (`turn_ref`) of assistant and tool-call
+        /// items: the assistant message id, step-qualified when the message
+        /// records several model steps.
+        turn: Option<String>,
     },
     /// A completed worker `finish` call whose result text is the receipt.
     Finish(String),
@@ -192,6 +198,7 @@ fn project(message: &Value, finish_name: &str) -> Result<(Vec<Projected>, Option
                 ),
                 native_ref: None,
                 error: None,
+                turn: None,
             });
         }
         return Ok((steps, None));
@@ -214,7 +221,23 @@ fn project(message: &Value, finish_name: &str) -> Result<(Vec<Projected>, Option
     let Some(parts) = message["content"].as_array() else {
         return Err(invalid("OpenCode assistant content is missing"));
     };
+    // One assistant message may span several model steps; each `step-start`
+    // part opens the next one. Without step parts the message is one response.
+    let stepped = parts.iter().any(|part| part["type"] == "step-start");
+    let mut step: usize = 0;
+    let mut started = false;
     for (ordinal, part) in parts.iter().enumerate() {
+        if part["type"] == "step-start" {
+            if started {
+                step += 1;
+            }
+            started = true;
+        }
+        let turn = Some(if stepped {
+            format!("{id}#{step}")
+        } else {
+            id.to_owned()
+        });
         if part["type"] == "text"
             && message
                 .pointer("/time/completed")
@@ -230,6 +253,7 @@ fn project(message: &Value, finish_name: &str) -> Result<(Vec<Projected>, Option
                 name: None,
                 native_ref: None,
                 error: None,
+                turn: turn.clone(),
             });
         }
         if part["type"] != "tool" {
@@ -262,6 +286,7 @@ fn project(message: &Value, finish_name: &str) -> Result<(Vec<Projected>, Option
             name: Some(name.to_owned()),
             native_ref: Some(native_ref.clone()),
             error: None,
+            turn,
         });
         if status == "running" {
             continue;
@@ -278,6 +303,7 @@ fn project(message: &Value, finish_name: &str) -> Result<(Vec<Projected>, Option
             name: Some(name.to_owned()),
             native_ref: Some(native_ref),
             error: Some(status == "error"),
+            turn: None,
         });
         if finished {
             steps.push(Projected::Finish(text));
@@ -319,6 +345,7 @@ async fn reconcile(
                     name,
                     native_ref,
                     error,
+                    turn,
                 } => {
                     item(
                         process,
@@ -331,6 +358,7 @@ async fn reconcile(
                         name.as_deref(),
                         native_ref.as_deref(),
                         error,
+                        turn.as_deref(),
                     )
                     .await?;
                 }
@@ -1430,6 +1458,50 @@ mod tests {
         .await;
         assert!(messages(&client, "ses_one").await.is_err());
         assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    /// Assistant text and tool calls carry the message id as their model
+    /// response reference; a message with `step-start` parts qualifies it by
+    /// step. Inputs and results carry none.
+    #[test]
+    fn projection_assigns_turn_references() {
+        let finish = "agent_run_worker_finish";
+        let tool = |id: &str| json!({"type":"tool","id":id,"name":"read","state":{"status":"completed","input":{"filePath":"/x"},"content":[{"type":"text","text":"body"}]}});
+        let turns = |message: &Value| -> Vec<(&'static str, Option<String>)> {
+            project(message, finish)
+                .unwrap()
+                .0
+                .into_iter()
+                .filter_map(|step| match step {
+                    Projected::Item { role, turn, .. } => Some((role, turn)),
+                    Projected::Finish(_) => None,
+                })
+                .collect()
+        };
+        let single = json!({"id":"msg_one","type":"assistant","time":{"completed":5},
+            "content":[{"type":"text","text":"x"}, tool("call_1"), tool("call_2")]});
+        let one = Some("msg_one".to_owned());
+        assert_eq!(
+            turns(&single),
+            [
+                ("assistant", one.clone()),
+                ("tool_call", one.clone()),
+                ("tool_result", None),
+                ("tool_call", one),
+                ("tool_result", None)
+            ]
+        );
+        let stepped = json!({"id":"msg_two","type":"assistant","time":{"completed":5},
+            "content":[{"type":"step-start"}, tool("call_1"), {"type":"step-finish"},
+                       {"type":"step-start"}, tool("call_2"), {"type":"step-finish"}]});
+        let calls: Vec<_> = turns(&stepped)
+            .into_iter()
+            .filter(|(role, _)| *role == "tool_call")
+            .map(|(_, turn)| turn.unwrap())
+            .collect();
+        assert_eq!(calls, ["msg_two#0", "msg_two#1"]);
+        let user = json!({"id":"msg_in","type":"user","text":"task"});
+        assert_eq!(turns(&user), [("user", None)]);
     }
 
     /// Unknown message types (2.3.0 `idle`) and part types (`reasoning`) are

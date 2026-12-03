@@ -395,3 +395,84 @@ async fn missing_message_start_keeps_fragments_and_tail_together() {
     assert_eq!(rows[0].2, rows[2].2);
     assert_ne!(rows[0].2, rows[3].2);
 }
+
+/// A recorded Claude Code GLM stream shape (run ag-20261203-105322-cdd7329fb6,
+/// transcript lines 20-71 with synthetic inputs and result bodies of the
+/// original sizes): each batched tool call arrives as its own `assistant`
+/// frame under one native `message.id`. Run journals that id as `turn_ref`
+/// on every call of the batch, so task metrics count model responses, not
+/// frames.
+#[tokio::test]
+async fn glm_batched_calls_share_one_turn_reference() {
+    let lines: Vec<Value> = include_str!("fixtures/task_records/glm_batched_stream.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let home = common::Home::new();
+    let (id, _) = home
+        .store()
+        .admit(&home.request(), &home.config, &json!({}), None)
+        .unwrap();
+    let mut store = home.store();
+    let record = store.get(&id).unwrap();
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&home.path);
+    let mut persist = harness.supervisor(&home.path, prep, &id).await;
+    let mut process = Process::spawn(&fake_engine(&home.path, &lines)).expect("fake engine");
+    let result = stream::run(&mut process, &mut persist, &record, &record, None)
+        .await
+        .expect("stream completes");
+    persist.flush().await.unwrap();
+    assert_eq!(result.outcome.status, Status::Succeeded);
+    let rows = agent_run_store::task_records::load_journal(&store.conn, &id).unwrap();
+    let turns: Vec<(String, String)> = rows
+        .iter()
+        .filter(|row| row.role == "tool_call")
+        .map(|row| {
+            (
+                row.turn_ref
+                    .clone()
+                    .expect("every call carries its response id"),
+                row.name.clone().unwrap(),
+            )
+        })
+        .collect();
+    let batch: Vec<&str> = turns
+        .iter()
+        .filter(|(turn, _)| turn == "msg_202612031853328cab9f04a23548d7")
+        .map(|(_, name)| name.as_str())
+        .collect();
+    assert_eq!(batch, ["Grep", "Grep", "Bash"]);
+    assert!(rows.iter().all(|row| row.parent_ref.is_none()));
+    let measured = agent_run_store::task_metrics::measure(
+        &agent_run_store::task_metrics::Inputs {
+            harness: agent_run_store::task_metrics::Harness::ClaudeCode,
+            workdir: "/work/repo".into(),
+            tmpdir: None,
+            started_at: Some(rows[0].at - 1.0),
+            finished_at: rows.last().unwrap().at + 1.0,
+            turn_refs: true,
+        },
+        &rows,
+    );
+    let work = &measured.work;
+    assert_eq!(work.tool_calls, Some(12));
+    assert_eq!(work.turns_with_tools, Some(5));
+    assert_eq!(work.batched_turns, Some(4));
+    assert_eq!(work.seq_single_reads, Some(0));
+    assert_eq!(measured.model_calls, Some(5));
+    assert_eq!(work.reads, Some(4));
+    assert_eq!(work.ranged_reads, Some(2));
+    assert_eq!(work.short_ranged_reads, Some(1));
+    assert_eq!(work.median_range_lines, Some(220.0));
+    assert_eq!(work.rereads, Some(1));
+    assert_eq!(work.max_same_file_reads, Some(2));
+    assert_eq!(work.shell_calls, Some(4));
+    assert_eq!(work.shell_reads, Some(0));
+    assert_eq!(work.shell_searches, Some(0));
+    // Section 6.3 matches the command word sequence only, so the recorded
+    // `cargo nextest --version` probe counts as a test run like the real run.
+    assert_eq!(work.test_runs, Some(2));
+    assert_eq!(work.huge_outputs, Some(3));
+    assert_eq!(work.edits, Some(0));
+}

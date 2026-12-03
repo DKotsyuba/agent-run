@@ -2,6 +2,31 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## 0.38.0
+
+### Added
+
+- Task records v1 producer (docs/task-records.md, steps 5.1–5.3). Migration
+  047 adds `agents.resume_reason`, `replaces_agent_id`, `rate_reminded_at`
+  and `turn_ref_journal`, `messages.turn_ref` and `parent_tool_ref`, and the
+  `agent_verdicts`, `task_records` and `task_record_queue` tables. Historical
+  rows keep unknown values.
+- `resume.reason` (`rework`, `follow_up`, `next_step`; CLI `--reason`),
+  `start.replaces` (also per `start_batch` job; CLI `--replaces`) and the new
+  `rate` tool (`agent-run rate AGENT_ID accept|reject`) with CLI, MCP and
+  socket parity. Replay digests include the new fields only when present.
+- Claude Code journals the native `message.id` as `turn_ref` on assistant and
+  tool-call rows and marks subagent rows; OpenCode journals the assistant
+  message id (step-qualified when the message has `step-start` parts).
+- Terminal executions project one revisioned task record with tier, timing,
+  tokens and work metrics v1 (per-harness tool maps and a shell-command
+  classifier). Later facts re-project and bump the revision only on change.
+- Opt-in `[stats] socket`/`export` pushes records to Agent Stats with
+  `record_task` (20 per pass, exponential backoff, backfill on first enable)
+  and enables a once-per-agent UserPromptSubmit reminder for unrated agents.
+  `agent-run task-records reexport --since DATE` resends retained records.
+  Everything stays off by default.
+
 ## 0.37.3
 
 ### Added

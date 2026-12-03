@@ -597,6 +597,9 @@ pub struct ProviderConfig {
     /// Independent process observation opt-ins.
     #[serde(default, skip_serializing_if = "ProcessObservation::is_disabled")]
     pub process_observation: ProcessObservation,
+    /// Task-record export to Agent Stats; omission leaves the exporter off.
+    #[serde(default, skip_serializing_if = "StatsExport::is_disabled")]
+    pub stats: Box<StatsExport>,
     /// Existing service lifecycle controls.
     #[serde(default)]
     pub core: Core,
@@ -648,6 +651,32 @@ impl ProcessObservation {
     /// Whether omission would preserve all policy values.
     pub fn is_disabled(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// `[stats]`: push one task record per terminal execution to Agent Stats
+/// (`record_task` on its read socket). Off unless `export = true` and a
+/// `socket` is configured; omission preserves historical snapshot digests.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatsExport {
+    /// Absolute path of the Stats socket, for example `/run/agent-stats/read.sock`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// Enables the exporter and the unrated-agent reminder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub export: bool,
+}
+
+impl StatsExport {
+    /// Whether omission would preserve all values.
+    pub fn is_disabled(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The socket to export to, when the exporter is enabled.
+    pub fn enabled_socket(&self) -> Option<&Path> {
+        self.export.then_some(self.socket.as_deref()).flatten()
     }
 }
 
@@ -719,6 +748,17 @@ impl ProviderConfig {
     /// A file with neither harnesses nor providers is the explicitly empty
     /// catalog a fresh `init` writes: valid, with nothing to start or collect.
     pub fn validate(&mut self, home: &Path) -> Result<()> {
+        if self.stats.socket.as_ref().is_some_and(|socket| {
+            !socket.is_absolute()
+                || socket
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        }) || (self.stats.export && self.stats.socket.is_none())
+        {
+            return Err(invalid(
+                "[stats] needs an absolute socket path without parent traversal when export is enabled",
+            ));
+        }
         let owners = &self.process_observation.owner_peer_uids;
         if owners.len() > 256 || owners.contains(&u32::MAX) {
             return Err(invalid(
@@ -1558,5 +1598,40 @@ producer_scopes=['scope']
         std::fs::write(bin.join("node"), b"node build").unwrap();
         let second = cached_scan(&roots).unwrap();
         assert_eq!(second.files.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod stats_export_tests {
+    use super::*;
+
+    /// `[stats]` parses, stays off by default and omits itself when off.
+    #[test]
+    fn stats_section_is_optional_and_validated() {
+        let home = tempfile::tempdir().unwrap();
+        let base = "schema_version=2\n";
+        let config = ProviderConfig::parse(base, home.path()).unwrap();
+        assert!(config.stats.enabled_socket().is_none());
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("stats")
+                .is_none()
+        );
+        let enabled = format!("{base}[stats]\nsocket='/run/agent-stats/read.sock'\nexport=true\n");
+        let config = ProviderConfig::parse(&enabled, home.path()).unwrap();
+        assert_eq!(
+            config.stats.enabled_socket(),
+            Some(Path::new("/run/agent-stats/read.sock"))
+        );
+        let idle = format!("{base}[stats]\nsocket='/run/agent-stats/read.sock'\n");
+        let config = ProviderConfig::parse(&idle, home.path()).unwrap();
+        assert!(config.stats.enabled_socket().is_none());
+        for bad in [
+            "[stats]\nexport=true\n",
+            "[stats]\nsocket='relative.sock'\n",
+        ] {
+            assert!(ProviderConfig::parse(&format!("{base}{bad}"), home.path()).is_err());
+        }
     }
 }

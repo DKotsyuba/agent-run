@@ -843,6 +843,27 @@ tools `mcp__agent_pool_leader__<tool>`, so the hook above would not gate them.
 Do not run a pool leader on Codex.
 
 
+## Task-record export to Agent Stats
+
+The optional `[stats]` section pushes one task record per terminal execution
+to Agent Stats ([task-records.md](task-records.md)). It is off by default and
+stays off unless `export = true` names a socket:
+
+```toml
+[stats]
+socket = "/run/agent-stats/read.sock"
+export = true
+```
+
+`socket` must be an absolute path without parent traversal; `export = true`
+requires it. With the exporter enabled, the broker maintenance loop projects
+terminal executions (first backfilling every retained execution without a
+record), sends up to 20 `record_task` requests per pass about every 15 s, and
+backs off from 5 s to 5 min while Stats is unreachable or busy. Stats must
+list the broker's UID in `task_writer_uids`. The same switch enables the
+UserPromptSubmit reminder that names at most three unrated agents, once each.
+Omitting the section keeps historical configuration snapshot digests.
+
 ## Process observation
 
 The optional credential-free section has three independent switches. Their

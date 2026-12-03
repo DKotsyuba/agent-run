@@ -135,6 +135,7 @@ async fn native_item_and_replay_marker_share_one_journal_admission() {
             Some("owned-call"),
             Some((false, "opencode.tool.state")),
             json!({"key":"one","sha256":"digest"}),
+            None,
         )
         .await
         .unwrap();
@@ -150,7 +151,8 @@ async fn native_item_and_replay_marker_share_one_journal_admission() {
                 Some("tool"),
                 Some("foreign-call"),
                 Some((false, "untrusted-source")),
-                json!({"key":"two"})
+                json!({"key":"two"}),
+                None,
             )
             .await
             .is_err()

@@ -1099,6 +1099,47 @@ fn check_ordered_snapshot(identity: &Value, definition: &ProviderDefinition) -> 
     Ok(())
 }
 
+/// Resolves the agent a new start replaces and proves the replacement is
+/// allowed: the agent exists, its latest execution is terminal and no other
+/// agent has replaced it. Returns its public (root) id.
+fn check_replaceable(tx: &rusqlite::Connection, named: &AgentId) -> Result<AgentId> {
+    let root: Option<String> = tx
+        .query_row(
+            "SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?",
+            [named.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(root) = root else {
+        return Err(Error::NotFound(named.to_string()));
+    };
+    let status: String = tx.query_row(
+        "SELECT status FROM agents WHERE COALESCE(NULLIF(root_agent_id,''),id)=? \
+         ORDER BY sequence DESC LIMIT 1",
+        [root.as_str()],
+        |row| row.get(0),
+    )?;
+    if !status
+        .parse::<Status>()
+        .is_ok_and(|status| status.terminal())
+    {
+        return Err(invalid(format!(
+            "replaces_not_terminal: the latest execution of agent {root} is {status}"
+        )));
+    }
+    let replaced: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE replaces_agent_id=?)",
+        [root.as_str()],
+        |row| row.get(0),
+    )?;
+    if replaced {
+        return Err(invalid(format!(
+            "already_replaced: agent {root} has already been replaced"
+        )));
+    }
+    root.parse()
+}
+
 /// Writes one agent admission inside the caller's immediate transaction.
 ///
 /// `id` is injected so a batch can reserve every stable identity before any
@@ -1223,6 +1264,16 @@ pub(crate) fn admit_in_tx(
             uuid::Uuid::new_v4().to_string()
         }
     });
+    let replaces = match (&request.replaces, resume) {
+        (Some(_), Some(_)) => {
+            return Err(invalid("replaces is accepted only by a new start"));
+        }
+        (Some(named), None) => Some(check_replaceable(tx, named)?),
+        (None, _) => None,
+    };
+    if request.resume_reason.is_some() && resume.is_none() {
+        return Err(invalid("resume_reason is accepted only by resume"));
+    }
     let (root, sequence, resumed) = match lineage {
         Some((_, lineage)) => (
             lineage.root_agent_id.clone(),
@@ -1232,8 +1283,8 @@ pub(crate) fn admit_in_tx(
         None => (id.clone(), 1, None),
     };
     let inserted = tx.execute(
-            "INSERT INTO agents(id,request_id,orchestrator_session_id,runtime,model,profile,task,task_summary,workdir,request_json,status,created_at,config_revision,parent_agent_id,root_agent_id,sequence,resume_of_runtime_session_id,identity_json,selection_intent,requested_account_id,display_name) \
-             VALUES(?,?,?,?,?,?,?,?,?,?,'starting',?,'pending:provider-v2',?,?,?,?,?,?,?,?)",
+            "INSERT INTO agents(id,request_id,orchestrator_session_id,runtime,model,profile,task,task_summary,workdir,request_json,status,created_at,config_revision,parent_agent_id,root_agent_id,sequence,resume_of_runtime_session_id,identity_json,selection_intent,requested_account_id,display_name,resume_reason,replaces_agent_id,turn_ref_journal) \
+             VALUES(?,?,?,?,?,?,?,?,?,?,'starting',?,'pending:provider-v2',?,?,?,?,?,?,?,?,?,?,1)",
             params![id.as_str(), request.request_id, session, request.provider.as_str(),
                 request.model, request.profile, request.task, summary,
                 effective.workdir.to_string_lossy(), serde_json::to_string(effective)?,
@@ -1242,7 +1293,10 @@ pub(crate) fn admit_in_tx(
                 serde_json::to_string(identity)?,
                 if pinned.is_some() { "pinned" } else { "auto" },
                 pinned.map(AccountId::as_str),
-                effective.display_name],
+                effective.display_name,
+                // Task-record facts; `turn_ref_journal=1` marks the journal contract.
+                request.resume_reason.map(|reason| reason.as_str()),
+                replaces.as_ref().map(AgentId::as_str)],
         );
     match inserted {
         Err(rusqlite::Error::SqliteFailure(error, _))

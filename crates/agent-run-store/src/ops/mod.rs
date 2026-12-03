@@ -247,6 +247,10 @@ inventory! {
     133 ClearCooldown "clear_cooldown" L N n;
     134 RegisterProcessWatch "register_process_watch" L N n;
     135 SettleProcessWatches "settle_process_watches" L B n;
+    136 RateExecution "rate_execution" L N n;
+    137 StoreTaskRecords "store_task_records" L B n;
+    138 RecordTaskExports "record_task_exports" L B n;
+    139 ResetTaskExports "reset_task_exports" L N n;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -346,6 +350,10 @@ op! {
     RegisterWorkerCatalog => ();
     RegisterProcessWatch => agent_run_domain::process_watch::WatchReceipt;
     SettleProcessWatches => ();
+    RateExecution => agent_run_domain::task_record::RateResult;
+    StoreTaskRecords => Vec<crate::task_records::StoredRecord>;
+    RecordTaskExports => ();
+    ResetTaskExports => u64;
     AcceptWorkerFinish => agent_run_domain::worker::FinishReceipt;
     HealthTick => bool;
     AcceptHealthReply => bool;
@@ -531,6 +539,10 @@ op_enum! {
         RegisterWorkerCatalog,
         RegisterProcessWatch,
         SettleProcessWatches,
+        RateExecution,
+        StoreTaskRecords,
+        RecordTaskExports,
+        ResetTaskExports,
         AcceptWorkerFinish,
         HealthTick,
         AcceptHealthReply,

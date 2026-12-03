@@ -215,7 +215,7 @@ fn extend_start_description(value: &mut Value) {
 /// nulls on the wire. The frozen Python fixture has no such tool; parity
 /// expectations account for the addition explicitly instead of editing it.
 fn additive_wires() -> Vec<Value> {
-    ["delegation_guide", "start_batch"]
+    ["delegation_guide", "start_batch", "rate"]
         .into_iter()
         .map(|name| {
             let mut value = serde_json::to_value(agent_run_domain::tool(name).unwrap()).unwrap();

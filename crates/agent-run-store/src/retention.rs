@@ -856,6 +856,13 @@ impl Store<'_> {
             (SELECT id FROM attempts WHERE agent_id IN retention_agents)",
             [],
         )?;
+        // Task records, verdicts and projection requests expire with their execution.
+        for table in ["task_records", "agent_verdicts", "task_record_queue"] {
+            deleted += tx.execute(
+                &format!("DELETE FROM {table} WHERE execution_id IN retention_agents"),
+                [],
+            )?;
+        }
         for table in [
             "attempts",
             "run_stats",

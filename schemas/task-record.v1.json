@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-stats/task-record.v1.json",
+  "title": "Agent Run task record v1",
+  "description": "One terminal Run execution as pushed by Run to Agent Stats with op record_task. Normative text: docs/task-records.md. Not expressible here and enforced by Stats as invalid_consistency: replaces_agent_id != agent_id; started_unix_ns <= finished_unix_ns (numerically); model_ms, tool_ms, idle_ms and first_edit_ms <= wall_ms + 1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record_version", "agent_id", "sequence", "revision", "metrics_version", "producer",
+    "harness", "provider", "model", "effort", "profile", "tier", "account", "quota_keys",
+    "status", "failure_kind", "finish_status", "attempts",
+    "resume_reason", "next_resume_reason", "next_resume_unix_ns",
+    "replaces_agent_id", "replaced_by_agent_id",
+    "verdict", "verdict_reason", "verdict_unix_ns",
+    "started_unix_ns", "finished_unix_ns",
+    "wall_ms", "model_ms", "tool_ms", "idle_ms", "api_ms", "first_edit_ms",
+    "usage_source", "input_tokens", "output_tokens", "reasoning_tokens",
+    "cache_read_tokens", "cache_write_tokens", "model_calls", "harness_turns", "harness_cost_usd",
+    "work"
+  ],
+  "properties": {
+    "record_version": { "const": 1 },
+    "agent_id": { "$ref": "#/$defs/label" },
+    "sequence": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "metrics_version": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "producer": { "$ref": "#/$defs/label" },
+
+    "harness": { "enum": ["claude-code", "codex", "opencode"] },
+    "provider": { "$ref": "#/$defs/label_or_null" },
+    "model": { "$ref": "#/$defs/label" },
+    "effort": { "$ref": "#/$defs/label_or_null" },
+    "profile": { "$ref": "#/$defs/label" },
+    "tier": { "enum": ["S", "A", "B", "C", "D", "E", "F", null] },
+    "account": { "$ref": "#/$defs/label_or_null" },
+    "quota_keys": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/label" }
+    },
+
+    "status": { "enum": ["succeeded", "failed", "timed_out", "cancelled", "lost"] },
+    "failure_kind": {
+      "anyOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" }
+      ]
+    },
+    "finish_status": { "enum": ["done", "partial", "blocked", "failed", null] },
+    "attempts": { "$ref": "#/$defs/count" },
+
+    "resume_reason": { "$ref": "#/$defs/resume_reason_or_null" },
+    "next_resume_reason": { "$ref": "#/$defs/resume_reason_or_null" },
+    "next_resume_unix_ns": { "$ref": "#/$defs/ns_or_null" },
+    "replaces_agent_id": { "$ref": "#/$defs/label_or_null" },
+    "replaced_by_agent_id": { "$ref": "#/$defs/label_or_null" },
+
+    "verdict": { "enum": ["accept", "reject", null] },
+    "verdict_reason": {
+      "enum": ["wrong_solution", "incomplete", "missing_access", "broke_other", "environment", "other", null]
+    },
+    "verdict_unix_ns": { "$ref": "#/$defs/ns_or_null" },
+
+    "started_unix_ns": { "$ref": "#/$defs/ns_or_null" },
+    "finished_unix_ns": { "$ref": "#/$defs/ns" },
+    "wall_ms": { "$ref": "#/$defs/ms_or_null" },
+    "model_ms": { "$ref": "#/$defs/ms_or_null" },
+    "tool_ms": { "$ref": "#/$defs/ms_or_null" },
+    "idle_ms": { "$ref": "#/$defs/ms_or_null" },
+    "api_ms": { "$ref": "#/$defs/ms_or_null" },
+    "first_edit_ms": { "$ref": "#/$defs/ms_or_null" },
+
+    "usage_source": { "enum": ["runtime_result", "token_usage_updated", "none"] },
+    "input_tokens": { "$ref": "#/$defs/count_or_null" },
+    "output_tokens": { "$ref": "#/$defs/count_or_null" },
+    "reasoning_tokens": { "$ref": "#/$defs/count_or_null" },
+    "cache_read_tokens": { "$ref": "#/$defs/count_or_null" },
+    "cache_write_tokens": { "$ref": "#/$defs/count_or_null" },
+    "model_calls": { "$ref": "#/$defs/count_or_null" },
+    "harness_turns": { "$ref": "#/$defs/count_or_null" },
+    "harness_cost_usd": {
+      "anyOf": [{ "type": "null" }, { "type": "number", "minimum": 0 }]
+    },
+
+    "work": {
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/work" }]
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Rule 1: sequence = 1 iff resume_reason is null.",
+      "if": { "properties": { "sequence": { "const": 1 } } },
+      "then": { "properties": { "resume_reason": { "type": "null" } } },
+      "else": { "properties": { "resume_reason": { "type": "string" } } }
+    },
+    {
+      "$comment": "Rule 2 (part): replaces_agent_id only on sequence 1.",
+      "if": { "properties": { "replaces_agent_id": { "type": "string" } } },
+      "then": { "properties": { "sequence": { "const": 1 } } }
+    },
+    {
+      "$comment": "Rule 3: next_resume_reason and next_resume_unix_ns are null together.",
+      "if": { "properties": { "next_resume_reason": { "type": "null" } } },
+      "then": { "properties": { "next_resume_unix_ns": { "type": "null" } } },
+      "else": { "properties": { "next_resume_unix_ns": { "type": "string" } } }
+    },
+    {
+      "$comment": "Rule 4: verdict and verdict_unix_ns are null together; no reason without a verdict.",
+      "if": { "properties": { "verdict": { "type": "null" } } },
+      "then": {
+        "properties": {
+          "verdict_reason": { "type": "null" },
+          "verdict_unix_ns": { "type": "null" }
+        }
+      },
+      "else": { "properties": { "verdict_unix_ns": { "type": "string" } } }
+    },
+    {
+      "$comment": "Rule 5: a succeeded execution has no failure_kind.",
+      "if": { "properties": { "status": { "const": "succeeded" } } },
+      "then": { "properties": { "failure_kind": { "type": "null" } } }
+    },
+    {
+      "$comment": "Rule 6: an execution that never started has no timings.",
+      "if": { "properties": { "started_unix_ns": { "type": "null" } } },
+      "then": {
+        "properties": {
+          "wall_ms": { "type": "null" },
+          "model_ms": { "type": "null" },
+          "tool_ms": { "type": "null" },
+          "idle_ms": { "type": "null" },
+          "first_edit_ms": { "type": "null" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/\\[\\]-]{1,128}$"
+    },
+    "label_or_null": {
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/label" }]
+    },
+    "ns": {
+      "description": "Unix nanoseconds as a decimal string.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,18})$"
+    },
+    "ns_or_null": {
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/ns" }]
+    },
+    "ms_or_null": {
+      "description": "Milliseconds; fractional allowed.",
+      "anyOf": [{ "type": "null" }, { "type": "number", "minimum": 0 }]
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "count_or_null": {
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/count" }]
+    },
+    "resume_reason_or_null": {
+      "enum": ["rework", "follow_up", "next_step", "unknown", null]
+    },
+    "work": {
+      "description": "Work metrics v1 (docs/task-records.md section 7). null = not measurable for this harness or execution; 0 = measured, none.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool_calls", "failed_tool_calls", "turns_with_tools", "batched_turns", "seq_single_reads",
+        "reads", "ranged_reads", "short_ranged_reads", "median_range_lines", "rereads",
+        "max_same_file_reads", "edits", "shell_calls", "shell_reads", "shell_log_reads",
+        "shell_searches", "shell_edits", "shell_unparsed", "test_runs",
+        "test_reruns_without_edit", "polls", "huge_outputs"
+      ],
+      "properties": {
+        "tool_calls": { "$ref": "#/$defs/count_or_null" },
+        "failed_tool_calls": { "$ref": "#/$defs/count_or_null" },
+        "turns_with_tools": { "$ref": "#/$defs/count_or_null" },
+        "batched_turns": { "$ref": "#/$defs/count_or_null" },
+        "seq_single_reads": { "$ref": "#/$defs/count_or_null" },
+        "reads": { "$ref": "#/$defs/count_or_null" },
+        "ranged_reads": { "$ref": "#/$defs/count_or_null" },
+        "short_ranged_reads": { "$ref": "#/$defs/count_or_null" },
+        "median_range_lines": {
+          "anyOf": [{ "type": "null" }, { "type": "number", "minimum": 0 }]
+        },
+        "rereads": { "$ref": "#/$defs/count_or_null" },
+        "max_same_file_reads": { "$ref": "#/$defs/count_or_null" },
+        "edits": { "$ref": "#/$defs/count_or_null" },
+        "shell_calls": { "$ref": "#/$defs/count_or_null" },
+        "shell_reads": { "$ref": "#/$defs/count_or_null" },
+        "shell_log_reads": { "$ref": "#/$defs/count_or_null" },
+        "shell_searches": { "$ref": "#/$defs/count_or_null" },
+        "shell_edits": { "$ref": "#/$defs/count_or_null" },
+        "shell_unparsed": { "$ref": "#/$defs/count_or_null" },
+        "test_runs": { "$ref": "#/$defs/count_or_null" },
+        "test_reruns_without_edit": { "$ref": "#/$defs/count_or_null" },
+        "polls": { "$ref": "#/$defs/count_or_null" },
+        "huge_outputs": { "$ref": "#/$defs/count_or_null" }
+      }
+    }
+  }
+}

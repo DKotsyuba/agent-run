@@ -152,3 +152,5 @@ pub fn journal_with_error(
 
 mod owner_processes;
 pub mod process_watches;
+/// Task-record projection and export to Agent Stats.
+pub mod task_export;

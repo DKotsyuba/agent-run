@@ -847,6 +847,14 @@ pub enum JournalFragment {
         attempt: Option<String>,
         /// Explicit tool error/provenance.
         error: Option<(bool, String)>,
+        /// Native model-response reference of an `assistant` or `tool_call`
+        /// row (task records v1, section 8.4); absent when unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_ref: Option<String>,
+        /// Native parent tool call of a Claude subagent row; absent for the
+        /// execution's own rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_ref: Option<String>,
     },
 }
 
@@ -1631,6 +1639,10 @@ pub struct RecordContextComponents {
     pub components: BTreeMap<String, String>,
     /// Time.
     pub at: f64,
+    /// Executions named by this context's unrated-agent reminder; each gets
+    /// `rate_reminded_at` once. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminded: Vec<AgentId>,
 }
 
 /// Session selector of row 84.
@@ -1813,4 +1825,40 @@ pub struct SettleProcessWatches {
         bool,
     )>,
     pub at: f64,
+}
+
+/// Store the orchestrator's verdict on one terminal execution (`rate`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RateExecution {
+    /// Resolved public agent id.
+    pub root: AgentId,
+    /// Validated public request.
+    pub request: agent_run_domain::task_record::RateRequest,
+    /// Verdict time.
+    pub at: f64,
+}
+
+/// Store reader-computed task-record projections (task records v1).
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreTaskRecords {
+    /// Projections and the queue generations they were read at.
+    pub items: Vec<crate::task_records::ProjectedItem>,
+    /// Update time.
+    pub at: f64,
+}
+
+/// Record the outcomes of one exporter pass.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordTaskExports {
+    /// `(execution, revision sent, outcome)` per record.
+    pub results: Vec<(AgentId, i64, crate::task_records::ExportOutcome)>,
+    /// Producer label that observed permanent refusals.
+    pub producer: String,
+}
+
+/// Operator recovery: mark retained records finished since `since` for re-export.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResetTaskExports {
+    /// Unix seconds.
+    pub since: f64,
 }

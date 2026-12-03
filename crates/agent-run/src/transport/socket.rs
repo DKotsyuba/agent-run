@@ -527,6 +527,8 @@ const CONTROL_METHODS: &[&str] = &[
     "cancel",
     "steer",
     "_hook_bind",
+    "rate",
+    "_task_records_reexport",
 ];
 /// Steady database maintenance interval: expiry found no work and compaction
 /// reclaimed no pages, so nothing eligible remains.
@@ -1129,6 +1131,9 @@ const SERVICE_RESTART_METHODS: &[&str] = &[
     "_service_restart_claim",
 ];
 
+/// Operator task-record export recovery; absent from MCP discovery.
+const TASK_RECORD_METHODS: &[&str] = &["_task_records_reexport"];
+
 /// Split operator pin methods whose responses are correlated before success.
 const HISTORY_PIN_METHODS: &[&str] = &["history_pins_list", "history_pins_release"];
 
@@ -1282,6 +1287,7 @@ async fn respond_with_access(service: &Service, v: Value, access: SocketAccess) 
         || COOLDOWN_METHODS.contains(&method)
         || SERVICE_RESTART_METHODS.contains(&method)
         || LINEAGE_HOLD_METHODS.contains(&method)
+        || TASK_RECORD_METHODS.contains(&method)
         || [
             "tools",
             super::mcp::BROKER_INFO_METHOD,
@@ -2539,6 +2545,19 @@ async fn serve_endpoints(
             ticker.tick().await;
             if let Err(error) = sampler.tick(&watch_service).await {
                 maintenance_diagnostic("process_watch", "observe", &error);
+            }
+        }
+    });
+    let exporter_service = service.clone();
+    workers.spawn(async move {
+        // Off unless `[stats] export = true`; the exporter paces itself.
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut exporter = agent_run_core::task_export::Exporter::default();
+        loop {
+            ticker.tick().await;
+            if let Err(error) = exporter.tick(&exporter_service).await {
+                maintenance_diagnostic("task_export", "pass", &error);
             }
         }
     });

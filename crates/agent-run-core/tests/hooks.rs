@@ -1165,3 +1165,78 @@ async fn restart_waiter_hook_records_a_first_time_caller() {
         0
     );
 }
+
+/// Task records v1 section 8.5: with the Stats exporter enabled, the context
+/// names a succeeded, unrated agent of this session once, 10 minutes to 48
+/// hours after it finished.
+#[tokio::test]
+async fn context_reminds_unrated_agents_once() {
+    let home = common::Home::new();
+    let writer = common::writer::Harness::start(&home.path);
+    let _socket = writer.serve_unix(&home.path);
+    routes(&home, &[("alpha", 1.0)]).await;
+    let reference = OrchestratorRef {
+        transport: "codex_queue".into(),
+        external_session_id: "session-rate".into(),
+        external_turn_id: None,
+    };
+    let mut request = home.request();
+    request.orchestrator = Some(reference.clone());
+    let store = home.store();
+    let (id, _) = home
+        .store()
+        .admit(&request, &home.config, &json!({}), None)
+        .expect("admission");
+    let at = now();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='succeeded',started_at=?1,finished_at=?2,task='Tier: B; done' WHERE id=?3",
+            rusqlite::params![at - 7200.0, at - 3600.0, id.as_str()],
+        )
+        .unwrap();
+    // Without `[stats] export = true` there is no reminder.
+    let silent = context::build(&home.path, &reference, Some(at))
+        .await
+        .expect("context");
+    assert!(!silent.text.contains("Unrated"), "{}", silent.text);
+    let path = home.path.join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{config}[stats]\nsocket='/run/agent-stats/read.sock'\nexport=true\n"),
+    )
+    .unwrap();
+    let first = context::build(&home.path, &reference, Some(at))
+        .await
+        .expect("context");
+    let root: String = store
+        .conn
+        .query_row(
+            "SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(first.injected);
+    assert!(
+        first.text.contains(&format!(
+            "Unrated: {root} (fixture, B) — agent-run rate <id> accept|reject"
+        )),
+        "{}",
+        first.text
+    );
+    let reminded: Option<f64> = store
+        .conn
+        .query_row(
+            "SELECT rate_reminded_at FROM agents WHERE id=?",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(reminded.is_some());
+    let second = context::build(&home.path, &reference, Some(at + 1.0))
+        .await
+        .expect("context");
+    assert!(!second.text.contains("Unrated"), "{}", second.text);
+}

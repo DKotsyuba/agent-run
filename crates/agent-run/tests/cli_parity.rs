@@ -199,6 +199,7 @@ fn python_cli_spec_command_surface_is_present() {
                     "--needs-git-commit",
                     "--socket",
                     "--tmpdir",
+                    "--replaces",
                 ],
             ),
             "models" => (&[], &["--provider", "--profile", "--model"]),
@@ -214,6 +215,7 @@ fn python_cli_spec_command_surface_is_present() {
                     "--socket",
                     "--tmpdir",
                     "--expected-sequence",
+                    "--reason",
                 ],
             ),
             "transcript" => (
