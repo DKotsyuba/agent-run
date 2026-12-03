@@ -11,6 +11,8 @@ pub enum WatchTarget {
     Process {
         pid: i32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid_namespace_inode: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         start_token: Option<String>,
     },
     Previous {
@@ -58,7 +60,11 @@ impl WatchRequest {
             })
         };
         let valid_target = match &input.target {
-            WatchTarget::Process { pid, start_token } => *pid > 1 && line(start_token, 128),
+            WatchTarget::Process {
+                pid,
+                start_token,
+                pid_namespace_inode,
+            } => *pid > 1 && *pid_namespace_inode != Some(0) && line(start_token, 128),
             WatchTarget::Previous { previous_watch_id } => {
                 key(previous_watch_id)
                     && input.label.is_none()
@@ -121,7 +127,7 @@ pub fn tool_json() -> Value {
         "inputSchema":{"type":"object","additionalProperties":false,"required":["request_id","target"],"properties":{
             "request_id":key,
             "target":{"anyOf":[
-                {"type":"object","additionalProperties":false,"required":["pid"],"properties":{"pid":{"type":"integer","minimum":2,"maximum":i32::MAX},"start_token":line(128)}},
+                {"type":"object","additionalProperties":false,"required":["pid"],"properties":{"pid":{"type":"integer","minimum":2,"maximum":i32::MAX},"pid_namespace_inode":{"type":"integer","minimum":1},"start_token":line(128)}},
                 {"type":"object","additionalProperties":false,"required":["previous_watch_id"],"properties":{"previous_watch_id":key}}
             ]},
             "label":line(128),"log_path":line(1024),"completion_marker":line(128)

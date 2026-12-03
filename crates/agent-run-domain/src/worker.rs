@@ -48,7 +48,21 @@ pub fn watch_catalog_digest(managed: bool) -> String {
 pub fn known_watch_catalog(digest: &str) -> bool {
     [false, true]
         .into_iter()
-        .any(|managed| watch_catalog_digest(managed) == digest)
+        .any(|managed| matches_watch_catalog(managed, digest))
+}
+/// Accept frozen pre-namespace v6 inventories for the same role.
+pub fn matches_watch_catalog(managed: bool, digest: &str) -> bool {
+    if watch_catalog_digest(managed) == digest {
+        return true;
+    }
+    let mut legacy = watch_tools_json(managed);
+    if let Some(tool) = legacy.last_mut()
+        && let Some(fields) =
+            tool["inputSchema"]["properties"]["target"]["anyOf"][0]["properties"].as_object_mut()
+    {
+        fields.remove("pid_namespace_inode");
+    }
+    crate::canonical::sha256_hex(&serde_json::json!(legacy), true) == digest
 }
 /// Explicit-completion catalog versions that remain health-capable: the
 /// current one and v4, registered by workers launched before the upgrade.

@@ -178,9 +178,24 @@ fn prepare(
             ..PreparedWatch::empty()
         });
     }
-    let WatchTarget::Process { pid, start_token } = &input.target else {
+    let WatchTarget::Process {
+        pid,
+        start_token,
+        pid_namespace_inode,
+    } = &input.target
+    else {
         return Err(invalid("invalid_process_watch"));
     };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let observer = std::fs::metadata("/proc/self/ns/pid").map_err(|_| unavailable())?;
+        check_pid_namespace(*pid_namespace_inode, observer.ino())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if pid_namespace_inode.is_some() {
+        return Err(unavailable());
+    }
     let captured = storage::captured_member(store.conn(), &call.attempt_id, *pid)?;
     let observed = if let Some(captured) = captured {
         watch::admit_captured(&harness, &captured, uid, start_token.as_deref())
@@ -669,4 +684,31 @@ pub(crate) fn owner_log(
 ) -> Option<(Option<String>, Option<AdmittedLog>)> {
     let locator = read_locator(home, home, run, key)?;
     Some((locator.label, locator.file))
+}
+
+/// A shell-local PID can address a different process in the observer namespace.
+#[cfg(target_os = "linux")]
+fn check_pid_namespace(reported: Option<u64>, observer: u64) -> Result<()> {
+    match reported {
+        None => Err(Error::Unsupported("pid_namespace_required".into())),
+        Some(ns) if ns != observer => Err(Error::Unsupported(
+            "sandbox_pid_namespace_use_owned_command".into(),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod namespace_tests {
+    use super::*;
+    #[test]
+    fn only_observer_namespace_allows_native_admission() {
+        assert!(check_pid_namespace(Some(42), 42).is_ok());
+        assert!(
+            matches!(check_pid_namespace(Some(43), 42), Err(Error::Unsupported(reason)) if reason == "sandbox_pid_namespace_use_owned_command")
+        );
+        assert!(
+            matches!(check_pid_namespace(None, 42), Err(Error::Unsupported(reason)) if reason == "pid_namespace_required")
+        );
+    }
 }

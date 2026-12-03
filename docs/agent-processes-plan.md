@@ -35,7 +35,7 @@ binding is required because the destination is this worker's own native session.
 | Field | Contract |
 | --- | --- |
 | `request_id` | Required stable retry key, 1–128 ASCII letters, digits, dot, underscore or hyphen |
-| `target` | Closed union of `{pid, start_token?}` or `{previous_watch_id}`; PID is a local positive integer greater than one |
+| `target` | Closed union of `{pid, start_token?, pid_namespace_inode?}` or `{previous_watch_id}`; PID is a local positive integer greater than one |
 | `label` | Optional single-line UTF-8, max 128 bytes; omitted on rebind |
 | `log_path` | Optional UTF-8 path, max 1024 bytes; relative to frozen workdir or absolute within an eligible root; omitted on rebind |
 | `completion_marker` | Optional exact single text line, max 128 bytes, requires `log_path`; omitted on rebind |
@@ -380,3 +380,5 @@ publication are separate from source tests.
 4. **Should marker-only or native-only jobs appear in the process list?** Keep
    v1 tied to kernel identity. Consider a separate job contract once adapters
    can prove ownership and completion independently of PIDs.
+
+On Linux, supply the PID namespace inode from `stat -Lc %i /proc/self/ns/pid` in the launching command. Run checks it before looking up the numeric PID. A private Codex command namespace ends when its init exits. Keep the job in the foreground and retain the unified-exec session ID.

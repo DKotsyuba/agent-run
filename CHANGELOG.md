@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [Unreleased]
+
+- Codex crash recovery now updates both rollout header identities so the supervisor can verify pending handles and wake the recovered worker when an owned command exits.
+
+- Linux process watches require the launching shell’s PID namespace inode and direct private-namespace callers to an owned command session.
+
 ## 0.37.1
 
 ### Fixed

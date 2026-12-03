@@ -78,7 +78,9 @@ pub fn watch_authority(
     if identity["authority"]["harness"] != "codex"
         || identity["provider_config"]["process_observation"]["watch_enabled"] != true
         || request["explicit_finish"] != true
-        || digest.as_deref() != Some(&agent_run_domain::worker::watch_catalog_digest(managed))
+        || !digest
+            .as_deref()
+            .is_some_and(|digest| agent_run_domain::worker::matches_watch_catalog(managed, digest))
         || if identity["system_route"].is_null() {
             launch_uid.is_some_and(|expected| uid != expected)
         } else {
@@ -201,7 +203,10 @@ impl Store<'_> {
             tx.commit()?;
             return Ok(receipt);
         }
-        let WatchTarget::Process { pid, start_token } = &input.target else {
+        let WatchTarget::Process {
+            pid, start_token, ..
+        } = &input.target
+        else {
             return Err(invalid("invalid_process_watch"));
         };
         let observed = op
