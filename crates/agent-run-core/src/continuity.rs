@@ -267,6 +267,10 @@ pub(crate) fn fork_crash_history(
         let id = match harness {
             HarnessId::ClaudeCode => record.get_mut("sessionId"),
             HarnessId::Codex if record["type"] == "session_meta" => {
+                // Codex 0.167 writes both identities in the rollout header.
+                if let Some(alias) = record.pointer_mut("/payload/session_id") {
+                    *alias = Value::String(fork.to_owned());
+                }
                 record.pointer_mut("/payload/id")
             }
             _ => None,
@@ -1075,7 +1079,7 @@ mod tests {
             (
                 Codex,
                 "sessions/rollout-fixture-session.jsonl",
-                r#"{"type":"session_meta","payload":{"id":"session"}}"#,
+                r#"{"type":"session_meta","payload":{"id":"session","session_id":"session"}}"#,
                 r#"{"type":"response_item","payload":{"type":"function_call","call_id":"pending"}}"#,
             ),
         ];
@@ -1101,6 +1105,13 @@ mod tests {
                     format!("{original}late append")
                 );
                 let retained = fs::read(&copy).unwrap();
+                if harness == Codex {
+                    let header: serde_json::Value = serde_json::from_slice(
+                        retained.split(|byte| *byte == b'\n').next().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(header["payload"]["session_id"], fork);
+                }
                 assert_eq!(
                     super::check_jsonl(harness, &retained, &fork, true).unwrap(),
                     if harness == ClaudeCode { 1 } else { 2 }

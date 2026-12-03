@@ -13,6 +13,9 @@ All notable changes are documented here. Versions follow Semantic Versioning.
   native shell commands, local MCP servers and authenticated native provider
   API clients. Run stores only a reference in the generated config and
   redacts the key from captured diagnostics and transcript text.
+- Codex crash recovery now updates both rollout header identities so the supervisor can verify pending handles and wake the recovered worker when an owned command exits.
+
+- Linux process watches require the launching shell’s PID namespace inode and direct private-namespace callers to an owned command session.
 
 ## 0.37.1
 
