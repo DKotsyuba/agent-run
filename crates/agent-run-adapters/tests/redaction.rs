@@ -187,3 +187,45 @@ fn journal_copy_hides_secret_in_nested_json_summary() {
         r#"{"note":"x <redacted> y"}"#
     );
 }
+
+/// Wake tails screen known literals, credential forms, and terminal escapes
+/// before applying line and UTF-8 byte bounds.
+#[test]
+fn process_watch_tail_screens_before_truncating() {
+    let environment =
+        std::collections::BTreeMap::from([("API_TOKEN".into(), "s3cr3t-value".into())]);
+    let redactor = agent_run_adapters::redact::Redactor::from_environment(&environment);
+    let input = "token=unknown\nhttps://person:pass@example.com/\n--api-key value\n\x1b[31mred\ns3cr3t-value\ns3cr3t-val";
+    let safe = redactor.screen_process_text(input, 20, 2048);
+    for secret in ["unknown", "person", "pass", "value", "\x1b", "s3cr3t"] {
+        assert!(!safe.contains(secret));
+    }
+    assert_eq!(redactor.screen_process_text("αβγ", 20, 5), "βγ");
+}
+
+/// Truncation protects split literals and keeps emitted Unicode within its byte cap.
+#[test]
+fn owner_process_window_screens_edges_and_bounds_unicode() {
+    let environment = std::collections::BTreeMap::from([(
+        "API_TOKEN".into(),
+        "begin-sensitive\nend-sensitive".into(),
+    )]);
+    let redactor = agent_run_adapters::redact::Redactor::from_environment(&environment);
+    for (raw, bounded) in [
+        ("visible\nbegin-sensitive\nend-sens", false),
+        (
+            "end-sensitive\nvisible data after overlap\nvisible again\n",
+            true,
+        ),
+        ("visible\nbegin-sensitive\nend-sensitive\nlast\n", false),
+    ] {
+        let (safe, truncated) = redactor.screen_process_window(raw, bounded, 80, 16_384);
+        assert!(truncated);
+        assert!(!safe.contains("sensitive"), "{safe}");
+    }
+    let raw = format!("{}\n", "✓".repeat(6000));
+    let (safe, truncated) = redactor.screen_process_window(&raw, false, 80, 16_384);
+    assert!(truncated);
+    assert_eq!(safe.len(), 16_383);
+    assert!(safe.chars().all(|c| c == '✓'));
+}

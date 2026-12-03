@@ -26,6 +26,7 @@ pub mod observation;
 /// Strict managed native-owner v2 outbox and request contracts.
 pub mod owner_v2;
 pub mod pool_chat;
+pub mod process_watch;
 mod provider_connection;
 pub mod provider_start;
 /// Draft bounded database-only execution status proofs.

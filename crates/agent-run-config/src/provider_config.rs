@@ -422,6 +422,9 @@ pub struct ProviderSettings {
     pub harness: HarnessId,
     /// Native login or explicit custom HTTP gateway.
     pub connection: ProviderConnection,
+    /// Optional OpenCode provider ID, matching each native model reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_provider: Option<String>,
     /// Protocol credential family, matched against harness and accounts.
     pub auth_family: AuthFamily,
     /// Explicit model offerings and native model aliases.
@@ -588,6 +591,9 @@ pub struct ProviderConfig {
     /// Absent configurations preserve the existing temporary-directory behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_temp: Option<WorkerTemp>,
+    /// Independent process observation opt-ins.
+    #[serde(default, skip_serializing_if = "ProcessObservation::is_disabled")]
+    pub process_observation: ProcessObservation,
     /// Existing service lifecycle controls.
     #[serde(default)]
     pub core: Core,
@@ -620,6 +626,26 @@ pub struct ProviderConfig {
     /// Arbitrary named providers, resolved against the account registry.
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
+}
+
+/// Independent opt-ins for process observation. Omission preserves historical
+/// snapshot digests and leaves all process features disabled.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessObservation {
+    pub watch_enabled: bool,
+    pub owner_view_enabled: bool,
+    pub file_output_enabled: bool,
+    /// Kernel peer UIDs authorized on group-accessible sockets.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub owner_peer_uids: Box<std::collections::BTreeSet<u32>>,
+}
+
+impl ProcessObservation {
+    /// Whether omission would preserve all policy values.
+    pub fn is_disabled(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl ProviderConfig {
@@ -690,6 +716,12 @@ impl ProviderConfig {
     /// A file with neither harnesses nor providers is the explicitly empty
     /// catalog a fresh `init` writes: valid, with nothing to start or collect.
     pub fn validate(&mut self, home: &Path) -> Result<()> {
+        let owners = &self.process_observation.owner_peer_uids;
+        if owners.len() > 256 || owners.contains(&u32::MAX) {
+            return Err(invalid(
+                "process observation permits at most 256 valid owner peer UIDs",
+            ));
+        }
         if self.worker_temp.as_ref().is_some_and(|temp| {
             !temp.root.is_absolute()
                 || temp.root == Path::new("/")
@@ -1204,6 +1236,7 @@ impl ProviderConfig {
             id: id.clone(),
             harness: provider.harness,
             connection: provider.connection.clone(),
+            opencode_provider: provider.opencode_provider.clone(),
             auth_family: provider.auth_family.clone(),
             recommendations: provider.recommendations.clone(),
             priority_multiplier: provider.priority_multiplier,

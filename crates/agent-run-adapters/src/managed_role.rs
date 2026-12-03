@@ -325,7 +325,12 @@ pub fn select(
         .iter()
         .cloned()
         .collect();
-    let names = BTreeSet::from(["finish".to_owned(), "health_reply".to_owned()]);
+    let mut names = BTreeSet::from(["finish".to_owned(), "health_reply".to_owned()]);
+    if harness == agent_run_domain::catalog::HarnessId::Codex
+        && config.process_observation.watch_enabled
+    {
+        names.insert("watch_process".to_owned());
+    }
     let codex = if harness == agent_run_domain::catalog::HarnessId::Codex {
         // Every allowed call must have one provable native name, distinct
         // from the worker's, or the Bridge hook could not observe it.

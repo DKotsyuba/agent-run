@@ -230,11 +230,15 @@ pub struct Service {
     config: Arc<RwLock<Option<CachedConfig>>>,
     /// Producer lanes of the resident writer; `None` until the broker attaches
     /// its writer (a service without one cannot mutate durable state).
-    writer: Option<BrokerWriter>,
+    pub(crate) writer: Option<BrokerWriter>,
+    /// Shared owner process sampler and admission budgets.
+    pub(crate) owner_processes: Arc<crate::owner_processes::Sampler>,
     /// Pool-owned schemas shared by all MCP clients of an active attempt.
     pub(crate) pool_catalogs: crate::pool_chat::CatalogCache,
     /// Optional root-coordinated launcher; ordinary per-user services keep `None`.
-    system_launcher: Option<Arc<dyn crate::system_launch::SystemLauncher>>,
+    pub(crate) system_launcher: Option<Arc<dyn crate::system_launch::SystemLauncher>>,
+    /// Limits concurrent account-local watch admissions, including blocking I/O.
+    pub(crate) watch_admission: Arc<tokio::sync::Semaphore>,
 }
 /// One immutable configuration revision retained between service calls.
 #[derive(Clone)]
@@ -428,7 +432,9 @@ impl Service {
             home,
             config: Arc::new(RwLock::new(None)),
             writer: None,
+            owner_processes: Arc::default(),
             system_launcher: None,
+            watch_admission: Arc::new(tokio::sync::Semaphore::new(4)),
             peer_uid: None,
             pool_catalogs: Default::default(),
         }
@@ -2990,6 +2996,35 @@ impl Service {
                 } else {
                     None
                 };
+                // One versioned pace read, only when a visible tier row could use it.
+                // An older or unreachable Quota leaves today's guide plus one notice.
+                let pace = if crate::capacity::tier_guide::has_rows(
+                    config
+                        .providers
+                        .iter()
+                        .filter(|(id, _)| {
+                            query
+                                .provider
+                                .as_deref()
+                                .is_none_or(|wanted| wanted == id.as_str())
+                        })
+                        .flat_map(|(id, provider)| {
+                            provider
+                                .models
+                                .iter()
+                                .map(move |model| (id.as_str(), model))
+                        })
+                        .filter(|(_, model)| {
+                            query
+                                .model
+                                .as_deref()
+                                .is_none_or(|wanted| wanted == model.id)
+                        }),
+                ) {
+                    crate::capacity::pace_adapter::fetch_pace(config.capacity.quota.as_ref()).await
+                } else {
+                    crate::capacity::pace_adapter::PaceRead::NotConfigured
+                };
                 self.read(move |store| {
                     crate::capacity::provider_catalog::delegation_guide_at(
                         store,
@@ -2998,6 +3033,7 @@ impl Service {
                         &active.revision,
                         &query,
                         snapshot.as_ref(),
+                        &pace,
                     )
                 })
                 .await
@@ -3392,12 +3428,13 @@ pub(crate) fn prepare_provider(
         .or_else(|| offering.params.get("effort").cloned());
     offering.permits_effort(effective_effort.as_deref())?;
     if provider.harness == agent_run_domain::HarnessId::OpenCode {
-        adapters::opencode::model_ref(offering.native_model.as_deref().unwrap_or(&offering.id))?;
+        adapters::opencode::model_with_effort(
+            offering.native_model.as_deref().unwrap_or(&offering.id),
+            provider.opencode_provider.is_some(),
+            effective_effort.as_deref(),
+        )?;
         if !request.explicit_finish {
             return Err(invalid("OpenCode requires explicit_finish"));
-        }
-        if effective_effort.is_some() {
-            return Err(invalid("OpenCode effort variants are not qualified"));
         }
     }
 

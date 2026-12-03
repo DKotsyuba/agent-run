@@ -84,6 +84,29 @@ hashes, accounts, credentials and endpoints, normalizes recommendation
 whitespace/control characters, and adds no model-ability ranking or facts
 beyond its inputs.
 
+### Tier rows by Quota pace
+
+Recommendations shaped exactly ``| `model` | `effort` or default | Tier X, row N: text |``
+(model cell equal to its model; `default` omits effort; `row N` is skill order;
+`never code changes` marks no-code work; `only when no other X row fits` marks a
+last resort) become one guide section per tier. Other lines stay prose. A repeated
+row number withholds that tier's claim.
+
+```text
+A · use now claude / claude-opus-5-5 / xhigh — burn 7d 13% left, reset in 8h, 3 pp above owner reserve (10%)
+A · next codex / gpt-6.2-sol / xhigh — steady 7d 95% left, reset in 6d 12h
+A · skip claude / claude-fable-5-2 / medium — last resort for review, diagnosis or design without code changes; another A row fits
+```
+
+Run reads Quota's `pace_snapshot` and evaluates each row through a start's local
+candidate order: accounts, cooldowns, ordered fallbacks, weights, aliases and the
+Claude owner reserve. Rows sort by pace score, then skill order; `fallback` rows
+have unverified pace; `blocked` rows are exhausted, at or below 10% reserve,
+cooling down, lack the effort or lack an admitting profile. A last-resort row is
+judged against the whole tier before filters hide rows. Pace is an estimate, not a
+reservation. An older, unsupported or unreachable Quota prints one notice and no
+"use now" row.
+
 Before delegating a task, the orchestrator must call this tool and read its
 output before choosing provider, model, effort or profile. Keep task-suitability
 and cost guidance in each provider/model's `recommendations`; changes appear

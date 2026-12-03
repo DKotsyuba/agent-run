@@ -556,6 +556,26 @@ impl CollectorBinding {
     }
 }
 
+/// Splits the OpenCode wire model reference using the same character set
+/// for both the provider and model identifiers.
+pub fn opencode_model_parts(model: &str) -> Result<(&str, &str)> {
+    let (provider, id) = model
+        .split_once('/')
+        .ok_or_else(|| invalid("OpenCode native_model must be provider/model"))?;
+    if !opencode_identifier(provider) || !opencode_identifier(id) {
+        return Err(invalid("invalid OpenCode provider/model"));
+    }
+    Ok((provider, id))
+}
+
+/// Checks an OpenCode identifier before it is used as a config key or variant.
+pub fn opencode_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// A provider: one harness, a default connection, explicit models and bindings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -566,6 +586,9 @@ pub struct ProviderDefinition {
     pub harness: HarnessId,
     /// Native login or explicit custom gateway; never an empty sentinel URL.
     pub connection: ProviderConnection,
+    /// Optional OpenCode provider ID, shared by every explicit native model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_provider: Option<String>,
     /// Required account auth family; bindings must match it exactly.
     pub auth_family: AuthFamily,
     /// Plain-text provider advice, never model scoring.
@@ -611,6 +634,17 @@ impl ProviderDefinition {
             nonblank("provider recommendation", advice)?;
         }
         self.connection.validate(self.harness)?;
+        if let Some(id) = &self.opencode_provider {
+            if self.harness != HarnessId::OpenCode || !opencode_identifier(id) {
+                return Err(invalid("invalid opencode_provider mapping or harness"));
+            }
+        } else if self.harness == HarnessId::OpenCode
+            && self.connection != ProviderConnection::Native
+        {
+            return Err(invalid(
+                "OpenCode custom connections require opencode_provider",
+            ));
+        }
         if self.ordered_accounts
             && (self.harness != HarnessId::ClaudeCode
                 || self.limits_source != LimitsSource::None
@@ -635,17 +669,29 @@ impl ProviderDefinition {
                 "codex_appserver limits require the codex harness and a native connection",
             ));
         }
-        if !matches!(
-            (self.harness, self.auth_family.as_str()),
-            (HarnessId::Codex, "openai")
-                | (HarnessId::ClaudeCode, "anthropic")
-                | (HarnessId::OpenCode, "opencode")
-        ) {
+        if self.opencode_provider.is_none()
+            && !matches!(
+                (self.harness, self.auth_family.as_str()),
+                (HarnessId::Codex, "openai")
+                    | (HarnessId::ClaudeCode, "anthropic")
+                    | (HarnessId::OpenCode, "opencode")
+            )
+        {
             return Err(invalid("provider auth family does not match harness"));
         }
         let mut model_ids = std::collections::BTreeSet::new();
         for model in &self.models {
             model.validate()?;
+            if let Some(id) = &self.opencode_provider {
+                let native = model.native_model.as_deref().ok_or_else(|| {
+                    invalid("mapped OpenCode models require explicit native_model")
+                })?;
+                if opencode_model_parts(native)?.0 != id {
+                    return Err(invalid(
+                        "OpenCode native_model provider differs from opencode_provider",
+                    ));
+                }
+            }
             if !model_ids.insert(model.id.clone()) {
                 return Err(invalid("provider models must be unique"));
             }

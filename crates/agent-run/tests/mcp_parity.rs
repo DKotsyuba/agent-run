@@ -1662,3 +1662,55 @@ fn pool_chat_worker_relay_preserves_schema_content_and_authenticated_identity() 
     assert!(unavailable.to_string().contains("request was not sent"));
     member.finish();
 }
+
+/// Live private MCP discovery carries the exact v6 schema. A fabricated
+/// execution and capability are refused by the real socket broker.
+#[test]
+fn process_watch_mcp_discovery_and_broker_refusal() {
+    let mut harness = Harness::new();
+    harness.start_broker();
+    let child = Command::new(env!("CARGO_BIN_EXE_agent-run"))
+        .arg("_worker-mcp")
+        .env(agent_run_domain::worker::ENV_NAMES[0], &harness.home)
+        .env(
+            agent_run_domain::worker::ENV_NAMES[1],
+            "ag-20261202-200000-0123456789",
+        )
+        .env(agent_run_domain::worker::ENV_NAMES[2], "no-such-attempt")
+        .env(agent_run_domain::worker::ENV_NAMES[3], "a".repeat(64))
+        .env(agent_run_domain::worker::WATCH_ENV, "1")
+        .env(agent_run_domain::worker::FINISH_ENV, "1")
+        .env_remove(agent_run_domain::worker::MANAGED_ENV)
+        .env_remove(agent_run_domain::worker::RESEARCH_ENV)
+        .env_remove(agent_run_domain::worker::POOL_CHAT_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp = Mcp::from_child(child);
+    assert!(
+        mcp.send(initialize("2025-11-25"))
+            .unwrap()
+            .get("result")
+            .is_some()
+    );
+    mcp.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let listed = mcp
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .unwrap();
+    assert_eq!(
+        listed["result"]["tools"],
+        json!(agent_run_domain::worker::watch_tools_json(false))
+    );
+    let denied = mcp
+        .send(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                "name":"watch_process","arguments":{"request_id":"r","target":{"pid":2}}
+            }}),
+        )
+        .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(!denied.to_string().contains(&"a".repeat(64)));
+    mcp.finish();
+}

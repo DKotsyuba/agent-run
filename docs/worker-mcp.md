@@ -96,3 +96,32 @@ Restricted research derives a two-tool surface by adding `save_report`. A
 supervisor-selected nonsecret marker selects discovery; the broker independently
 authenticates the attempt and checks its frozen report-directory contract.
 Ordinary and historical workers keep their existing catalog.
+
+
+## Process watches
+
+Explicit-finish Codex workers admitted with process observation enabled use
+private catalog v6. Earlier catalogs keep their existing inventory. Claude Code
+and OpenCode do not advertise this tool.
+
+`watch_process` accepts a stable `request_id` and either
+`target: {"pid": 4821}` with an optional exact `start_token`, or
+`target: {"previous_watch_id": "watch_…"}` for explicit continuation. New
+registrations may include a single-line `label` and an opt-in `log_path`.
+`completion_marker` requires `log_path` and matches a full appended line.
+Optional fields are omitted on rebind. Request keys are 1–128 ASCII letters,
+digits, dot, underscore or hyphen. PIDs must exceed one. Labels and markers
+are limited to 128 UTF-8 bytes and paths to 1024 bytes.
+
+A version 1 receipt returns `watch_id`, `pid`, `started_at_ms`, `state`,
+`duplicate` and `output_status`. An exact retry returns the original admission
+facts with `duplicate: true`. A changed request under the same key conflicts.
+Watches observe the exact kernel incarnation and grant no process-control
+authority. Registration requires current ancestry or an exact supervisor
+capture from the same attempt. An optional output file must exist at admission.
+
+A verified exit can produce a bounded `agent-run/process-completed` notice in
+the same idle native session. The notice carries untrusted process data.
+Cancellation and accepted finish close the wake path. A successor can explicitly
+rebind a qualifying immediate predecessor watch within its 24-hour retention
+window. An uncertain or attempted native delivery cannot be replayed.

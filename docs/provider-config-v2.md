@@ -172,9 +172,11 @@ account = "acct-glm"
 
 `native` preserves the harness's existing login and endpoint. It has no
 custom URL or implicit API-key conversion. `custom` requires an explicit
-HTTPS endpoint and protocol: Codex accepts `responses`, Claude Code accepts
-`messages`. Custom connections use bearer authorization by default and may
-set `auth_header = "x_api_key"` for compatible gateways. Loopback HTTP
+HTTPS endpoint and protocol. Codex accepts `responses`, Claude Code accepts
+`messages`, and mapped OpenCode providers accept `openai` or `messages`.
+Custom connections use bearer authorization by default. Set
+`auth_header = "x_api_key"` for OpenCode Messages gateways and for Claude Code
+gateways that require this header. Loopback HTTP
 requires `allow_loopback_http = true` inside the
 custom connection. Credentials are selected from registered account
 references, never embedded in this file; see the [account registry](account-registry.md).
@@ -433,9 +435,64 @@ Register `acct-opencode-public` with family `opencode` and reference
 `native:opencode` for the isolated native public connection. It imports no
 host login/database. Zen API keys may instead use an existing environment,
 file or Keychain reference; only the selected value reaches child
-`OPENCODE_API_KEY`. Named native accounts and custom gateways are unsupported.
-If Agent Quota has no usable observation for this model, capacity is unknown,
-not an unlimited quota or a measured balance.
+`OPENCODE_API_KEY`. Without `opencode_provider`, these existing public and
+Zen key paths are unchanged. Named native logins are unsupported.
+
+Set `opencode_provider` to opt in to an explicit OpenCode 2.3.0 provider.
+Every model must declare `native_model = "provider/model"` with that exact
+provider ID. Both parts accept ASCII letters, digits, dots, underscores and
+hyphens. Bind an enabled account with an environment, private file or Keychain
+key reference. Use the existing account ID and auth family to share the same
+physical account with a Claude Code binding. If Agent Quota has no usable
+observation for this model and account, it reports unknown capacity.
+
+```toml
+[providers.glm-oc]
+harness = "opencode"
+opencode_provider = "zai-coding-plan"
+connection = { kind = "native" }
+auth_family = "anthropic"
+limits_source = "none"
+
+[[providers.glm-oc.models]]
+id = "glm-5.4"
+native_model = "zai-coding-plan/glm-5.4"
+params = { effort = "high" }
+allowed_params = { effort = ["low", "high", "max"] }
+
+[[providers.glm-oc.bindings]]
+label = "work"
+account = "acct-glm"
+```
+
+Here `acct-glm` is the same registered Z.ai subscription used by the Claude
+Code example. A request using model `glm-5.4` and effort `high` selects the
+OpenCode model's `high` variant, which enables GLM thinking and sends
+`reasoning_effort: "high"`. Run verifies the selected variant in the live
+model inventory and in the native session. With no requested or configured
+effort, OpenCode uses its model default.
+
+For a custom connection, use an explicit endpoint and `protocol = "openai"`
+for OpenAI-compatible Chat Completions with bearer authorization, or
+`protocol = "messages"` with `auth_header = "x_api_key"` for
+Anthropic-compatible Messages. Run sets `options.baseURL` and uses OpenCode's
+built-in provider packages. It adds no SDK download at launch.
+
+The sealed configuration contains the provider mapping and a digest of the
+model's bound credential references. A changed mapping or reference refuses
+resume. Rotating a key at the same reference does not change the seal. Run
+reads the reference at launch and puts the value in
+`OPENCODE_AGENT_RUN_PROVIDER_API_KEY`. The generated `opencode.json` contains
+only the `{env:OPENCODE_AGENT_RUN_PROVIDER_API_KEY}` reference, and Run redacts
+the selected value from captured diagnostics and transcript text.
+
+**Owner-accepted credential exposure.** OpenCode 2.3.0 inherits the
+`serve` environment into its native shell commands and local MCP servers.
+Those processes can read the key. Clients authenticated to OpenCode's
+loopback provider API can also read the resolved key. A tool that prints the
+key can copy it into OpenCode's own state or logs. The owner accepted this
+exposure for each explicitly mapped provider, with token revocation as the
+fallback.
 
 The managed role supplies exact MCP caps and skill permissions. Native editor
 access is scoped to the workdir; read-only shell asks are rejected. These are
@@ -458,8 +515,8 @@ fresh native idle and empty-inbox proof. The original absolute deadline, logical
 admission identity and exact input acknowledgement remain binding; admission is
 not a claim that the model consumed the input. Busy/gapped evidence cannot certify
 idle. One-shot, research and IPC-isolated launches do not receive this channel.
-Arbitrary hooks/plugins, native tuning, Codex workspace roots, restricted research,
-effort and output schemas are still refused. Bridge lifecycle plugin projection
+Arbitrary hooks/plugins, native tuning, Codex workspace roots, restricted research
+and output schemas are still refused. Effort requires an explicit provider mapping. Bridge lifecycle plugin projection
 and standalone OpenCode root delivery require their separate trusted integration;
 other native background/subagent variants are not advertised as qualified. Larger native responses/snapshots retain the
 existing bounded transport and transcript limits.
@@ -772,3 +829,32 @@ matcher to Codex's native tool names (see Codex tool names); an ordinary Codex
 launch receives configured matchers verbatim, and Codex names the leader's
 tools `mcp__agent_pool_leader__<tool>`, so the hook above would not gate them.
 Do not run a pool leader on Codex.
+
+
+## Process observation
+
+The optional credential-free section has three independent switches. Their
+defaults are false.
+
+```toml
+[process_observation]
+watch_enabled = true
+owner_view_enabled = false
+file_output_enabled = false
+owner_peer_uids = []
+```
+
+`watch_enabled` admits new process watches in eligible explicit-finish Codex
+executions. The worker catalog is frozen at admission. Current policy can
+disable new registrations without discarding existing observations.
+
+`file_output_enabled` permits screened tails for watch notices and the owner
+process view. Disable it to suppress further file reads. Eligible files are
+worker-owned, single-link regular files under frozen output roots on a
+supported local filesystem.
+
+`owner_view_enabled` enables the versioned process view on the Unix socket.
+The private endpoint uses its verified same-UID peer. Linux shared and group
+endpoints also require the peer UID in `owner_peer_uids`. The list defaults
+to empty and accepts up to 256 UIDs. Assigning a socket group grants transport
+access. Process observation additionally requires an owner UID.

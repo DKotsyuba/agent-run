@@ -154,3 +154,111 @@ fn missing_old_leader_does_not_adopt_unverified_group_member() {
         "a signal was allowed to an unverified member"
     );
 }
+
+/// A coordinator admitted through its launcher remains observable after reparenting.
+#[cfg(target_os = "linux")]
+#[test]
+fn process_watch_survives_detach_and_observes_exit() {
+    use process::watch::{self, Observation};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let release = temp.path().join("release");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&release)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut launcher = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "/bin/cat \"$1\" >/dev/null & echo $!; read -r stop",
+            "watch-launcher",
+        ])
+        .arg(&release)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pid = String::new();
+    BufReader::new(launcher.stdout.take().unwrap())
+        .read_line(&mut pid)
+        .unwrap();
+    let pid = pid.trim().parse::<i32>().unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let root = process::inspect(launcher.id() as i32).unwrap();
+    let watch = watch::admit(&root, pid, uid, None).unwrap();
+    let fd = watch::ExitFd::open(&watch).ok();
+    assert_eq!(watch::poll(&watch), Observation::Live);
+    let this_test = process::inspect(std::process::id() as i32).unwrap();
+    assert!(watch::admit(&root, this_test.pid, uid, None).is_err());
+    assert!(watch::admit(&root, pid, uid ^ 1, None).is_err());
+    assert!(watch::admit(&root, pid, uid, Some("wrong")).is_err());
+    let mut reused = watch.clone();
+    reused.start_token.push('0');
+    assert_eq!(watch::poll(&reused), Observation::Exited);
+    let mut boot = watch.clone();
+    boot.boot_id.push('0');
+    assert_eq!(watch::poll(&boot), Observation::HostReboot);
+    launcher.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    launcher.wait().unwrap();
+    assert!(watch::admit(&root, pid, uid, None).is_err());
+    assert_eq!(watch::poll(&watch), Observation::Live);
+    std::fs::write(&release, "complete\n").unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while watch::poll(&watch) != Observation::Exited && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(watch::poll(&watch), Observation::Exited);
+    if let Some(fd) = fd {
+        assert!(fd.exited().unwrap());
+    }
+}
+
+/// File admission pins identity, reads only appended text and refuses aliases.
+#[cfg(target_os = "linux")]
+#[test]
+fn process_watch_log_is_positional_and_inode_fenced() {
+    use agent_run_platform::fs::{observation::AdmittedLog, sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pipeline.log");
+    std::fs::write(&file, "old\n").unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let log = AdmittedLog::admit(dir.path(), &file, uid, &[]).unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    use std::io::{Seek, Write};
+    writer.write_all(b"done\n").unwrap();
+    let before = writer.stream_position().unwrap();
+    let suffix = log.read_suffix(Some(&sha256(b"done"))).unwrap();
+    assert_eq!(suffix.text, "done\n");
+    assert!(suffix.marker_seen);
+    let owner = log.read_owner_suffix().unwrap();
+    assert_eq!(owner.text, "old\ndone\n");
+    assert!(!owner.truncated);
+    assert_eq!(writer.stream_position().unwrap(), before);
+    let alias = dir.path().join("hard-link");
+    std::fs::hard_link(&file, &alias).unwrap();
+    assert!(log.read_suffix(None).is_err());
+    std::fs::remove_file(alias).unwrap();
+    let symlink = dir.path().join("symbolic-link");
+    std::os::unix::fs::symlink(&file, &symlink).unwrap();
+    assert!(AdmittedLog::admit(dir.path(), &symlink, uid, &[]).is_err());
+    let magic = dir.path().join("magic-link");
+    use std::os::fd::AsRawFd;
+    std::os::unix::fs::symlink(format!("/proc/self/fd/{}", writer.as_raw_fd()), &magic).unwrap();
+    assert!(AdmittedLog::admit(dir.path(), &magic, uid, &[]).is_err());
+    writer.write_all(b"binary:\x01\n").unwrap();
+    assert!(log.read_owner_suffix().is_err());
+    std::fs::rename(&file, dir.path().join("rotated")).unwrap();
+    std::fs::write(&file, "replacement\n").unwrap();
+    assert!(log.read_suffix(None).is_err());
+}

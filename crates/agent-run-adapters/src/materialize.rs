@@ -504,6 +504,14 @@ pub fn materialize(
     )
 }
 
+/// Provider inputs shared by native asset rendering and the launch seal.
+struct ProviderAssets<'a> {
+    definition: &'a agent_run_domain::ProviderDefinition,
+    native_model: &'a str,
+    config_sha256: &'a str,
+    opencode: Option<&'a super::provider::OpenCodeProviderSeal>,
+}
+
 /// Seals provider-specific native settings (including optional Codex telemetry) and launch metadata into
 /// the same verified runtime index as skills, MCP, hooks, and permissions.
 ///
@@ -513,7 +521,7 @@ pub fn materialize(
 /// index is sealed.
 // Each argument is an independent, already-validated input of the one seal.
 #[allow(clippy::too_many_arguments)]
-pub fn materialize_provider(
+pub(crate) fn materialize_provider(
     config: &Config,
     runtime: &Runtime,
     request: &StartRequest,
@@ -523,6 +531,7 @@ pub fn materialize_provider(
     provider: &agent_run_domain::ProviderDefinition,
     native_model: &str,
     config_sha256: &str,
+    opencode: Option<&super::provider::OpenCodeProviderSeal>,
     admitted_skills: &[ResolvedSkill],
     managed: Option<&super::managed_role::Selection>,
     codex_otel: Option<&agent_run_config::provider_config::CodexOtel>,
@@ -534,7 +543,12 @@ pub fn materialize_provider(
         profile,
         home,
         app_home,
-        Some((provider, native_model, config_sha256)),
+        Some(ProviderAssets {
+            definition: provider,
+            native_model,
+            config_sha256,
+            opencode,
+        }),
         Some(admitted_skills),
         managed,
         codex_otel,
@@ -672,7 +686,7 @@ fn materialize_with_provider(
     profile: &Profile,
     home: &Path,
     app_home: &Path,
-    provider: Option<(&agent_run_domain::ProviderDefinition, &str, &str)>,
+    provider: Option<ProviderAssets<'_>>,
     admitted_skills: Option<&[ResolvedSkill]>,
     managed_selection: Option<&super::managed_role::Selection>,
     codex_otel: Option<&agent_run_config::provider_config::CodexOtel>,
@@ -785,11 +799,7 @@ fn materialize_with_provider(
         if name == agent_run_domain::worker::SERVER_NAME
             && (server.command != std::env::current_exe()?
                 || server.args != ["_worker-mcp"]
-                || server.env_from
-                    != agent_run_domain::worker::ENV_NAMES
-                        .iter()
-                        .map(|name| (*name).to_owned())
-                        .collect::<Vec<_>>())
+                || !worker_env_is_built_in(&server.env_from))
         {
             return Err(invalid("worker MCP declaration is not built in"));
         }
@@ -948,10 +958,15 @@ fn materialize_with_provider(
                 if managed && name == agent_run_domain::worker::SERVER_NAME {
                     t.insert(
                         "enabled_tools".into(),
-                        toml::Value::Array(vec![
-                            toml::Value::String("finish".into()),
-                            toml::Value::String("health_reply".into()),
-                        ]),
+                        toml::Value::Array(
+                            managed_selection
+                                .and_then(|selection| selection.inventory.get(name))
+                                .ok_or_else(|| invalid("managed worker catalog is missing"))?
+                                .iter()
+                                .cloned()
+                                .map(toml::Value::String)
+                                .collect(),
+                        ),
                     );
                 }
                 servers.insert(name.clone(), toml::Value::Table(t));
@@ -968,7 +983,8 @@ fn materialize_with_provider(
             );
             doc.insert("projects".into(), toml::Value::Table(projects));
             super::plugins::codex_config(&mut doc, &hooks, home, &plugins)?;
-            let custom = provider.is_some_and(|(provider, _, _)| {
+            let custom = provider.as_ref().is_some_and(|assets| {
+                let provider = assets.definition;
                 matches!(
                     provider.connection,
                     agent_run_domain::ProviderConnection::Custom { .. }
@@ -984,7 +1000,7 @@ fn materialize_with_provider(
                 None
             };
             super::codex::render_permissions(&mut doc, runtime, home, auth_target)?;
-            if let Some((provider, _, _)) = provider
+            if let Some(provider) = provider.as_ref().map(|assets| assets.definition)
                 && let agent_run_domain::ProviderConnection::Custom { endpoint, .. } =
                     &provider.connection
             {
@@ -1082,7 +1098,7 @@ fn materialize_with_provider(
             )? {
                 seal_opencode_bridge(&mut p, component)?;
             }
-            let native = super::opencode::render(
+            let mut native = super::opencode::render(
                 config,
                 runtime,
                 profile,
@@ -1090,6 +1106,9 @@ fn materialize_with_provider(
                 &request.workdir,
                 request.explicit_finish,
             )?;
+            if let Some(assets) = &provider {
+                super::opencode::render_provider(&mut native, assets.definition)?;
+            }
             p.json("opencode.json", &native)?;
         }
         Adapter::Claude | Adapter::Glm => {
@@ -1153,25 +1172,32 @@ fn materialize_with_provider(
             0o600,
         )?;
     }
-    if let Some((provider, native_model, config_sha256)) = provider {
-        p.json(
-            "provider-launch.json",
-            &json!({
-                "provider": provider.id,
-                "config_sha256": config_sha256,
-                "harness": provider.harness,
-                "model": request.model,
-                "native_model": native_model,
-                "connection": provider.connection,
-                "binary": runtime.binary,
-                "plugin_paths": p.snapshot.plugin_paths,
-                "workdir": request.workdir,
-                "profile": profile.name,
-                "restrictions": provider.models.iter()
-                    .find(|model| model.id == request.model)
-                    .map(|model| &model.restrictions),
-            }),
-        )?;
+    if let Some(ProviderAssets {
+        definition: provider,
+        native_model,
+        config_sha256,
+        opencode,
+    }) = provider
+    {
+        let mut launch = json!({
+            "provider": provider.id,
+            "config_sha256": config_sha256,
+            "harness": provider.harness,
+            "model": request.model,
+            "native_model": native_model,
+            "connection": provider.connection,
+            "binary": runtime.binary,
+            "plugin_paths": p.snapshot.plugin_paths,
+            "workdir": request.workdir,
+            "profile": profile.name,
+            "restrictions": provider.models.iter()
+                .find(|model| model.id == request.model)
+                .map(|model| &model.restrictions),
+        });
+        if let Some(opencode) = opencode {
+            launch["opencode"] = serde_json::to_value(opencode)?;
+        }
+        p.json("provider-launch.json", &launch)?;
     }
     p.finish()
 }
@@ -1269,5 +1295,40 @@ mod tests {
         .expect("materialize Claude home");
         assert!(!root.join("home/mcp/mcp-config.json").exists());
         std::fs::remove_dir_all(root).expect("remove owned test root");
+    }
+}
+
+/// Accepts the built-in worker MCP environment, optionally followed by the
+/// process-watch flag that Codex explicit-finish launches add when watches are enabled.
+fn worker_env_is_built_in(env_from: &[String]) -> bool {
+    let base = agent_run_domain::worker::ENV_NAMES;
+    env_from.len() >= base.len()
+        && env_from[..base.len()].iter().map(String::as_str).eq(base)
+        && matches!(&env_from[base.len()..], [] | [_])
+        && env_from[base.len()..]
+            .iter()
+            .all(|name| name == agent_run_domain::worker::WATCH_ENV)
+}
+
+#[cfg(test)]
+mod worker_env_tests {
+    use super::worker_env_is_built_in;
+    use agent_run_domain::worker::{ENV_NAMES, WATCH_ENV};
+
+    /// The base environment and the watch-enabled variant are built in; nothing else is.
+    #[test]
+    fn worker_env_accepts_base_and_watch_flag_only() {
+        let base: Vec<String> = ENV_NAMES.iter().map(|n| (*n).to_owned()).collect();
+        assert!(worker_env_is_built_in(&base));
+        let mut watch = base.clone();
+        watch.push(WATCH_ENV.to_owned());
+        assert!(worker_env_is_built_in(&watch));
+        let mut extra = watch.clone();
+        extra.push("AGENT_RUN_OTHER".to_owned());
+        assert!(!worker_env_is_built_in(&extra));
+        let mut wrong = base.clone();
+        wrong.push("HOME".to_owned());
+        assert!(!worker_env_is_built_in(&wrong));
+        assert!(!worker_env_is_built_in(&base[..3]));
     }
 }

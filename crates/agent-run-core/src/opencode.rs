@@ -501,13 +501,15 @@ fn busy_event(event: &Value, session: &str) -> bool {
 }
 
 /// Whether a created or resumed native session carries the admitted role,
-/// model, grants and directory. Only the model's `id`/`providerID` are
-/// compared: 2.3.0 adds `variant:"default"` to the API model, which the stored
-/// session row does not carry, and Run admits no variants (effort refuses).
+/// model, grants and directory. An explicitly selected variant must echo;
+/// the native implicit default may appear on a legacy model reference.
 fn session_authority(session: &Value, model: &Value, permissions: &Value, workdir: &Path) -> bool {
     session["agent"] == opencode::AGENT
         && session["model"].get("id") == model.get("id")
         && session["model"].get("providerID") == model.get("providerID")
+        && model
+            .get("variant")
+            .is_none_or(|variant| session["model"]["variant"] == *variant)
         && session["permissions"] == *permissions
         && session
             .pointer("/location/directory")
@@ -549,7 +551,7 @@ fn grant_echo(grants: &[Value], frozen: &[Value]) -> bool {
 
 /// Waits for the exact admitted model until the caller's absolute startup deadline.
 /// OpenCode may initially return its embedded catalog while refreshing metadata.
-/// `model` is the validated providerID/id pair; an expired deadline refuses.
+/// `model` is the validated providerID/id pair and optional exact variant.
 /// Only metadata GETs repeat: no session, prompt, inference or fallback is admitted.
 /// Malformed catalogs and disabled offerings fail immediately; absence may settle.
 async fn verify_model(
@@ -569,11 +571,19 @@ async fn verify_model(
                 .iter()
                 .find(|row| row["id"] == model["id"] && row["providerID"] == model["providerID"])
             {
-                return if offering["enabled"] == true {
-                    Ok(())
-                } else {
-                    Err(invalid("OpenCode model is disabled"))
-                };
+                if offering["enabled"] != true {
+                    return Err(invalid("OpenCode model is disabled"));
+                }
+                if let Some(variant) = model.get("variant")
+                    && !offering["variants"].as_array().is_some_and(|variants| {
+                        variants.iter().any(|entry| entry["id"] == *variant)
+                    })
+                {
+                    return Err(invalid(
+                        "OpenCode model does not offer the requested effort variant",
+                    ));
+                }
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -774,7 +784,15 @@ async fn run_native(
         .observing(client.call(Method::GET, "/api/info", None))
         .await?;
     let version = server_version(&info, process.owner.pid)?.to_owned();
-    let model = opencode::model_ref(&plan.native_model)?;
+    let mapped = plan
+        .launch
+        .environment
+        .contains_key(opencode::PROVIDER_KEY_ENV);
+    if mapped && version != "2.3.0" {
+        return Err(invalid("mapped OpenCode providers require OpenCode 2.3.0"));
+    }
+    let model =
+        opencode::model_with_effort(&plan.native_model, mapped, record.request.effort.as_deref())?;
     process
         .observing(verify_model(
             &client,
@@ -782,9 +800,6 @@ async fn run_native(
             tokio::time::Instant::now() + Duration::from_secs(30),
         ))
         .await?;
-    if record.request.effort.is_some() {
-        return Err(invalid("OpenCode effort variants are not yet qualified"));
-    }
     let permissions = opencode::permissions(&plan.profile, _home, &record.request.workdir)?;
     process
         .observing(verify_tools(
@@ -1224,6 +1239,30 @@ mod tests {
         assert_eq!(server.await.unwrap().len(), 2);
     }
 
+    /// A GLM effort maps to the native model variant and must be offered
+    /// by that model before a session can receive input.
+    #[tokio::test]
+    async fn mapped_model_effort_requires_an_advertised_variant() {
+        let native = "zai-coding-plan/glm-5.4";
+        assert!(opencode::model_with_effort(native, false, Some("high")).is_err());
+        assert!(opencode::model_with_effort(native, true, Some("high/extra")).is_err());
+        for (effort, permitted) in [("high", true), ("medium", false)] {
+            let model = opencode::model_with_effort(native, true, Some(effort)).unwrap();
+            assert_eq!(model["variant"], effort);
+            let body = json!({"data":[{"id":"glm-5.4","providerID":"zai-coding-plan",
+                "enabled":true,"variants":[{"id":"high","settings":{"reasoningEffort":"high"}}]}]});
+            let (client, server) = scripted_client(vec![("/api/model", 200, body)]).await;
+            let result = verify_model(
+                &client,
+                &model,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(result.is_ok(), permitted);
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+
     /// A same-named offering from another provider never authorizes the admitted model.
     /// Malformed or disabled metadata refuses immediately instead of waiting or falling back.
     #[tokio::test]
@@ -1459,10 +1498,10 @@ mod tests {
         }
     }
 
-    /// 2.3.0's session model carries `variant:"default"`; only id/providerID
-    /// bind the admitted model, while a different model or grant still refuses.
+    /// The implicit default is compatible with legacy sessions. An explicit
+    /// effort must echo the expected native variant along with model and grants.
     #[test]
-    fn session_authority_ignores_model_variant_only() {
+    fn session_authority_accepts_implicit_default_and_checks_explicit_variant() {
         let model = json!({"id":"deepseek-v4.1-flash-free","providerID":"opencode"});
         let permissions = json!([{"action":"*","resource":"*","effect":"deny"}]);
         let workdir = Path::new("/work");
@@ -1470,6 +1509,22 @@ mod tests {
             "model":{"id":"deepseek-v4.1-flash-free","providerID":"opencode","variant":"default"},
             "permissions":permissions,"location":{"directory":"/work"}});
         assert!(session_authority(&session, &model, &permissions, workdir));
+        let mut explicit = model.clone();
+        explicit["variant"] = json!("high");
+        assert!(!session_authority(
+            &session,
+            &explicit,
+            &permissions,
+            workdir
+        ));
+        let mut selected = session.clone();
+        selected["model"]["variant"] = json!("high");
+        assert!(session_authority(
+            &selected,
+            &explicit,
+            &permissions,
+            workdir
+        ));
         let mut other = session.clone();
         other["model"]["providerID"] = json!("foreign");
         assert!(!session_authority(&other, &model, &permissions, workdir));

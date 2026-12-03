@@ -1163,7 +1163,12 @@ async fn run_inner(
         .to_owned();
     let pooled = managed.is_none() && crate::pool_chat::has_seat(store.conn(), &record.id)?;
     if record.request.explicit_finish && managed.is_none() {
-        finish_inventory_ready(process, &tid, role.research_tools_only(), pooled).await?;
+        let watch = !role.research_tools_only()
+            && crate::service::ProviderLaunchIdentity::read(record).is_ok_and(|frozen| {
+                frozen.system_route.is_none()
+                    && frozen.provider_config.process_observation.watch_enabled
+            });
+        finish_inventory_ready(process, &tid, role.research_tools_only(), pooled, watch).await?;
     }
     if let Some(managed) = managed {
         let inventory = managed_inventory_settled(process, &tid).await?;
@@ -1537,7 +1542,97 @@ async fn run_inner(
                     });
                 }
                 if kind == "steer" {
-                    if let Some(text) = commands::steer_text(&payload) {
+                    let notice;
+                    let text = if let Some(watch_id) = payload["process_watch_id"].as_str() {
+                        let completion =
+                            if let Some(attempt) = store.bound_attempt().filter(|_| idle) {
+                                agent_run_store::process_watches::claimed_completion(
+                                    store.conn(),
+                                    record.id.as_str(),
+                                    attempt,
+                                    cid,
+                                    watch_id,
+                                )?
+                            } else {
+                                None
+                            };
+                        let Some(completion) = completion else {
+                            process
+                                .observing(store.complete_command(
+                                    &record.id,
+                                    cid,
+                                    &json!({
+                                        "accepted":false,"reason":"stale_process_watch"
+                                    }),
+                                ))
+                                .await?;
+                            continue;
+                        };
+                        let mut rendered = agent_run_domain::process_watch::completion_notice(
+                            watch_id,
+                            completion.pid,
+                            &completion.reason,
+                        );
+                        if let Some(key) = completion.source_ref {
+                            let home = store.home().to_path_buf();
+                            let private = crate::service::ProviderLaunchIdentity::read(record)
+                                .ok()
+                                .and_then(|identity| identity.system_route)
+                                .map_or_else(|| home.clone(), |route| route.private_home);
+                            let run = record.id.clone();
+                            let project = tokio::task::spawn_blocking(move || {
+                                crate::process_watches::project(&home, &private, &run, &key)
+                            });
+                            if let Ok(Some(projection)) = process.observing(project).await {
+                                if let Some(label) = projection.label {
+                                    rendered.push_str("\nLabel: ");
+                                    rendered.push_str(&process.screen_process_text(&label, 1, 128));
+                                }
+                                if let Some((path, tail)) = projection.output {
+                                    rendered = rendered.replacen("\nOutput: unavailable", "", 1);
+                                    rendered.push_str("\nLog: ");
+                                    rendered.push_str(&process.screen_process_text(&path, 1, 1024));
+                                    rendered.push_str("\nTail:\n");
+                                    rendered
+                                        .push_str(&process.screen_process_text(&tail, 20, 2048));
+                                }
+                            }
+                            if agent_run_store::process_watches::claimed_completion(
+                                store.conn(),
+                                record.id.as_str(),
+                                store.bound_attempt().unwrap_or_default(),
+                                cid,
+                                watch_id,
+                            )?
+                            .is_none()
+                            {
+                                process
+                                    .observing(store.complete_command(
+                                        &record.id,
+                                        cid,
+                                        &json!({
+                                            "accepted":false,"reason":"stale_process_watch"
+                                        }),
+                                    ))
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if let Some(marker) = completion.marker_state.as_deref() {
+                            rendered.push_str("\nMarker: ");
+                            rendered.push_str(if marker == "seen" {
+                                "seen"
+                            } else {
+                                "unconfirmed"
+                            });
+                        }
+                        debug_assert!(rendered.len() <= 4096);
+                        notice = rendered;
+                        Some(notice.as_str())
+                    } else {
+                        commands::steer_text(&payload)
+                    };
+                    if let Some(text) = text {
                         let exchange = turn_input(
                             process,
                             &mut session,
@@ -1595,7 +1690,11 @@ async fn run_inner(
                             // A correlated native reply: the observed result, the
                             // worker-turn effect and the transcript row are ONE
                             // atomic operation, never split and never replayed.
-                            let fragments = store.user_fragments(&record.id, text)?;
+                            let fragments = if payload["process_watch_id"].is_string() {
+                                Vec::new()
+                            } else {
+                                store.user_fragments(&record.id, text)?
+                            };
                             process
                                 .observing(store.observed_command_result(
                                     &record.id,
@@ -2252,9 +2351,14 @@ async fn finish_inventory_ready(
     thread: &str,
     research: bool,
     pooled: bool,
+    watch: bool,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let catalog = agent_run_domain::worker::finish_tools_json(research);
+    let catalog = if watch {
+        agent_run_domain::worker::watch_tools_json(false)
+    } else {
+        agent_run_domain::worker::finish_tools_json(research)
+    };
     let expected = worker_tool_names(&catalog, pooled);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());

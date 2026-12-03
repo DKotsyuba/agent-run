@@ -49,6 +49,9 @@ struct SealedProvider {
     native_model: String,
     /// Native or custom connection, without credential values.
     connection: ProviderConnection,
+    /// Mapped provider ID and credential-reference digest, absent in legacy seals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode: Option<OpenCodeProviderSeal>,
     /// Native executable frozen at admission.
     binary: PathBuf,
     /// Materialized plugin paths, frozen with the runtime snapshot.
@@ -59,6 +62,68 @@ struct SealedProvider {
     profile: String,
     /// Model-specific requirements frozen before any attempt.
     restrictions: Vec<Constraint>,
+}
+
+/// Sealed OpenCode mapping and digest of the model's bound account references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenCodeProviderSeal {
+    provider_id: String,
+    credential_refs_sha256: String,
+}
+
+/// Seals sorted account-to-reference bindings for the model. Account status
+/// and credential values may change independently of the frozen references.
+fn opencode_provider_seal(
+    catalog: &ProviderCatalog,
+    provider: &agent_run_domain::ProviderDefinition,
+    model: &str,
+) -> Result<Option<OpenCodeProviderSeal>> {
+    let Some(id) = &provider.opencode_provider else {
+        return Ok(None);
+    };
+    let mut reference_digests = BTreeMap::new();
+    for binding in &provider.bindings {
+        if binding
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.iter().any(|id| id == model))
+        {
+            continue;
+        }
+        let account = catalog
+            .account(&binding.account)
+            .ok_or_else(|| invalid("unknown account"))?;
+        reference_digests.insert(
+            &binding.account,
+            fs::sha256(account.secret_ref.as_str().as_bytes()),
+        );
+    }
+    Ok(Some(OpenCodeProviderSeal {
+        provider_id: id.clone(),
+        credential_refs_sha256: fs::sha256(&serde_json::to_vec(&reference_digests)?),
+    }))
+}
+
+/// Reads a key suitable for OpenCode's textual configuration substitution.
+/// Rejects characters that can change the parsed JSON or trigger a file lookup.
+fn read_opencode_provider_key(
+    reader: &impl CredentialReader,
+    reference: &CredentialRef,
+) -> Result<String> {
+    let key = reader.read(reference)?;
+    if key.is_empty()
+        || key.len() > 64 * 1024
+        || key
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+        || key.contains("{file:")
+    {
+        return Err(invalid(
+            "invalid OpenCode provider key for environment substitution",
+        ));
+    }
+    Ok(key)
 }
 
 /// A process plan plus its sealed native model and role. The process plan
@@ -241,6 +306,16 @@ pub fn credential_reference(
         .ok_or_else(|| invalid("unknown provider"))?;
     let lease = AttemptCredentials::from_selected(catalog, provider, model, account)?;
     let reference = CredentialRef::from_str(lease.secret().reference())?;
+    if definition.opencode_provider.is_some() {
+        return match reference {
+            CredentialRef::Environment(_)
+            | CredentialRef::File(_)
+            | CredentialRef::Keychain { .. } => Ok(reference),
+            _ => Err(invalid(
+                "mapped OpenCode providers require an environment, file or Keychain key reference",
+            )),
+        };
+    }
     if definition.harness == HarnessId::OpenCode && matches!(reference, CredentialRef::Named { .. })
     {
         return Err(invalid(
@@ -402,7 +477,16 @@ pub fn materialize_selected_for_route(
         .otel
         .as_ref()
         .filter(|_| same_uid_otel(config_owner_uid));
-    let config = shared(config, role.worker_mcp)?;
+    let watch = definition.harness == HarnessId::Codex
+        && config.process_observation.watch_enabled
+        && request.explicit_finish
+        && !role.research_tools_only();
+    let mut config = shared(config, role.worker_mcp)?;
+    if watch && let Some(worker) = config.mcp.get_mut(agent_run_domain::worker::SERVER_NAME) {
+        worker
+            .env_from
+            .push(agent_run_domain::worker::WATCH_ENV.into());
+    }
     if role_profile
         .mcp
         .iter()
@@ -416,6 +500,7 @@ pub fn materialize_selected_for_route(
         fs::private_dir(&home.join("claude-config"))?;
     }
     let native_model = offering.native_model.as_deref().unwrap_or(&offering.id);
+    let opencode = opencode_provider_seal(catalog, definition, model)?;
     let (snapshot, digest) = materialize::materialize_provider(
         &config,
         &runtime,
@@ -426,6 +511,7 @@ pub fn materialize_selected_for_route(
         definition,
         native_model,
         &config_sha256,
+        opencode.as_ref(),
         &role.skills,
         managed.as_ref(),
         otel,
@@ -620,6 +706,11 @@ pub fn plan_selected_with(
     if definition.harness != authority.harness || definition.connection != authority.connection {
         return Err(invalid("provider connection changed since admission"));
     }
+    if opencode_provider_seal(catalog, definition, &authority.model)? != sealed.opencode {
+        return Err(invalid(
+            "OpenCode provider mapping or credential reference changed since sealing",
+        ));
+    }
     let connection = definition
         .connection_for(account, &authority.model)
         .ok_or_else(|| invalid("account is not bound to the provider model"))?;
@@ -709,6 +800,7 @@ pub fn plan_selected_with(
         },
     );
     match (connection, &reference, sealed.harness) {
+        (_, _, HarnessId::OpenCode) if sealed.opencode.is_some() => {}
         (
             ProviderConnection::Native,
             CredentialRef::Environment(_) | CredentialRef::File(_) | CredentialRef::Keychain { .. },
@@ -805,10 +897,13 @@ pub fn plan_selected_with(
     )?;
     let args = if sealed.harness == HarnessId::OpenCode {
         crate::opencode::model_ref(&sealed.native_model)?;
-        let selected_key = if matches!(
-            reference,
-            CredentialRef::Environment(_) | CredentialRef::File(_) | CredentialRef::Keychain { .. }
-        ) {
+        let selected_key = if sealed.opencode.is_none()
+            && matches!(
+                reference,
+                CredentialRef::Environment(_)
+                    | CredentialRef::File(_)
+                    | CredentialRef::Keychain { .. }
+            ) {
             environment.remove("OPENCODE_API_KEY")
         } else {
             None
@@ -817,6 +912,16 @@ pub fn plan_selected_with(
         environment.retain(|name, _| !name.starts_with("OPENCODE_") && !name.starts_with("XDG_"));
         if let Some(key) = selected_key {
             environment.insert("OPENCODE_API_KEY".into(), key);
+        }
+        if sealed.opencode.is_some() {
+            let key = read_opencode_provider_key(reader, &reference)?;
+            if let CredentialRef::Environment(source_name) = &reference {
+                environment.remove(source_name);
+            }
+            environment.retain(|_, value| value != &key);
+            // Add the credential after all host environment filtering. Stock
+            // OpenCode 2.3.0 exposes it to its tools under this one name.
+            environment.insert(crate::opencode::PROVIDER_KEY_ENV.into(), key);
         }
         let data = home.join("opencode-data");
         for (name, relative) in [

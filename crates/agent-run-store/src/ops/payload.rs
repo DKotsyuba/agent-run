@@ -1790,3 +1790,27 @@ pub struct ClearCooldown {
     pub reason: String,
     pub uid: u32,
 }
+
+/// Broker-preflighted kernel observation with worker and harness fences.
+#[derive(Clone, Serialize)]
+pub struct RegisterProcessWatch {
+    pub call: agent_run_domain::worker::WorkerToolCall,
+    pub uid: u32,
+    pub at: f64,
+    pub harness_token: Option<String>,
+    pub source_ref: Option<String>,
+    pub marker_digest: Option<String>,
+    pub has_log_source: bool,
+    pub observed: Option<agent_run_platform::process::watch::WatchIdentity>,
+}
+
+/// Bounded kernel observations prepared off the writer.
+#[derive(Clone, Serialize)]
+pub struct SettleProcessWatches {
+    pub observations: Vec<(
+        String,
+        agent_run_platform::process::watch::Observation,
+        bool,
+    )>,
+    pub at: f64,
+}

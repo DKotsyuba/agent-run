@@ -2059,6 +2059,16 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             None
         };
         if planned.role.worker_mcp {
+            if identity.authority.harness == HarnessId::Codex
+                && identity.provider_config.process_observation.watch_enabled
+                && row.request.explicit_finish
+                && !planned.role.research_tools_only()
+            {
+                planned
+                    .launch
+                    .environment
+                    .insert(agent_run_domain::worker::WATCH_ENV.into(), "1".into());
+            }
             let pooled =
                 managed_selection.is_none() && crate::pool_chat::has_seat(store.conn(), id)?;
             planned.launch.environment.insert(
@@ -2304,17 +2314,27 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                 .environment
                 .insert("AGENT_RUN_LAUNCH_ID".into(), launch);
         }
-        if row.request.explicit_finish && planned.role.worker_mcp {
+        let requires_finish_guard = row.request.explicit_finish && planned.role.worker_mcp;
+        if requires_finish_guard
+            || identity
+                .provider_config
+                .process_observation
+                .owner_view_enabled
+        {
             // Before the spawn claim, give the broker this attempt's final
             // launch secrets: it refuses every first finish intent that
             // carries one, or that arrives while the context is unavailable.
+            // An opted-in owner view reuses this authenticated context.
             // A refusal here (an oversized context or a writer error) still
             // leaves a never-spawned attempt that failure handling closes.
             let launch_secrets = match &scoped_worker_mcp {
                 Some(scoped) => scoped.with_launch(&planned.launch.environment),
                 None => planned.launch.environment.clone(),
             };
-            store.install_finish_guard(&launch_secrets).await?;
+            let installed = store.install_finish_guard(&launch_secrets).await;
+            if requires_finish_guard {
+                installed?;
+            }
         }
         if crash_recovery {
             let parent = row.parent_agent_id.as_ref().expect("crash parent");

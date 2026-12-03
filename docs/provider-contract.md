@@ -443,7 +443,11 @@ Executable boundary coverage lives beside the contracts:
 validated config revision from the service's exact-byte last-valid cache,
 canonical role files and one local committed read. For native Codex, it can read
 one bounded Quota snapshot and annotate models with an eligible paid-credit
-fallback. Agent Quota presents quota windows and general capacity standing. The former
+fallback. When a model's recommendations carry published tier rows, it also reads one
+`pace_snapshot` (schema 1, pace policy 1) and renders per-tier "use now" rows through
+the same local candidate order as a start; an older Quota, unsupported version or
+outage prints one notice and no "use now" claim. Agent Quota presents quota windows
+and general capacity standing. The former
 `limits`, `models` and `capacity_order` reads were removed in 0.32.0.
 
 * The guide renders compact account-free routing text, optionally filtered by

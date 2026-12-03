@@ -796,7 +796,9 @@ Notes for the loop:
   schema 2 only) returns one compact plain-text
   routing guide — providers in configured order with each exact model id,
   admissible profiles, params, restrictions, configured guidance, and any
-  eligible Codex paid-credit fallback. Its result is a JSON string here and text content
+  eligible Codex paid-credit fallback. When recommendations carry published
+  tier rows, tier sections lead with the exact "use now" row and a reason per
+  row by Quota pace (see `agent-run doc models`). Its result is a JSON string here and text content
   on the MCP transport. The CLI equivalent is `agent-run delegation-guide` with optional
   `--provider`, `--model`, and `--profile` filters.
   Unknown filters are `ValidationError`; omitted filters keep default guidance.
@@ -844,6 +846,34 @@ and kernel incarnation. Launch correlation is not a credential or managed
 Pool authorization: managed enrollment remains unqualified until the separate
 role, admission and real-provider checks are complete. A spawning record left
 without a bound leader is unresolved; recovery must not infer that no child ran.
+
+### Owner process observation
+
+Authorized Unix peers discover `capabilities.agent_processes`. Its version,
+methods, platform coverage, limits and source flags describe the current
+socket policy. The process methods are socket-only.
+
+Send `agent_processes` parameters
+`{version:1, agent_id, sequence, expected_store_id, expected_execution_ref, limit?}`.
+Use the stable lineage ID and the selected execution reference from versioned
+`status`, and the database identity from `capabilities` with
+`include_store_id`. The response echoes the fences, includes `sampled_at_ms`
+and contains up to 64 rows (default 32). Live watches come first, then other
+live identities, then recent observed exits. `coverage` reports `complete`,
+`truncated` and fixed `reasons`. The list describes observed ownership.
+Processes that exit between samples or escape before observation can be absent.
+CPU starts at null and is expressed as a percentage of one core. RSS is in
+bytes. Wall-clock timestamps and elapsed times are in milliseconds.
+
+Send the same fences to `agent_process_output` with `process_id`, `source_id`
+and optional `lines` (1–200, default 80). Omit `limit`. Use IDs from the
+current list. A successful response echoes the fences and IDs and includes
+`kind`, `availability`, `text`, `truncated` and a fixed `reason` on
+unavailability. The UTF-8 suffix is capped at 16 KiB. Only an eligible explicit
+watch file or independently verified Linux stdout/stderr file can supply a
+tail. Rotated bindings fail closed. Shared-account access may return partial
+coverage and unavailable output. Provider-native task/command output requires
+an exact item-to-process binding. See [process observation configuration](provider-config-v2.md#process-observation).
 
 ### Exact pinned transcript export (v1)
 

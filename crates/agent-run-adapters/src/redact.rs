@@ -71,6 +71,51 @@ impl Redactor {
             .unwrap_or_else(|_| redact_literals(text, &self.literals))
     }
 
+    /// Screen bounded process text for the native wake. Conservative line
+    /// suppression covers credential-shaped prose and malformed structures;
+    /// launch literals are removed across lines before that filter.
+    pub fn screen_process_text(&self, text: &str, max_lines: usize, max_bytes: usize) -> String {
+        static CREDENTIAL_FORM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)([a-z0-9_-]*(?:key|token|secret|password|credential)[a-z0-9_-]*[\s\x22]*[:=]|--[a-z0-9_-]*(?:key|token|secret|password|credential)[a-z0-9_-]*|://[^\s/@]+@|\b(?:bearer|basic)\s+\S+)")
+                .expect("fixed credential forms")
+        });
+        if self
+            .literals
+            .iter()
+            .any(|literal| literal.contains('\n') && text.contains(literal))
+        {
+            return if max_lines > 0 && max_bytes >= "<redacted>".len() {
+                "<redacted>".into()
+            } else {
+                String::new()
+            };
+        }
+        let mut lines = Vec::new();
+        for line in text.lines().rev().take(max_lines.min(200)) {
+            if line.chars().any(|c| c.is_control() && c != '\t')
+                || CREDENTIAL_FORM.is_match(line)
+                || self.literals.iter().any(|literal| line.contains(literal))
+                || json_holds_secret(line, &self.literals, true)
+                || self.literals.iter().any(|literal| {
+                    let end = line.len().min(literal.len().saturating_sub(1));
+                    (1..=end)
+                        .any(|len| literal.is_char_boundary(len) && line.ends_with(&literal[..len]))
+                })
+            {
+                lines.push("<redacted>".to_owned());
+            } else {
+                lines.push(self.redact(line));
+            }
+        }
+        lines.reverse();
+        let text = lines.join("\n");
+        let mut start = text.len().saturating_sub(max_bytes);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text[start..].to_owned()
+    }
+
     /// The finish-summary admission predicate: whether `text` holds a
     /// launch-secret literal in its raw bytes, or, when the trimmed text is
     /// one JSON document, a literal in any decoded key or string, or a string
@@ -91,6 +136,77 @@ impl Redactor {
     pub fn contains_secret(&self, text: &str) -> bool {
         redact_literals(text, &self.literals) != text
             || json_holds_secret(text, &self.literals, true)
+    }
+
+    /// Screen an owner tail with conservative protection at both raw read
+    /// boundaries. The overlap also protects literals containing newlines.
+    pub fn screen_process_window(
+        &self,
+        raw: &str,
+        bounded_start: bool,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> (String, bool) {
+        let overlap = if bounded_start {
+            self.literals.iter().map(String::len).max().unwrap_or(0)
+        } else {
+            0
+        };
+        let discard = if overlap > 0 {
+            raw.as_bytes()
+                .iter()
+                .take(overlap)
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1
+        } else {
+            0
+        };
+        let end = raw.len()
+            - self
+                .literals
+                .iter()
+                .map(|literal| {
+                    (1..=raw.len().min(literal.len().saturating_sub(1)))
+                        .rev()
+                        .find(|len| {
+                            literal.is_char_boundary(*len) && raw.ends_with(&literal[..*len])
+                        })
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+        // A redacted multiline literal might span a discarded edge. Check
+        // the entire window before dropping boundary lines.
+        if self
+            .literals
+            .iter()
+            .any(|literal| literal.contains('\n') && raw.contains(literal))
+        {
+            return (self.screen_process_text(raw, max_lines, max_bytes), true);
+        }
+        let complete = if raw.ends_with('\n') && end == raw.len() {
+            raw
+        } else {
+            raw[..end].rfind('\n').map_or("", |last| &raw[..=last])
+        };
+        let skipped = complete
+            .split_inclusive('\n')
+            .take(discard)
+            .map(str::len)
+            .sum::<usize>();
+        let window = &complete[skipped..];
+        let rendered = self.screen_process_text(window, max_lines, usize::MAX);
+        let mut start = rendered.len().saturating_sub(max_bytes);
+        while !rendered.is_char_boundary(start) {
+            start += 1;
+        }
+        let truncated = bounded_start
+            || complete.len() != raw.len()
+            || end != raw.len()
+            || window.lines().count() > max_lines
+            || start > 0;
+        (rendered[start..].to_owned(), truncated)
     }
 
     /// Sanitizes a parsed native event without losing literal matching to

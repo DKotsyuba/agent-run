@@ -266,7 +266,9 @@ impl Store<'_> {
             _ => None,
         };
         let progress = activity.map_or(state.progress, |a| a.progress);
-        let pending = activity.map_or(u64::MAX, |a| a.pending);
+        let pending = activity.map_or(u64::MAX, |a| a.pending).max(u64::from(
+            crate::process_watches::fresh_watch(&self.conn, &attempt, at)?,
+        ));
         if let Some(activity) = activity {
             state.activity = Some(activity.clone());
             if state.reason.as_deref() == Some("activity_observation_unavailable") {
@@ -497,6 +499,7 @@ impl Store<'_> {
         )?;
         let expected: Value = serde_json::from_str(&expected)?;
         Ok(phase == "idle"
+            && !crate::process_watches::fresh_watch(&self.conn, &attempt, at)?
             && payload["message_watermark"] == watermark
             && state.policy == PingPolicy::Recover
             && self.health_small_observation_ready(run, &attempt)?
@@ -631,6 +634,20 @@ impl Store<'_> {
                 sources.push(json!({"kind":"native_tool","name":name,"transcript_cursor":row.get::<_,i64>(0)?.saturating_sub(1)}));
             }
         }
+        let mut watches = self.conn.prepare(
+            "SELECT id FROM process_watches WHERE delivery_attempt_id=? AND state='live'
+             AND next_observation_at+2>? ORDER BY registered_at,id LIMIT 8",
+        )?;
+        for watch in watches
+            .query_map(params![attempt, agent_run_domain::domain::now()], |row| {
+                row.get::<_, String>(0)
+            })?
+        {
+            pending += 1;
+            if sources.len() < 8 {
+                sources.push(json!({"kind":"process_watch","watch_id":watch?}));
+            }
+        }
         Ok((progress, pending, sources))
     }
 
@@ -660,7 +677,7 @@ impl Store<'_> {
     /// Only a health-capable explicit catalog (current or v4) can answer challenges.
     fn health_catalog_ready(&self, attempt: &str) -> Result<bool> {
         let [previous, current] = agent_run_domain::worker::HEALTH_CATALOG_VERSIONS;
-        Ok(self.conn.query_row("SELECT pool_catalog_version IN (?,?) AND length(pool_catalog_digest)=64 FROM worker_capabilities WHERE attempt_id=?",params![previous,current,attempt],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false))
+        Ok(self.conn.query_row("SELECT pool_catalog_version IN (?,?,?) AND length(pool_catalog_digest)=64 FROM worker_capabilities WHERE attempt_id=?",params![previous,current,agent_run_domain::worker::WATCH_CATALOG_VERSION,attempt],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false))
     }
 
     /// The latest real running boundary precedes these tool facts. Critical

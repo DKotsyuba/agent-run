@@ -76,6 +76,8 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::CancelDelivery
             | K::BootstrapServiceProcess
             | K::ClaimServiceProcessIdentity
+            | K::RegisterProcessWatch
+            | K::SettleProcessWatches
             | K::RegisterWorkerCatalog
             | K::AcceptWorkerFinish
             | K::HealthTick
@@ -265,6 +267,11 @@ pub(crate) fn local_facts(op: &LocalOp) -> Facts {
         L::RecordStartupOwner(op) => exec(&op.execution),
         L::BeginSupervisorHandoff(op) => exec(&op.execution),
         L::SetOwner(op) => exec(&op.execution),
+        L::RegisterProcessWatch(op) => (
+            Some(op.call.run_id.clone()),
+            Some(op.call.attempt_id.clone()),
+            None,
+        ),
         L::RegisterWorkerCatalog(op) => (
             Some(op.proof.run_id.clone()),
             Some(op.proof.attempt_id.clone()),
@@ -436,9 +443,23 @@ pub(crate) fn run_remote(
             out(seqs)
         }
         R::EnqueueCommand(op) => out(store.enqueue(&op.execution, &op.kind, &op.payload)?),
-        R::ClaimCommand(op) => out(store
-            .claim_command_for_turn(&op.execution, op.allow_native_wake)?
-            .map(|(command_id, kind, _)| ClaimedCommand { command_id, kind })),
+        R::ClaimCommand(op) => {
+            let legacy;
+            let attempt = match authority {
+                WriteAuthority::Supervisor {
+                    attempt: Some(attempt),
+                    ..
+                } => Some(attempt.as_str()),
+                WriteAuthority::Supervisor { .. } => {
+                    legacy = format!("{}:1", op.execution);
+                    Some(legacy.as_str())
+                }
+                _ => None,
+            };
+            out(store
+                .claim_command_for_attempt(&op.execution, op.allow_native_wake, attempt)?
+                .map(|(command_id, kind, _)| ClaimedCommand { command_id, kind }))
+        }
         R::CompleteCommand(op) => {
             out(store.complete_command(&op.execution, op.command_id, &op.result)?)
         }
@@ -605,6 +626,8 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
         }
         L::BeginSupervisorHandoff(op) => out(store.begin_supervisor_handoff_with(&op)?),
         L::SetOwner(op) => out(store.set_owner(&op.execution, op.pid, &op.identity, op.birth)?),
+        L::RegisterProcessWatch(op) => out(store.register_process_watch(&op)?),
+        L::SettleProcessWatches(op) => out(store.settle_process_watches(&op)?),
         L::RegisterWorkerCatalog(op) => out(store.register_worker_catalog(&op.proof, op.at)?),
         L::AcceptWorkerFinish(op) => out(store.accept_worker_finish(
             &op.execution,

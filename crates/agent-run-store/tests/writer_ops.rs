@@ -48,18 +48,18 @@ fn cancel_envelope(kind: &str) -> WriteEnvelope {
     .unwrap()
 }
 
-/// The inventory has 118 active rows with stable, unique wire ids and
+/// The inventory has 120 active rows with stable, unique wire ids and
 /// unique snake-case names, and row 79 is internal-only. Removed rows keep
 /// their ids reserved: none decodes and none is reused.
 #[test]
 fn inventory_is_closed_with_stable_unique_ids() {
     let all = OpKindRef::all();
-    assert_eq!(all.len(), 118);
+    assert_eq!(all.len(), 120);
     let reserved = agent_run_store::ops::RESERVED_WIRE_IDS;
     for (index, kind) in all.iter().enumerate() {
         assert_eq!(
             kind.wire_id() as usize,
-            (1..=133)
+            (1..=135)
                 .filter(|id| !reserved.contains(&(*id as u16)))
                 .nth(index)
                 .unwrap()
@@ -84,7 +84,15 @@ fn inventory_is_closed_with_stable_unique_ids() {
         Some(OpKindRef::BindOrchestratorPeer)
     );
     assert_eq!(OpKindRef::from_wire_id(133), Some(OpKindRef::ClearCooldown));
-    assert_eq!(OpKindRef::from_wire_id(134), None);
+    assert_eq!(
+        OpKindRef::from_wire_id(134),
+        Some(OpKindRef::RegisterProcessWatch)
+    );
+    assert_eq!(
+        OpKindRef::from_wire_id(135),
+        Some(OpKindRef::SettleProcessWatches)
+    );
+    assert_eq!(OpKindRef::from_wire_id(136), None);
     for retired in [4, 5, 6, 7, 47, 48, 49, 50, 51, 54, 55, 58, 95, 103, 104] {
         assert!(reserved.contains(&retired));
         assert_eq!(OpKindRef::from_wire_id(retired), None);
@@ -94,7 +102,7 @@ fn inventory_is_closed_with_stable_unique_ids() {
         );
     }
     let names: BTreeSet<_> = all.iter().map(|kind| kind.name()).collect();
-    assert_eq!(names.len(), 118);
+    assert_eq!(names.len(), 120);
     for removed in [
         "admit_pool",
         "replace_pool_member",

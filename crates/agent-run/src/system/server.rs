@@ -46,6 +46,27 @@ impl Worker {
         let broker = peer_uid == std::fs::metadata(&self.home)?.uid();
         let start = match wire::read_request(&mut stream, broker)? {
             Request::Start(start) => start,
+            Request::ObserveProcess(request) => {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let result = if broker {
+                    agent_run_core::process_watches::observe_as_account(
+                        &self.home,
+                        &self.socket,
+                        &request.route_fingerprint,
+                        request.request,
+                    )
+                } else {
+                    agent_run_core::process_watches::AccountObservationResult::Unavailable
+                };
+                return wire::write_until(
+                    &mut stream,
+                    &Reply::ProcessObservation {
+                        observation_id: request.observation_id,
+                        result,
+                    },
+                    deadline,
+                );
+            }
             Request::ScopePreflight(request) => {
                 let reply = if !broker {
                     Reply::ScopeRefused {

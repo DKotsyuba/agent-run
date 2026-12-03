@@ -4,8 +4,10 @@
 //! `assets/delegation_guide.txt.j2`, embedded at build time (never loaded
 //! from the filesystem or hot-reloaded). This module only prepares a small
 //! normalized projection of one committed provider catalog snapshot in
-//! configured order and renders it with any supplied paid-credit fallback notes.
-//! It adds no ranking of model ability and no
+//! configured order and renders it with any supplied paid-credit fallback notes
+//! and the bounded per-tier pace rows of [`crate::capacity::tier_guide`].
+//! It adds no ranking of model ability (tier order and pace come from the
+//! configured skill rows and Agent Quota) and no
 //! account, credential, endpoint, or hash detail; configured recommendation
 //! prose is whitespace-normalized and never invented.
 
@@ -52,6 +54,13 @@ fn environment() -> &'static Environment<'static> {
 /// over the compact projection built here; a model no canonical profile may
 /// use says `profiles: none`, and an explicitly empty catalog says so.
 pub fn render(catalog: &Value) -> Result<String> {
+    render_with_tiers(catalog, &json!({"notice": null, "sections": []}))
+}
+
+/// Renders the guide with the bounded per-tier pace view built by
+/// [`crate::capacity::tier_guide::build`]: a `notice` (or null) and the visible
+/// `sections` (possibly empty). An empty view yields exactly today's guide.
+pub fn render_with_tiers(catalog: &Value, tiers: &Value) -> Result<String> {
     let providers: Vec<Value> = catalog["providers"]
         .as_array()
         .into_iter()
@@ -103,7 +112,7 @@ pub fn render(catalog: &Value) -> Result<String> {
     environment()
         .get_template("delegation_guide")
         .map_err(|error| Error::Runtime(format!("delegation guide template is missing: {error}")))?
-        .render(json!({ "providers": providers }))
+        .render(json!({ "providers": providers, "tiers": tiers }))
         .map_err(|error| Error::Runtime(format!("delegation guide render failed: {error}")))
 }
 

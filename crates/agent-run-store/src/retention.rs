@@ -80,6 +80,7 @@ fn agent_eligible(at: &str) -> String {
               OR (a.finished_at IS NOT NULL \
                   AND COALESCE(NULLIF(a.root_agent_id,''),a.id) IN (SELECT root FROM retention_roots))) \
          AND NOT EXISTS (SELECT 1 FROM history_pins hp WHERE hp.root_agent_id=COALESCE(NULLIF(a.root_agent_id,''),a.id) AND hp.released=0) \
+         AND NOT (a.finished_at >= {at}-86400 AND EXISTS (SELECT 1 FROM attempts t JOIN process_watch_requests pw ON pw.attempt_id=t.id WHERE t.agent_id=a.id)) \
          AND NOT EXISTS (SELECT 1 FROM attempts t WHERE t.agent_id=a.id AND t.ownership_active=1) \
          AND NOT EXISTS (SELECT 1 FROM service_restart_agents ra JOIN service_restarts rs ON rs.id=ra.restart_id \
            WHERE rs.finished_at IS NULL AND (ra.agent_id=a.id OR ra.resumed_execution_id=a.id)) \

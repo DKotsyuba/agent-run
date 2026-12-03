@@ -1586,6 +1586,206 @@ fn opencode_launch_isolates_ambient_state_and_selected_credentials() {
     }
 }
 
+/// Mapped providers reuse an existing account, keep the value out of assets
+/// and diagnostics, and refuse mapping or reference changes on resume.
+#[tokio::test]
+async fn opencode_mapped_provider_seals_reference_and_delivers_one_key() {
+    use agent_run_adapters::{
+        engine_launch::{LaunchKind, SpawnError},
+        opencode::PROVIDER_KEY_ENV,
+    };
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let binary = fake_engine(&root);
+    fs::write(
+        &binary,
+        format!("#!/bin/sh\nprintf '%s\\n' \"${{{PROVIDER_KEY_ENV}}}\" >&2\n"),
+    )
+    .unwrap();
+    let mut config = config(&root, &binary);
+    let mut harness = config.harnesses[&HarnessId::Codex].clone();
+    harness.home = root.join("opencode");
+    config.harnesses.insert(HarnessId::OpenCode, harness);
+    let provider_id: ProviderId = "glm-oc".parse().unwrap();
+    let account = "acct-glm".parse().unwrap();
+    let mut provider = config.providers[&"glm-any".parse().unwrap()].clone();
+    provider.harness = HarnessId::OpenCode;
+    provider.opencode_provider = Some("zai-coding-plan".into());
+    provider.models[0].native_model = Some("zai-coding-plan/glm-5.4".into());
+    provider.connection = agent_run_domain::ProviderConnection::Native;
+    config.providers.insert(provider_id.clone(), provider);
+    config.mcp.insert("fixture".into(), serde_json::from_value(json!({
+        "transport":"stdio","command":"/usr/bin/true",
+        "env_from":["FAKE_TOKEN","DUPLICATE",PROVIDER_KEY_ENV,"OPENCODE_API_KEY","XDG_CONFIG_HOME"]
+    })).unwrap());
+    let mut profile = agent_run_adapters::provider::profile(&role(&root, false));
+    profile.mcp.clear();
+    profile.mcp.push("fixture".into());
+    let role = resolve_role_plan(&profile, &root, &config.mcp, "global", None).unwrap();
+    let resolved = catalog(&config);
+    let host = BTreeMap::from([
+        ("HOME".into(), root.display().to_string()),
+        ("FAKE_TOKEN".into(), "synthetic-secret".into()),
+        ("DUPLICATE".into(), "synthetic-secret".into()),
+        (PROVIDER_KEY_ENV.into(), "ambient-key".into()),
+        ("OPENCODE_API_KEY".into(), "ambient-zen".into()),
+        ("XDG_CONFIG_HOME".into(), "/foreign".into()),
+    ]);
+
+    let mut authority = None;
+    for (name, connection, package) in [
+        ("native", json!({"kind":"native"}), Value::Null),
+        (
+            "openai",
+            json!({"kind":"custom","endpoint":"https://gateway.example/v1","protocol":"openai"}),
+            json!("@opencode/ai/providers/openai-compatible"),
+        ),
+        (
+            "messages",
+            json!({"kind":"custom","endpoint":"https://gateway.example/v1","protocol":"messages","auth_header":"x_api_key"}),
+            json!("@opencode/ai/providers/anthropic-compatible"),
+        ),
+    ] {
+        let mut config = config.clone();
+        config.providers.get_mut(&provider_id).unwrap().connection =
+            serde_json::from_value(connection).unwrap();
+        let catalog = catalog(&config);
+        let home = root.join(name);
+        let (_, digest) = materialize_selected(
+            &config,
+            &catalog,
+            &provider_id,
+            "glm",
+            &account,
+            &role,
+            &root,
+            &home,
+            &root,
+        )
+        .unwrap();
+        let read = |file: &str| {
+            let bytes = fs::read_to_string(home.join(file)).unwrap();
+            assert!(!bytes.contains("synthetic-secret"));
+            assert!(!bytes.contains("FAKE_TOKEN"));
+            serde_json::from_str::<Value>(&bytes).unwrap()
+        };
+        let settings = read("opencode.json");
+        let mapped = &settings["provider"]["zai-coding-plan"];
+        assert_eq!(
+            mapped["options"]["apiKey"],
+            format!("{{env:{PROVIDER_KEY_ENV}}}")
+        );
+        assert_eq!(mapped["npm"], package);
+        assert!(
+            settings["mcp"]["servers"]["fixture"]
+                .get("environment")
+                .is_none()
+        );
+        assert_eq!(
+            mapped["options"]["baseURL"],
+            if name == "native" {
+                Value::Null
+            } else {
+                json!("https://gateway.example/v1")
+            }
+        );
+        let sealed = read("provider-launch.json");
+        assert_eq!(sealed["opencode"]["provider_id"], "zai-coding-plan");
+        assert_eq!(
+            sealed["opencode"]["credential_refs_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        if name == "native" {
+            authority = Some(make_authority(
+                &catalog,
+                &provider_id,
+                "glm",
+                &role,
+                &root,
+                digest,
+                "acct-glm",
+            ));
+        }
+    }
+
+    let authority = authority.unwrap();
+    let home = root.join("native");
+    let plan_for = |config: &ProviderConfig, catalog: &ProviderCatalog, resume| {
+        plan_selected(
+            config,
+            catalog,
+            &authority,
+            &account,
+            &home,
+            &root,
+            &host,
+            &FakeReader,
+            "task",
+            resume,
+        )
+    };
+    let plan = plan_for(&config, &resolved, None).unwrap();
+    assert_eq!(
+        plan.launch.environment[PROVIDER_KEY_ENV],
+        "synthetic-secret"
+    );
+    for name in ["FAKE_TOKEN", "DUPLICATE", "OPENCODE_API_KEY"] {
+        assert!(!plan.launch.environment.contains_key(name), "{name}");
+    }
+    assert_eq!(
+        plan.launch.environment["XDG_CONFIG_HOME"],
+        home.join("opencode-config").display().to_string()
+    );
+    let mut process = match plan.launch_process(
+        LaunchKind::Rpc,
+        &home,
+        &config.harnesses[&HarnessId::OpenCode],
+        None,
+    ) {
+        Ok(process) => process,
+        Err(SpawnError::NotStarted(error)) => panic!("fixture launch refused: {error}"),
+        Err(SpawnError::Started(started)) => {
+            started.cleanup_blocking(std::time::Duration::from_secs(2));
+            panic!("fixture launch wrapping failed");
+        }
+    };
+    assert_eq!(process.reap().await, Some(0));
+    assert_eq!(
+        process.redact("tool printed synthetic-secret"),
+        "tool printed <redacted>"
+    );
+    assert_eq!(process.diagnostic_tail().unwrap().trim(), "<redacted>");
+
+    let mut changed_account = resolved.account(&account).unwrap().clone();
+    changed_account.secret_ref = "env:OTHER_STORE".parse().unwrap();
+    let changed = ProviderCatalog::new(
+        vec![changed_account],
+        vec![resolved.provider(&provider_id).unwrap().clone()],
+    )
+    .unwrap();
+    let err = plan_for(&config, &changed, Some("ses_old"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("credential reference changed"), "{err}");
+    assert!(!err.contains("OTHER_STORE"));
+
+    let mut changed_definition = resolved.provider(&provider_id).unwrap().clone();
+    changed_definition.opencode_provider = Some("zai".into());
+    changed_definition.models[0].native_model = Some("zai/glm-5.4".into());
+    let changed = ProviderCatalog::new(
+        vec![resolved.account(&account).unwrap().clone()],
+        vec![changed_definition],
+    )
+    .unwrap();
+    assert!(plan_for(&config, &changed, Some("ses_old")).is_err());
+}
+
 /// Read-only canonical profile declaring `skills`.
 fn skill_profile(skills: &[&str]) -> Profile {
     Profile {

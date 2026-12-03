@@ -45,6 +45,8 @@ pub struct WorkerProxy {
     research: bool,
     /// Native completion catalog selected by frozen supervisor admission.
     explicit_finish: bool,
+    /// Supervisor-frozen v6 catalog selection.
+    watch_process: bool,
     /// Supervisor-selected managed role: with explicit finish, the surface is
     /// exactly `health_reply` and `finish`.
     managed: bool,
@@ -82,7 +84,9 @@ impl WorkerProxy {
     /// Loads the embedded profile inventory used by the existing health proof.
     fn base_tools(&self) -> std::result::Result<Vec<Tool>, ErrorData> {
         if self.explicit_finish {
-            let catalog = if self.managed {
+            let catalog = if self.watch_process {
+                agent_run_domain::worker::watch_tools_json(self.managed)
+            } else if self.managed {
                 agent_run_domain::worker::managed_tools_json()
             } else {
                 agent_run_domain::worker::finish_tools_json(self.research)
@@ -163,12 +167,16 @@ impl WorkerProxy {
             run_id: self.run_id.clone(),
             attempt_id: self.attempt_id.clone(),
             token: self.token.clone(),
-            version: if self.explicit_finish {
+            version: if self.watch_process {
+                agent_run_domain::worker::WATCH_CATALOG_VERSION
+            } else if self.explicit_finish {
                 agent_run_domain::worker::FINISH_CATALOG_VERSION
             } else {
                 agent_run_domain::worker::WORKER_CATALOG_VERSION
             },
-            digest: if self.explicit_finish && self.managed {
+            digest: if self.watch_process {
+                agent_run_domain::worker::watch_catalog_digest(self.managed)
+            } else if self.explicit_finish && self.managed {
                 agent_run_domain::worker::managed_catalog_digest()
             } else if self.explicit_finish {
                 agent_run_domain::worker::finish_catalog_digest(self.research)
@@ -204,9 +212,19 @@ impl WorkerProxy {
                 );
             }
         };
+        if tool == agent_run_domain::worker::WorkerTool::WatchProcess && !self.watch_process {
+            return super::mcp_text::error_result(
+                "unknown_tool",
+                "process observation is disabled for this worker",
+            );
+        }
         // The broker repeats these strict domain checks authoritatively.
         use agent_run_domain::worker::WorkerTool;
         let validated = match tool {
+            WorkerTool::WatchProcess => {
+                agent_run_domain::process_watch::WatchRequest::decode(arguments)
+                    .and_then(|input| Ok(serde_json::to_value(input)?))
+            }
             WorkerTool::HealthReply => validated_input(
                 arguments,
                 name,
@@ -594,6 +612,7 @@ pub async fn serve_from_env(context_file: Option<&std::path::Path>) -> Result<()
         catalog_registered: Arc::new(AtomicBool::new(false)),
         research: context.flag(agent_run_domain::worker::RESEARCH_ENV),
         explicit_finish: context.flag(agent_run_domain::worker::FINISH_ENV),
+        watch_process: context.flag(agent_run_domain::worker::WATCH_ENV),
         managed: context.flag(agent_run_domain::worker::MANAGED_ENV),
         pool_tools: Arc::default(),
         pooled: context.flag(agent_run_domain::worker::POOL_CHAT_ENV),
@@ -602,6 +621,9 @@ pub async fn serve_from_env(context_file: Option<&std::path::Path>) -> Result<()
     // other combination is a supervisor contract error, never a wider catalog.
     if proxy.managed && (!proxy.explicit_finish || proxy.research || proxy.pooled) {
         return Err(invalid("invalid managed worker context"));
+    }
+    if proxy.watch_process && (!proxy.explicit_finish || proxy.research) {
+        return Err(invalid("invalid process watch worker context"));
     }
     proxy.register_catalog().await;
     if proxy.pooled
@@ -669,6 +691,7 @@ mod tests {
             catalog_registered: Arc::new(AtomicBool::new(false)),
             research: false,
             explicit_finish: false,
+            watch_process: false,
             managed: false,
             pool_tools: Arc::default(),
             pooled: false,
@@ -728,6 +751,7 @@ mod tests {
             catalog_registered: Arc::new(AtomicBool::new(false)),
             research: false,
             explicit_finish: true,
+            watch_process: false,
             managed: true,
             pool_tools: Arc::default(),
             pooled: false,
@@ -802,6 +826,7 @@ mod tests {
             catalog_registered: Arc::new(AtomicBool::new(false)),
             research: false,
             explicit_finish: false,
+            watch_process: false,
             managed: false,
             pool_tools: Arc::default(),
             pooled: false,
@@ -830,6 +855,7 @@ mod tests {
             catalog_registered: Arc::new(AtomicBool::new(false)),
             research: false,
             explicit_finish: false,
+            watch_process: false,
             managed: false,
             pool_tools: Arc::default(),
             pooled: false,
@@ -893,6 +919,7 @@ mod tests {
             catalog_registered: Arc::new(AtomicBool::new(false)),
             research: false,
             explicit_finish: true,
+            watch_process: false,
             managed: false,
             pool_tools: Arc::default(),
             pooled: false,
@@ -960,6 +987,7 @@ mod tests {
             catalog_registered: Arc::default(),
             research: false,
             explicit_finish: true,
+            watch_process: false,
             managed: false,
             pool_tools: Arc::default(),
             pooled: true,
@@ -1013,6 +1041,7 @@ mod tests {
             catalog_registered: Arc::new(AtomicBool::new(false)),
             research: false,
             explicit_finish: false,
+            watch_process: false,
             managed: false,
             pool_tools: Arc::default(),
             pooled: false,

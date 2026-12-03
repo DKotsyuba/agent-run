@@ -246,6 +246,7 @@ pub fn plan_v1(
             })
             .collect();
         let settings = ProviderSettings {
+            opencode_provider: None,
             harness: mapped.harness,
             connection: mapped.connection.clone(),
             auth_family: mapped.auth_family.clone(),
@@ -290,6 +291,7 @@ pub fn plan_v1(
         }
     }
     let mut config = ProviderConfig {
+        process_observation: Default::default(),
         pool_chat: None,
         worker_temp: None,
         schema_version: 2,

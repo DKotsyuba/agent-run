@@ -237,3 +237,15 @@ non-writable, searchable ancestors without access ACLs, as described in
 or the shared worker's launch brief can include an advisory warning. New starts and resumes return optional
 `warnings`, and new batches key optional warnings by agent ID. Warnings
 are advisory responses and do not change durable replay receipts.
+
+
+## Process completion wakes
+
+A process watch records an exact attempt and kernel incarnation. The broker
+settles an observed exit and queues its opaque wake reference in one transaction
+when the exact delivery attempt remains eligible. The native supervisor claims
+the reference at an idle boundary, checks attempt and cancellation fences again
+before input, and renders up to 4096 UTF-8 bytes of untrusted process data.
+A pending command survives broker restart. A claim with uncertain native
+input is retained as delivery evidence and never replays automatically.
+Watch observations and optional markers confer no execution-success evidence.
