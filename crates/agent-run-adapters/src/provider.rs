@@ -52,6 +52,9 @@ struct SealedProvider {
     /// Mapped provider ID and credential-reference digest, absent in legacy seals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     opencode: Option<OpenCodeProviderSeal>,
+    /// Digest of the bounded Markdown captured in the indexed instruction asset.
+    #[serde(default)]
+    worker_instructions_sha256: Option<Sha256Digest>,
     /// Native executable frozen at admission.
     binary: PathBuf,
     /// Materialized plugin paths, frozen with the runtime snapshot.
@@ -137,7 +140,7 @@ pub struct ProviderLaunchPlan {
     pub role: ResolvedRolePlan,
     /// V1-shaped, digest-checked harness settings for existing Codex echo checks.
     pub runtime: Runtime,
-    /// Frozen role grants for existing harness echo and stream checks.
+    /// Frozen role grants and the effective OpenCode system prompt for echo checks.
     pub profile: Profile,
 }
 
@@ -290,6 +293,41 @@ pub fn profile(role: &ResolvedRolePlan) -> Profile {
     profile
 }
 
+/// Maximum UTF-8 bytes captured from an operator's instruction file.
+const WORKER_INSTRUCTIONS_MAX: usize = 16 * 1024;
+
+/// Relative asset path indexed alongside the provider launch metadata.
+pub(crate) const WORKER_INSTRUCTIONS_ASSET: &str = "provider-worker-instructions.md";
+
+/// Reads the operator's current Markdown, with a bounded regular-file read.
+fn read_worker_instructions(path: &Path) -> Result<String> {
+    let unreadable =
+        || invalid("worker_instructions_file must be a readable regular file of at most 16 KiB");
+    if !path.is_absolute() {
+        return Err(invalid("worker_instructions_file must be an absolute path"));
+    }
+    let source = path.canonicalize().map_err(|_| unreadable())?;
+    let (parent, name) = source
+        .parent()
+        .zip(source.file_name())
+        .ok_or_else(unreadable)?;
+    let bytes = fs::Dir::open(parent)
+        .and_then(|dir| dir.read(Path::new(name), WORKER_INSTRUCTIONS_MAX))
+        .map_err(|_| unreadable())?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .ok_or_else(|| invalid("worker_instructions_file must be UTF-8 without NUL"))
+}
+
+/// Appends captured instructions without changing the frozen role.
+fn append_worker_instructions(prompt: &mut String, instructions: Option<&str>) {
+    if let Some(instructions) = instructions.filter(|text| !text.is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(instructions);
+    }
+}
+
 /// Validates an enabled model-bound account's reference against its selected
 /// native/custom connection without opening credentials or spawning.
 /// Returns its parsed nonsecret reference; rejects mismatched harnesses,
@@ -382,6 +420,7 @@ pub fn credential_reference(
 /// headers are sealed only in the private Codex config. Claude Code
 /// plugin skills are allowed only when the frozen role declares them. The
 /// admitted worker-MCP capability also selects explicit-finish lifecycle assets.
+/// Configured worker instructions are captured once into the indexed home.
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_selected(
     config: &ProviderConfig,
@@ -448,7 +487,16 @@ pub fn materialize_selected_for_route(
     if definition.harness == HarnessId::OpenCode && !role.worker_mcp {
         return Err(invalid("OpenCode requires the built-in worker MCP"));
     }
-    let role_profile = profile(&role);
+    let worker_instructions = config
+        .providers
+        .get(provider)
+        .and_then(|settings| settings.worker_instructions_file.as_deref())
+        .map(read_worker_instructions)
+        .transpose()?;
+    let mut role_profile = profile(&role);
+    if definition.harness == HarnessId::OpenCode {
+        append_worker_instructions(&mut role_profile.body, worker_instructions.as_deref());
+    }
     let mut runtime = runtime(config, definition.harness, model)?;
     let managed = crate::managed_role::select(config, definition.harness, &role, role.worker_mcp)?;
     crate::validate_executable(&runtime)?;
@@ -512,6 +560,7 @@ pub fn materialize_selected_for_route(
         native_model,
         &config_sha256,
         opencode.as_ref(),
+        worker_instructions.as_deref(),
         &role.skills,
         managed.as_ref(),
         otel,
@@ -694,6 +743,23 @@ pub fn plan_selected_with(
     if config.snapshot()?["sha256"] != sealed.config_sha256 {
         return Err(invalid("provider configuration changed since admission"));
     }
+    let worker_instructions = if let Some(digest) = &sealed.worker_instructions_sha256 {
+        let bytes = fs::Dir::open(home)?.read(
+            Path::new(WORKER_INSTRUCTIONS_ASSET),
+            WORKER_INSTRUCTIONS_MAX,
+        )?;
+        if fs::sha256(&bytes) != digest.as_str() {
+            return Err(invalid(
+                "sealed worker instructions differ from launch metadata",
+            ));
+        }
+        Some(
+            String::from_utf8(bytes)
+                .map_err(|_| invalid("sealed worker instructions are not UTF-8"))?,
+        )
+    } else {
+        None
+    };
     if task.trim().is_empty() || resume_session.is_some_and(|id| id.is_empty()) {
         return Err(invalid("provider task or resume session is empty"));
     }
@@ -895,7 +961,9 @@ pub fn plan_selected_with(
         &role,
         role.worker_mcp,
     )?;
+    let mut launch_profile = profile(&role);
     let args = if sealed.harness == HarnessId::OpenCode {
+        append_worker_instructions(&mut launch_profile.body, worker_instructions.as_deref());
         crate::opencode::model_ref(&sealed.native_model)?;
         let selected_key = if sealed.opencode.is_none()
             && matches!(
@@ -979,13 +1047,22 @@ pub fn plan_selected_with(
         args.push("app-server".into());
         args
     } else {
+        let mut prompt = role.prompt.clone();
+        append_worker_instructions(&mut prompt, worker_instructions.as_deref());
+        if let Some(schema) = options.output_schema {
+            // The same schema instruction the historical Claude stream uses.
+            prompt.push_str(&format!(
+                "\n\nReturn only JSON matching this schema: {}",
+                serde_json::to_string(schema)?
+            ));
+        }
         claude_args(
             &sealed,
             &role,
             home,
             authority.effort.as_deref(),
             resume_session,
-            options.output_schema,
+            prompt,
             managed.as_ref(),
         )?
     };
@@ -1001,7 +1078,7 @@ pub fn plan_selected_with(
         },
         native_model: sealed.native_model,
         runtime,
-        profile: profile(&role),
+        profile: launch_profile,
         role,
     })
 }
@@ -1012,7 +1089,7 @@ pub fn claude_edit_root(write: bool, workdir: &Path) -> Option<&Path> {
 }
 
 /// Builds Claude's partial-message stream with input replay acknowledgements,
-/// the sealed model, role grants, MCP/plugin assets and exact resume id.
+/// the sealed model, effective system prompt, role grants, MCP/plugin assets and exact resume id.
 /// Replay frames let the shared runner correlate coalesced input batches without
 /// changing permissions, model selection or the public agent identity.
 fn claude_args(
@@ -1021,7 +1098,7 @@ fn claude_args(
     home: &Path,
     effort: Option<&str>,
     resume_session: Option<&str>,
-    output_schema: Option<&serde_json::Map<String, serde_json::Value>>,
+    prompt: String,
     managed: Option<&crate::managed_role::Selection>,
 ) -> Result<Vec<String>> {
     let research = role.research_tools_only();
@@ -1124,14 +1201,6 @@ fn claude_args(
     }
     if let Some(effort) = effort {
         args.extend(["--effort".into(), effort.into()]);
-    }
-    let mut prompt = role.prompt.clone();
-    if let Some(schema) = output_schema {
-        // The same schema instruction the historical Claude stream uses.
-        prompt.push_str(&format!(
-            "\n\nReturn only JSON matching this schema: {}",
-            serde_json::to_string(schema)?
-        ));
     }
     args.extend(["--append-system-prompt".into(), prompt]);
     if let Some(session) = resume_session {

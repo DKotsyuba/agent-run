@@ -160,6 +160,7 @@ harness = "claude-code"
 connection = { kind = "custom", endpoint = "https://gateway.example/api/anthropic", protocol = "messages" }
 auth_family = "anthropic"
 limits_source = "none"
+worker_instructions_file = "/etc/agent-run/glm-worker-rules.md"
 
 [[providers.glm.models]]
 id = "glm-5.3"
@@ -169,6 +170,16 @@ native_model = "glm-5.3[1m]"
 label = "work"
 account = "acct-glm"
 ```
+
+Optional `worker_instructions_file` applies to every model on a Claude Code
+or OpenCode provider. Set it to the absolute path of an existing Markdown
+file. The Run service user (`agent-mcp`) must be able to read it, and workers
+should have no write access to the file or its parent directories. Each new
+launch reads up to 16 KiB of UTF-8 without NUL and appends the text after the
+role's system prompt. Run refuses the launch if it cannot read valid content.
+Run seals the captured bytes and their SHA-256 with the launch assets, so
+resumes use the original text. Omitting the field preserves the original
+system prompt.
 
 `native` preserves the harness's existing login and endpoint. It has no
 custom URL or implicit API-key conversion. `custom` requires an explicit
@@ -453,6 +464,7 @@ opencode_provider = "zai-coding-plan"
 connection = { kind = "native" }
 auth_family = "anthropic"
 limits_source = "none"
+worker_instructions_file = "/etc/agent-run/glm-worker-rules.md"
 
 [[providers.glm-oc.models]]
 id = "glm-5.4"

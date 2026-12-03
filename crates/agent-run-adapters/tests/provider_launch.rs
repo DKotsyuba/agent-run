@@ -1154,6 +1154,91 @@ fn custom_claude_headers_render_per_launch_and_absence_removes_host_value() {
     );
 }
 
+/// A fresh Claude launch captures current Markdown while resumes use verified assets.
+#[test]
+fn claude_worker_instructions_file_is_frozen_at_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = config(root, &fake_engine(root));
+    let provider: ProviderId = "glm-any".parse().unwrap();
+    let account = "acct-glm".parse().unwrap();
+    let path = root.join("rules.md");
+    config
+        .providers
+        .get_mut(&provider)
+        .unwrap()
+        .worker_instructions_file = Some(path.clone());
+    let catalog = catalog(&config);
+    let role = role(root, false);
+    let home = root.join("captured");
+    let materialize = |home: &Path| {
+        materialize_selected(
+            &config, &catalog, &provider, "glm", &account, &role, root, home, root,
+        )
+    };
+    for bytes in [
+        None,
+        Some(vec![b'x'; 16 * 1024 + 1]),
+        Some(vec![0]),
+        Some(vec![255]),
+    ] {
+        if let Some(bytes) = bytes {
+            fs::write(&path, bytes).unwrap();
+        }
+        let error = materialize(&home).unwrap_err();
+        assert!(error.to_string().contains("worker_instructions_file"));
+    }
+    let rules = "Check your work.\n";
+    fs::write(&path, rules).unwrap();
+    let (_, digest) = materialize(&home).unwrap();
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join("provider-launch.json")).unwrap()).unwrap();
+    assert_eq!(
+        metadata["worker_instructions_sha256"],
+        agent_run_platform::fs::sha256(rules.as_bytes())
+    );
+    let plan = |home: &Path, digest, session| {
+        let authority = make_authority(&catalog, &provider, "glm", &role, root, digest, "acct-glm");
+        plan_selected(
+            &config,
+            &catalog,
+            &authority,
+            &account,
+            home,
+            root,
+            &BTreeMap::from([("HOME".into(), root.display().to_string())]),
+            &FakeReader,
+            "task",
+            session,
+        )
+        .unwrap()
+    };
+    for session in [None, Some("resume-id")] {
+        if session.is_some() {
+            fs::remove_file(&path).unwrap();
+        }
+        let planned = plan(&home, digest.clone(), session);
+        assert!(planned.launch.args.windows(2).any(|args| {
+            args[0] == "--append-system-prompt" && args[1] == format!("{}\n\n{rules}", role.prompt)
+        }));
+        assert_eq!(planned.role.prompt, role.prompt);
+    }
+    fs::write(&path, "Updated rules.").unwrap();
+    let new_home = root.join("fresh");
+    let (_, new_digest) = materialize(&new_home).unwrap();
+    assert_ne!(digest, new_digest);
+    assert!(
+        plan(&new_home, new_digest, None)
+            .launch
+            .args
+            .windows(2)
+            .any(|args| {
+                args[0] == "--append-system-prompt"
+                    && args[1] == format!("{}\n\nUpdated rules.", role.prompt)
+            })
+    );
+}
+
 /// Arbitrary custom providers use configured models and gateways; drift in
 /// authority, account scope, or sealed files fails before native execution.
 #[test]
@@ -1426,7 +1511,15 @@ fn opencode_launch_isolates_ambient_state_and_selected_credentials() {
         ("public", "native:opencode"),
         ("key", "env:FAKE_OPENCODE_KEY"),
     ] {
+        let rules = "Use the repository checks.";
         if name == "key" {
+            let path = root.join("opencode-rules.md");
+            fs::write(&path, rules).unwrap();
+            config
+                .providers
+                .get_mut(&provider_id)
+                .unwrap()
+                .worker_instructions_file = Some(path);
             let package = root.join("bridge-package");
             fs::create_dir(&package).unwrap();
             fs::set_permissions(&package, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1544,6 +1637,14 @@ fn opencode_launch_isolates_ambient_state_and_selected_credentials() {
         );
         let native = fs::read_to_string(home.join("opencode.json")).unwrap();
         let rendered: serde_json::Value = serde_json::from_str(&native).unwrap();
+        let expected_prompt = if name == "key" {
+            format!("{}\n\n{rules}", role.prompt)
+        } else {
+            role.prompt.clone()
+        };
+        assert_eq!(rendered["agents"]["agent-run"]["system"], expected_prompt);
+        assert_eq!(planned.profile.body, expected_prompt);
+        assert_eq!(planned.role.prompt, role.prompt);
         assert_eq!(
             rendered["plugins"].as_array().unwrap().len(),
             usize::from(name == "key")
