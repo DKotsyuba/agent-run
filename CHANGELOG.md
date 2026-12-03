@@ -2,6 +2,18 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Opt-in OpenCode 2.3.0 provider mappings for native providers such as Z.ai
+  Coding Plan and built-in OpenAI-compatible and Messages gateways. Run
+  verifies model effort variants and seals the mapping and credential
+  references. The owner accepted that OpenCode exposes the selected key to
+  native shell commands, local MCP servers and authenticated native provider
+  API clients. Run stores only a reference in the generated config and
+  redacts the key from captured diagnostics and transcript text.
+
 ## 0.37.1
 
 ### Fixed

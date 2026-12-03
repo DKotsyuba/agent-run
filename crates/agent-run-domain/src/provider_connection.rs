@@ -124,9 +124,20 @@ impl ProviderConnection {
             || !matches!(
                 (harness, protocol),
                 (HarnessId::Codex, ProviderProtocol::Responses)
-                    | (HarnessId::ClaudeCode, ProviderProtocol::Messages)
+                    | (
+                        HarnessId::ClaudeCode | HarnessId::OpenCode,
+                        ProviderProtocol::Messages
+                    )
+                    | (HarnessId::OpenCode, ProviderProtocol::OpenAi)
             )
             || (harness == HarnessId::Codex && *auth_header != CredentialHeader::Bearer)
+            || (harness == HarnessId::OpenCode
+                && (endpoint.contains("{env:")
+                    || endpoint.contains("{file:")
+                    || (*protocol == ProviderProtocol::OpenAi
+                        && *auth_header != CredentialHeader::Bearer)
+                    || (*protocol == ProviderProtocol::Messages
+                        && *auth_header != CredentialHeader::XApiKey)))
         {
             return Err(invalid("unsupported provider protocol endpoint"));
         }
@@ -230,8 +241,11 @@ fn is_token_byte(byte: u8) -> bool {
 pub enum ProviderProtocol {
     /// OpenAI Responses wire protocol through Codex.
     Responses,
-    /// Anthropic-compatible Messages wire protocol through Claude Code.
+    /// Anthropic-compatible Messages wire protocol.
     Messages,
+    /// OpenAI-compatible Chat Completions through OpenCode.
+    #[serde(rename = "openai")]
+    OpenAi,
 }
 
 /// Explicit source of capacity observations for a provider.

@@ -274,6 +274,7 @@ fn aliased_catalog() -> ProviderCatalog {
         restrictions: vec![],
     };
     let make = |id: &str| ProviderDefinition {
+        opencode_provider: None,
         id: ProviderId::from_str(id).unwrap(),
         harness: HarnessId::Codex,
         connection: ProviderConnection::Native,

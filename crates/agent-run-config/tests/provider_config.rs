@@ -661,3 +661,52 @@ fn codex_otel_is_operator_owned_and_validated() {
     fs::remove_file(file).unwrap();
     assert!(ProviderConfig::parse(&valid, root).is_err());
 }
+
+/// Only OpenCode can map provider IDs, and each model must explicitly use that ID.
+#[test]
+fn opencode_provider_config_validates_mapping_and_models() {
+    let home = Path::new("/fixture");
+    let base = document(home);
+    let mapping = r#"
+[harnesses.opencode]
+binary = "/bin/true"
+home = "/fixture/opencode"
+[providers.glm-oc]
+harness = "opencode"
+opencode_provider = "zai-coding-plan"
+connection = { kind = "native" }
+auth_family = "anthropic"
+limits_source = "none"
+[[providers.glm-oc.models]]
+id = "glm-5.4"
+native_model = "zai-coding-plan/glm-5.4"
+[[providers.glm-oc.bindings]]
+label = "work"
+account = "acct-glm"
+"#;
+    let valid = format!("{base}{mapping}");
+    let config = ProviderConfig::parse(&valid, home).unwrap();
+    let serialized = serde_json::to_value(&config).unwrap();
+    assert_eq!(
+        serialized["providers"]["glm-oc"]["opencode_provider"],
+        "zai-coding-plan"
+    );
+    assert!(
+        serialized["providers"]["glm"]
+            .get("opencode_provider")
+            .is_none()
+    );
+    for candidate in [
+        mapping.replace("harness = \"opencode\"", "harness = \"claude-code\""),
+        mapping.replace(" = \"zai-coding-plan\"", " = \"zai/coding\""),
+        mapping.replace("zai-coding-plan/glm-5.4", "foreign/glm-5.4"),
+        mapping.replace("zai-coding-plan/glm-5.4", "zai-coding-plan/glm/5.4"),
+        mapping.replace("native_model = \"zai-coding-plan/glm-5.4\"\n", ""),
+        mapping.replace(
+            "opencode_provider = \"zai-coding-plan\"\nconnection = { kind = \"native\" }",
+            "connection = { kind = \"custom\", protocol = \"openai\", endpoint = \"https://gateway.example/v1\" }",
+        ),
+    ] {
+        assert!(ProviderConfig::parse(&format!("{base}{candidate}"), home).is_err());
+    }
+}

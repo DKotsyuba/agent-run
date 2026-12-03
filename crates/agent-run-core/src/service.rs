@@ -3428,12 +3428,13 @@ pub(crate) fn prepare_provider(
         .or_else(|| offering.params.get("effort").cloned());
     offering.permits_effort(effective_effort.as_deref())?;
     if provider.harness == agent_run_domain::HarnessId::OpenCode {
-        adapters::opencode::model_ref(offering.native_model.as_deref().unwrap_or(&offering.id))?;
+        adapters::opencode::model_with_effort(
+            offering.native_model.as_deref().unwrap_or(&offering.id),
+            provider.opencode_provider.is_some(),
+            effective_effort.as_deref(),
+        )?;
         if !request.explicit_finish {
             return Err(invalid("OpenCode requires explicit_finish"));
-        }
-        if effective_effort.is_some() {
-            return Err(invalid("OpenCode effort variants are not qualified"));
         }
     }
 

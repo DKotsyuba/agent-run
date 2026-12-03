@@ -422,6 +422,9 @@ pub struct ProviderSettings {
     pub harness: HarnessId,
     /// Native login or explicit custom HTTP gateway.
     pub connection: ProviderConnection,
+    /// Optional OpenCode provider ID, matching each native model reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_provider: Option<String>,
     /// Protocol credential family, matched against harness and accounts.
     pub auth_family: AuthFamily,
     /// Explicit model offerings and native model aliases.
@@ -1233,6 +1236,7 @@ impl ProviderConfig {
             id: id.clone(),
             harness: provider.harness,
             connection: provider.connection.clone(),
+            opencode_provider: provider.opencode_provider.clone(),
             auth_family: provider.auth_family.clone(),
             recommendations: provider.recommendations.clone(),
             priority_multiplier: provider.priority_multiplier,

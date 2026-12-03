@@ -504,6 +504,14 @@ pub fn materialize(
     )
 }
 
+/// Provider inputs shared by native asset rendering and the launch seal.
+struct ProviderAssets<'a> {
+    definition: &'a agent_run_domain::ProviderDefinition,
+    native_model: &'a str,
+    config_sha256: &'a str,
+    opencode: Option<&'a super::provider::OpenCodeProviderSeal>,
+}
+
 /// Seals provider-specific native settings (including optional Codex telemetry) and launch metadata into
 /// the same verified runtime index as skills, MCP, hooks, and permissions.
 ///
@@ -513,7 +521,7 @@ pub fn materialize(
 /// index is sealed.
 // Each argument is an independent, already-validated input of the one seal.
 #[allow(clippy::too_many_arguments)]
-pub fn materialize_provider(
+pub(crate) fn materialize_provider(
     config: &Config,
     runtime: &Runtime,
     request: &StartRequest,
@@ -523,6 +531,7 @@ pub fn materialize_provider(
     provider: &agent_run_domain::ProviderDefinition,
     native_model: &str,
     config_sha256: &str,
+    opencode: Option<&super::provider::OpenCodeProviderSeal>,
     admitted_skills: &[ResolvedSkill],
     managed: Option<&super::managed_role::Selection>,
     codex_otel: Option<&agent_run_config::provider_config::CodexOtel>,
@@ -534,7 +543,12 @@ pub fn materialize_provider(
         profile,
         home,
         app_home,
-        Some((provider, native_model, config_sha256)),
+        Some(ProviderAssets {
+            definition: provider,
+            native_model,
+            config_sha256,
+            opencode,
+        }),
         Some(admitted_skills),
         managed,
         codex_otel,
@@ -672,7 +686,7 @@ fn materialize_with_provider(
     profile: &Profile,
     home: &Path,
     app_home: &Path,
-    provider: Option<(&agent_run_domain::ProviderDefinition, &str, &str)>,
+    provider: Option<ProviderAssets<'_>>,
     admitted_skills: Option<&[ResolvedSkill]>,
     managed_selection: Option<&super::managed_role::Selection>,
     codex_otel: Option<&agent_run_config::provider_config::CodexOtel>,
@@ -969,7 +983,8 @@ fn materialize_with_provider(
             );
             doc.insert("projects".into(), toml::Value::Table(projects));
             super::plugins::codex_config(&mut doc, &hooks, home, &plugins)?;
-            let custom = provider.is_some_and(|(provider, _, _)| {
+            let custom = provider.as_ref().is_some_and(|assets| {
+                let provider = assets.definition;
                 matches!(
                     provider.connection,
                     agent_run_domain::ProviderConnection::Custom { .. }
@@ -985,7 +1000,7 @@ fn materialize_with_provider(
                 None
             };
             super::codex::render_permissions(&mut doc, runtime, home, auth_target)?;
-            if let Some((provider, _, _)) = provider
+            if let Some(provider) = provider.as_ref().map(|assets| assets.definition)
                 && let agent_run_domain::ProviderConnection::Custom { endpoint, .. } =
                     &provider.connection
             {
@@ -1083,7 +1098,7 @@ fn materialize_with_provider(
             )? {
                 seal_opencode_bridge(&mut p, component)?;
             }
-            let native = super::opencode::render(
+            let mut native = super::opencode::render(
                 config,
                 runtime,
                 profile,
@@ -1091,6 +1106,9 @@ fn materialize_with_provider(
                 &request.workdir,
                 request.explicit_finish,
             )?;
+            if let Some(assets) = &provider {
+                super::opencode::render_provider(&mut native, assets.definition)?;
+            }
             p.json("opencode.json", &native)?;
         }
         Adapter::Claude | Adapter::Glm => {
@@ -1154,25 +1172,32 @@ fn materialize_with_provider(
             0o600,
         )?;
     }
-    if let Some((provider, native_model, config_sha256)) = provider {
-        p.json(
-            "provider-launch.json",
-            &json!({
-                "provider": provider.id,
-                "config_sha256": config_sha256,
-                "harness": provider.harness,
-                "model": request.model,
-                "native_model": native_model,
-                "connection": provider.connection,
-                "binary": runtime.binary,
-                "plugin_paths": p.snapshot.plugin_paths,
-                "workdir": request.workdir,
-                "profile": profile.name,
-                "restrictions": provider.models.iter()
-                    .find(|model| model.id == request.model)
-                    .map(|model| &model.restrictions),
-            }),
-        )?;
+    if let Some(ProviderAssets {
+        definition: provider,
+        native_model,
+        config_sha256,
+        opencode,
+    }) = provider
+    {
+        let mut launch = json!({
+            "provider": provider.id,
+            "config_sha256": config_sha256,
+            "harness": provider.harness,
+            "model": request.model,
+            "native_model": native_model,
+            "connection": provider.connection,
+            "binary": runtime.binary,
+            "plugin_paths": p.snapshot.plugin_paths,
+            "workdir": request.workdir,
+            "profile": profile.name,
+            "restrictions": provider.models.iter()
+                .find(|model| model.id == request.model)
+                .map(|model| &model.restrictions),
+        });
+        if let Some(opencode) = opencode {
+            launch["opencode"] = serde_json::to_value(opencode)?;
+        }
+        p.json("provider-launch.json", &launch)?;
     }
     p.finish()
 }

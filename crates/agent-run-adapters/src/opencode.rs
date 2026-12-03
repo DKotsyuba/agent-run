@@ -100,20 +100,69 @@ pub fn validate(runtime: &Runtime, profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-/// Splits an explicit native provider/model reference; no default provider is guessed.
+/// The one reserved launch variable referenced by mapped provider settings.
+pub const PROVIDER_KEY_ENV: &str = "OPENCODE_AGENT_RUN_PROVIDER_API_KEY";
+
+/// Splits an explicit native provider/model reference without guessing a provider.
 pub fn model_ref(model: &str) -> Result<Value> {
-    let (provider, id) = model
-        .split_once('/')
-        .ok_or_else(|| invalid("OpenCode native_model must be provider/model"))?;
-    if [provider, id].iter().any(|part| {
-        part.is_empty()
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    }) {
-        return Err(invalid("invalid OpenCode provider/model"));
-    }
+    let (provider, id) = agent_run_domain::catalog::opencode_model_parts(model)?;
     Ok(json!({"providerID":provider,"id":id}))
+}
+
+/// Binds an explicit Run effort to the same named variant in OpenCode 2.3.0.
+/// Legacy providers retain their existing refusal. Startup verifies the
+/// selected variant against the live model inventory before sending input.
+pub fn model_with_effort(native_model: &str, mapped: bool, effort: Option<&str>) -> Result<Value> {
+    let mut model = model_ref(native_model)?;
+    if let Some(effort) = effort {
+        if !mapped {
+            return Err(invalid(
+                "OpenCode effort variants are not qualified without opencode_provider",
+            ));
+        }
+        if !agent_run_domain::catalog::opencode_identifier(effort) || effort == "default" {
+            return Err(invalid("invalid OpenCode effort variant"));
+        }
+        model["variant"] = json!(effort);
+    }
+    Ok(model)
+}
+
+/// Adds a mapped provider overlay with an environment reference and no
+/// credential bytes. Custom gateways use built-in packages rather than npm.
+pub(crate) fn render_provider(
+    native: &mut Value,
+    provider: &agent_run_domain::ProviderDefinition,
+) -> Result<()> {
+    use agent_run_domain::{ProviderConnection, ProviderProtocol};
+    let Some(id) = &provider.opencode_provider else {
+        return Ok(());
+    };
+    let mut settings = json!({"options":{"apiKey":format!("{{env:{PROVIDER_KEY_ENV}}}")}});
+    if let ProviderConnection::Custom {
+        endpoint, protocol, ..
+    } = &provider.connection
+    {
+        settings["options"]["baseURL"] = json!(endpoint);
+        settings["npm"] = json!(match protocol {
+            ProviderProtocol::OpenAi => "@opencode/ai/providers/openai-compatible",
+            ProviderProtocol::Messages => "@opencode/ai/providers/anthropic-compatible",
+            ProviderProtocol::Responses =>
+                return Err(invalid("OpenCode custom protocol is unsupported")),
+        });
+        let mut models = serde_json::Map::new();
+        for offering in &provider.models {
+            let model = offering
+                .native_model
+                .as_deref()
+                .ok_or_else(|| invalid("mapped OpenCode models require explicit native_model"))?;
+            let (_, name) = agent_run_domain::catalog::opencode_model_parts(model)?;
+            models.insert(name.to_owned(), json!({"name":name,"tool_call":true}));
+        }
+        settings["models"] = Value::Object(models);
+    }
+    native["provider"] = json!({id:settings});
+    Ok(())
 }
 
 /// Escapes one opaque query value without allowing it to choose an API endpoint.
@@ -746,6 +795,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Omitting the mapping preserves the byte representation of legacy
+    /// OpenCode settings, including the absence of a provider section.
+    #[test]
+    fn unmapped_provider_preserves_legacy_rendered_bytes() {
+        let config: Config = serde_json::from_value(json!({"schema_version":1})).unwrap();
+        let runtime: Runtime = serde_json::from_value(json!({"enabled":true,"adapter":"opencode",
+            "binary":"/usr/bin/true","home":"/native","models":["free"]}))
+        .unwrap();
+        let request = serde_json::from_value(json!({"runtime":"opencode","model":"free",
+            "profile":"review","task":"fixture","workdir":"/workspace"}))
+        .unwrap();
+        let profile = agent_run_config::profiles::parse(
+            "+++\nrevision='one'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview only.",
+            &request,
+        ).unwrap();
+        let mut native = render(
+            &config,
+            &runtime,
+            &profile,
+            Path::new("/native"),
+            Path::new("/workspace"),
+            true,
+        )
+        .unwrap();
+        let before = serde_json::to_vec_pretty(&native).unwrap();
+        let provider = serde_json::from_value(json!({"id":"zen","harness":"opencode",
+            "connection":{"kind":"native"},"auth_family":"opencode","limits_source":"none",
+            "models":[{"id":"free","native_model":"opencode/some-free"}],"bindings":[]}))
+        .unwrap();
+        render_provider(&mut native, &provider).unwrap();
+        assert_eq!(serde_json::to_vec_pretty(&native).unwrap(), before);
+        assert!(native.get("provider").is_none());
     }
 
     /// Only explicit, nonisolated launches project the separately configured
