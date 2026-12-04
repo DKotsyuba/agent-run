@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use agent_run_config::config::Config;
-use agent_run_domain::domain::StartRequest;
+use agent_run_domain::domain::{AgentId, StartRequest};
 use agent_run_platform::fs;
 use agent_run_store::Store;
 use serde_json::json;
@@ -28,6 +28,96 @@ pub fn role_payload() -> serde_json::Value {
     let revision = agent_run_domain::canonical::sha256_hex(&payload, true);
     payload["config_revision"] = json!(revision);
     payload
+}
+
+/// A valid provider-v2 Codex identity whose replay proof names exactly
+/// `task`, with a frozen process-observation policy of `watch`. The home,
+/// snapshot digest and asset digest stay unsealed.
+pub fn provider_identity(app_home: &Path, task: &str, watch: bool) -> serde_json::Value {
+    let config_text = format!(
+        "schema_version = 2\n\
+         [process_observation]\n\
+         watch_enabled = {watch}\n\
+         [harnesses.codex]\n\
+         binary = \"/usr/bin/true\"\n\
+         home = \"{codex}\"\n\
+         [harnesses.claude-code]\n\
+         binary = \"/usr/bin/true\"\n\
+         home = \"{claude}\"\n\
+         [providers.codex-user]\n\
+         harness = \"codex\"\n\
+         connection = {{ kind = \"native\" }}\n\
+         auth_family = \"openai\"\n\
+         limits_source = \"none\"\n\
+         [[providers.codex-user.models]]\n\
+         id = \"fixture\"\n\
+         native_model = \"fixture\"\n\
+         [[providers.codex-user.bindings]]\n\
+         label = \"work\"\n\
+         account = \"acct-work\"\n",
+        codex = app_home.join("codex").display(),
+        claude = app_home.join("claude").display(),
+    );
+    let config =
+        agent_run_config::provider_config::ProviderConfig::parse(&config_text, app_home).unwrap();
+    let provider_request: agent_run_domain::provider_start::ProviderStartRequest =
+        serde_json::from_value(json!({
+            "provider":"codex-user","model":"fixture","profile":"review",
+            "task":task,"workdir":app_home,"account":null,
+        }))
+        .unwrap();
+    serde_json::to_value(agent_run_core::service::ProviderLaunchIdentity {
+        provider_identity_version: 2,
+        replay_request_sha256: agent_run_domain::canonical::sha256_hex(
+            &serde_json::to_value(&provider_request).unwrap(),
+            true,
+        ),
+        provider_request,
+        provider_config_sha256: config.snapshot().unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        provider_config_snapshot:
+            agent_run_config::provider_config::ProviderConfig::snapshot_document(
+                &serde_json::to_value(&config).unwrap(),
+            )
+            .unwrap(),
+        provider_config: config,
+        authority: agent_run_domain::catalog::ResolvedLaunchAuthority {
+            provider: "codex-user".parse().unwrap(),
+            harness: agent_run_domain::catalog::HarnessId::Codex,
+            connection: agent_run_domain::ProviderConnection::Native,
+            model: "fixture".into(),
+            effort: None,
+            profile: "review".into(),
+            workdir: app_home.to_path_buf(),
+            role_payload: role_payload(),
+            assets_sha256: "0".repeat(64).parse().unwrap(),
+            eligible_accounts: vec!["acct-work".parse().unwrap()],
+        },
+        system_route: None,
+        runtime_home: None,
+        snapshot_sha256: None,
+    })
+    .unwrap()
+}
+
+/// Freezes `row` as one provider-v2 Codex execution: its request names the
+/// provider launch the identity proves.
+pub fn freeze_provider_row(store: &Store, id: &AgentId, request: &StartRequest) {
+    let mut request = request.clone();
+    request.runtime = "codex-user".into();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET request_json=?,identity_json=? WHERE id=?",
+            (
+                serde_json::to_string(&request).unwrap(),
+                provider_identity(&request.workdir, &request.task, false).to_string(),
+                id.as_str(),
+            ),
+        )
+        .unwrap();
 }
 
 pub struct Home {

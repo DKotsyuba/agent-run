@@ -8,7 +8,7 @@ use agent_run_core::{
 };
 use agent_run_domain::{
     Error,
-    domain::{OrchestratorRef, Outcome},
+    domain::{AgentId, OrchestratorRef, Outcome},
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -224,6 +224,110 @@ fn python_test_resume_failed_child_lends_source_session() {
     let (grandchild, _) = child(&home, &child_id, "third try");
     let row = home.store().get(&grandchild).unwrap();
     assert_eq!(row.resume_of_runtime_session_id.as_deref(), Some("sess-1"));
+}
+
+/// Freezes `id` as one terminal provider-v2 Codex execution whose identity
+/// proves exactly its stored request.
+fn freeze(home: &common::Home, id: &AgentId, task: &str) {
+    let store = home.store();
+    let mut request = request(home, task);
+    request.runtime = "codex-user".into();
+    request.explicit_finish = true;
+    common::freeze_provider_row(&store, id, &request);
+    agent_run_core::service::ProviderLaunchIdentity::read(&store.get(id).unwrap()).unwrap_or_else(
+        |error| panic!("the fixture row {id} is one valid frozen provider identity: {error}"),
+    );
+    // Its one provider attempt failed in preparation and released its claim.
+    store
+        .conn
+        .execute(
+            "INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active,cleanup_proof_json) VALUES(?, ?,1,'failed','{}',100,1,'{\"never_spawned\":true}')",
+            (id.as_str(), id.as_str()),
+        )
+        .unwrap();
+}
+
+/// A continuation that failed before its first native turn records no session
+/// of its own, so it could never be resumed. The session it was resuming is
+/// the lineage's one native thread: resume is admitted past the session gate
+/// and the recorded history is read from the execution that owns that thread.
+#[tokio::test]
+async fn resume_after_a_continuation_failed_before_its_first_turn() {
+    let home = common::Home::new();
+    let writer = common::writer::Harness::start(&home.path);
+    let root = parent(&home, home.request(), "sess-1");
+    let (failed, _) = child(&home, &root, "continue");
+    freeze(&home, &failed, "continue");
+    home.store()
+        .finish(
+            &failed,
+            &Outcome::failure("runtime_contract_rejected"),
+            None,
+            None,
+        )
+        .unwrap();
+    // A second failed continuation of the same shape resolves the same source.
+    let (again, _) = child(&home, &failed, "continue again");
+    freeze(&home, &again, "continue again");
+    home.store()
+        .finish(
+            &again,
+            &Outcome::failure("runtime_contract_rejected"),
+            None,
+            None,
+        )
+        .unwrap();
+    let store = home.store();
+    for id in [&failed, &again] {
+        let row = store.get(id).unwrap();
+        assert_eq!(row.runtime_session_id, None);
+        assert_eq!(row.resume_of_runtime_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(
+            agent_run_core::service::history_source(&store, &row)
+                .unwrap()
+                .id,
+            root
+        );
+    }
+    // An execution owning its session, and one without any session in its
+    // lineage, are their own sources.
+    assert_eq!(
+        agent_run_core::service::history_source(&store, &store.get(&root).unwrap())
+            .unwrap()
+            .id,
+        root
+    );
+    let bare = parent(&home, request(&home, "bare"), "sess-bare");
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET runtime_session_id=NULL WHERE id=?",
+            [bare.as_str()],
+        )
+        .unwrap();
+    assert_eq!(
+        agent_run_core::service::history_source(&store, &store.get(&bare).unwrap())
+            .unwrap()
+            .id,
+        bare
+    );
+    drop(store);
+    let service = Service::new(home.path.clone()).with_writer(writer.broker());
+    let error = service
+        .resume(&again, "continue again".into(), None, None, None)
+        .await
+        .expect_err("an unsealed fixture home is refused later");
+    assert!(
+        matches!(&error, Error::Unsupported(message)
+            if message.contains("continuation_unavailable: parent has no sealed runtime home")),
+        "the inherited session passes the session gate: {error}"
+    );
+    // No execution of the lineage ever reached a native session: still refused.
+    let error = service
+        .resume(&bare, "bare".into(), None, None, None)
+        .await
+        .expect_err("a lineage without a native session is refused");
+    assert!(matches!(error, Error::Validation(message) if message.contains("native session ID")));
 }
 
 /// Mirrors `tests/test_resume.py::ResumeTests::test_legacy_shared_home_resume_rematerializes_before_native_attach`.

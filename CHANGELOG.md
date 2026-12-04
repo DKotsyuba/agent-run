@@ -2,6 +2,13 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- Codex: an explicit resume no longer fails with `native finish tool catalog differs from admission`. The runner now reads the frozen watch policy from the admitted record instead of the native projection, whose task carries the resume boundary and therefore fails the identity check. Catalog validation is unchanged.
+- Resume: an execution that failed before its first native turn (as the resume failure above did) records no native session of its own and could never be resumed. When the latest terminal execution has no native session, resume now continues from the session that execution was itself resuming, or the newest earlier execution of the lineage that owns one. A lineage in which no execution ever reached a native session is still refused.
+
 ## 0.38.1
 
 ### Changed

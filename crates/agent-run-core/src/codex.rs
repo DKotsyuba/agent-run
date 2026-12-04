@@ -1163,8 +1163,12 @@ async fn run_inner(
         .to_owned();
     let pooled = managed.is_none() && crate::pool_chat::has_seat(store.conn(), &record.id)?;
     if record.request.explicit_finish && managed.is_none() {
+        // The native projection may carry the resume boundary in its task text,
+        // which the identity's replay proof does not describe. The frozen
+        // policy is read from the admitted record, exactly as the supervisor
+        // read it to select the worker's catalog.
         let watch = !role.research_tools_only()
-            && crate::service::ProviderLaunchIdentity::read(record).is_ok_and(|frozen| {
+            && crate::service::ProviderLaunchIdentity::read(logical_record).is_ok_and(|frozen| {
                 frozen.system_route.is_none()
                     && frozen.provider_config.process_observation.watch_enabled
             });

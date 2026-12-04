@@ -1717,9 +1717,15 @@ impl Service {
         recover_after_crash: bool,
     ) -> Result<Value> {
         let parent = Store::open(&self.home)?.get(id)?;
-        if !parent.status.terminal()
-            || (parent.runtime_session_id.is_none() && !recover_after_crash)
-        {
+        // A continuation that failed before its first native turn records no
+        // session of its own; the session it was resuming is still the one
+        // native thread of the lineage, exactly as lineage admission resolves it.
+        let resumable = parent.runtime_session_id.is_some()
+            || parent
+                .resume_of_runtime_session_id
+                .as_ref()
+                .is_some_and(|session| !session.trim().is_empty());
+        if !parent.status.terminal() || (!resumable && !recover_after_crash) {
             return Err(invalid(
                 "resume requires a terminal run with a native session ID",
             ));
@@ -1986,6 +1992,7 @@ impl Service {
             );
         }
         let adapter_state = store.latest_attempt_state(&parent.id)?;
+        let history = store.latest_attempt_state(&history_source(&store, parent)?.id)?;
         let unsealed = matches!(parent.status, Status::Lost | Status::Failed)
             && serde_json::from_str::<Value>(&adapter_state)
                 .is_ok_and(|state| state["native_history"].is_null())
@@ -2046,6 +2053,7 @@ impl Service {
         let session = parent
             .runtime_session_id
             .as_deref()
+            .or(parent.resume_of_runtime_session_id.as_deref())
             .or_else(|| {
                 crash_native
                     .as_ref()
@@ -2144,7 +2152,7 @@ impl Service {
             if let Some(native) = &crash_native {
                 crate::continuity::check_crash_history(native.harness, &native.store, session)?;
             } else {
-                verify_recorded_history(&adapter_state, &frozen, expected_root, session)?;
+                verify_recorded_history(&history, &frozen, expected_root, session)?;
             }
         }
         let bound: std::collections::BTreeSet<_> = offered
@@ -3309,7 +3317,11 @@ pub fn system_resume_preflight(
     )
     .map_err(|_| Failure::AssetsUnverifiable)?;
     let state = store
-        .latest_attempt_state(parent)
+        .latest_attempt_state(
+            &history_source(&store, &row)
+                .map_err(|_| history(&"the history source is unreadable"))?
+                .id,
+        )
         .map_err(|_| history(&"the parent attempt state is unreadable"))?;
     let expected_root = (frozen.authority.harness == agent_run_domain::catalog::HarnessId::Codex)
         .then_some(runtime_home);
@@ -3338,6 +3350,39 @@ pub fn system_resume_preflight(
         return Err(Failure::ParentChanged);
     }
     Ok(before)
+}
+
+/// The execution whose last attempt recorded the native history of the
+/// session that `parent` continues.
+///
+/// A continuation that failed before its own first native turn records no
+/// session of its own. Its history is the newest earlier execution of the
+/// same lineage that owns the session it was resuming; the returned record
+/// then names that execution. Any other shape (a forked session, a lineage
+/// that never reached a native session) returns `parent` itself, so the
+/// caller's existing verification still fails closed.
+pub fn history_source(store: &Store, parent: &Record) -> Result<Record> {
+    if parent.runtime_session_id.is_some() {
+        return Ok(parent.clone());
+    }
+    let Some(session) = parent.resume_of_runtime_session_id.as_deref() else {
+        return Ok(parent.clone());
+    };
+    let mut cursor = parent.parent_agent_id.clone();
+    while let Some(id) = cursor {
+        let ancestor = store.get(&id)?;
+        match (
+            ancestor.runtime_session_id.as_deref(),
+            ancestor.resume_of_runtime_session_id.as_deref(),
+        ) {
+            (Some(found), _) if found == session => return Ok(ancestor),
+            (None, Some(resuming)) if resuming == session => {
+                cursor = ancestor.parent_agent_id.clone();
+            }
+            _ => break,
+        }
+    }
+    Ok(parent.clone())
 }
 
 /// Verifies the native-history seal the supervisor recorded in the parent's

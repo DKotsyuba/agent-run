@@ -855,7 +855,8 @@ async fn run_native(
             .parent_agent_id
             .as_ref()
             .ok_or_else(|| invalid("OpenCode continuation has no parent proof"))?;
-        let state: Value = serde_json::from_str(&store.latest_attempt_state(parent)?)?;
+        let source = crate::service::history_source(store, &store.get(parent)?)?;
+        let state: Value = serde_json::from_str(&store.latest_attempt_state(&source.id)?)?;
         let seal: crate::continuity::HistorySeal =
             serde_json::from_value(state["native_history"]["seal"].clone())
                 .map_err(|_| invalid("OpenCode parent history proof is missing"))?;
