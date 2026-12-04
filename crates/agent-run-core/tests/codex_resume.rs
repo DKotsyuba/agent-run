@@ -330,6 +330,91 @@ async fn resume_after_a_continuation_failed_before_its_first_turn() {
     assert!(matches!(error, Error::Validation(message) if message.contains("native session ID")));
 }
 
+/// A failed Codex fork refers to its lost source by admission lineage, while
+/// its native selector names the copy. Both executions must pass crash checks.
+#[tokio::test]
+async fn failed_crash_fork_resolves_the_original_lost_session() {
+    use agent_run_store::provider_admission::verify_crash_parent;
+    let home = common::Home::new();
+    let writer = common::writer::Harness::start(&home.path);
+    let root = parent(&home, home.request(), "original");
+    let (failed, _) = child(&home, &root, "retry");
+    freeze(&home, &failed, "retry");
+    let mut store = home.store();
+    store
+        .finish(
+            &failed,
+            &Outcome::failure("runtime_contract_rejected"),
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='lost' WHERE id=?",
+            [root.as_str()],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE attempts SET session_facts_json=?,phase='spawning' WHERE agent_id=?",
+            (
+                json!({"harness":"codex","store":home.path,"session":"original"}).to_string(),
+                root.as_str(),
+            ),
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET resume_of_runtime_session_id='fork' WHERE id=?",
+            [failed.as_str()],
+        )
+        .unwrap();
+    store.conn.execute(
+        "UPDATE attempts SET adapter_state_json=?,phase='cleanup_complete',ownership_active=0,process_identity='linux:fixture',cleanup_proof_json=NULL WHERE agent_id=?",
+        (json!({"native_history_unavailable":"no native session was recorded"}).to_string(), failed.as_str())
+    ).unwrap();
+    assert!(
+        verify_crash_parent(&store.conn, &failed).is_err(),
+        "a mismatching selector alone proves no source"
+    );
+    store
+        .event(
+            &failed,
+            "crash_recovery_admitted",
+            &json!({"source":root,"resume_of":root}),
+        )
+        .unwrap();
+
+    let service = Service::new(home.path.clone()).with_writer(writer.broker());
+    assert!(matches!(
+        service.resume(&failed, "retry".into(), None, None, None).await,
+        Err(Error::Unsupported(message)) if message.contains("--recover-after-crash")
+    ));
+    let (source, native) = verify_crash_parent(&store.conn, &failed).unwrap();
+    assert_eq!(source, root);
+    assert_eq!(native.session.as_deref(), Some("original"));
+
+    let live = agent_run_platform::process::inspect(std::process::id() as i32).unwrap();
+    for id in [&root, &failed] {
+        store.conn.execute(
+            "UPDATE agents SET supervisor_pid=?,supervisor_identity=?,supervisor_birth_time=? WHERE id=?",
+            rusqlite::params![live.pid, live.token, live.birth, id.as_str()],
+        ).unwrap();
+        assert!(matches!(
+            verify_crash_parent(&store.conn, &failed),
+            Err(Error::Unsupported(message)) if message.contains("old attempt processes are still alive")
+        ));
+        store.conn.execute(
+            "UPDATE agents SET supervisor_pid=NULL,supervisor_identity=NULL,supervisor_birth_time=NULL WHERE id=?",
+            [id.as_str()],
+        ).unwrap();
+    }
+}
+
 /// Mirrors `tests/test_resume.py::ResumeTests::test_legacy_shared_home_resume_rematerializes_before_native_attach`.
 #[test]
 fn python_test_resume_legacy_revision_stays_pending_for_rematerialization() {

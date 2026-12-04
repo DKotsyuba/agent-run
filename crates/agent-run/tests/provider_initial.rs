@@ -4502,6 +4502,156 @@ async fn codex_run(home: &Path, request_id: &str, account: Option<&str>) -> Agen
     id
 }
 
+/// A spawned app-server can refuse a fork before its first native turn.
+#[tokio::test]
+async fn codex_crash_resume_retries_failed_fork_without_a_native_session() {
+    use agent_run::transport::socket;
+    use serde_json::json;
+
+    let (_temp, home) = codex_home_with(&["healthy"]);
+    let mut broker = resident_broker(&home);
+    broker_ready(&home, &mut broker).await;
+    let mut start = request_for(&home, "codex-user", "crash-root", None);
+    start.orchestrator = None;
+    start.explicit_finish = false;
+    let started = socket::client(&home, "start", json!(start)).await.unwrap();
+    let root: AgentId = serde_json::from_value(started["agent_id"].clone()).unwrap();
+    let store = agent_run_store::fixture::open(&home).unwrap();
+    let original = wait_for_codex_crash_fixture(&store, &root).await;
+    assert_eq!(
+        original.status,
+        Status::Succeeded,
+        "{:?}: {:?}",
+        original.failure_kind,
+        original.failure_text
+    );
+    let original_session = original.runtime_session_id.unwrap();
+    let runtime_home = attempt_state(&home, &root)["native_history"]["seal"]["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='lost' WHERE id=?",
+            [root.as_str()],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE attempts SET adapter_state_json='{}' WHERE agent_id=?",
+            [root.as_str()],
+        )
+        .unwrap();
+
+    let reject = Path::new(&runtime_home).join("fixture-active-resume");
+    fs::write(&reject, "").unwrap();
+    let child_id = |parent: &AgentId| -> AgentId {
+        store
+            .conn
+            .query_row(
+                "SELECT id FROM agents WHERE parent_agent_id=?",
+                [parent.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let first = socket::client(
+        &home,
+        "resume",
+        json!({
+            "agent_id":root,"task":"fixture:retry","recover_after_crash":true
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["sequence"], 2);
+    let failed = child_id(&root);
+    let failed_row = wait_for_codex_crash_fixture(&store, &failed).await;
+    assert_eq!(
+        failed_row.status,
+        Status::Failed,
+        "{:?}: {:?}",
+        failed_row.failure_kind,
+        failed_row.failure_text
+    );
+    assert!(failed_row.runtime_session_id.is_none());
+    let fork = failed_row.resume_of_runtime_session_id.unwrap();
+    assert_ne!(fork, original_session);
+    assert_eq!(
+        attempt_state(&home, &failed)["native_history_unavailable"],
+        "no native session was recorded"
+    );
+    assert!(
+        store
+            .last_event(&failed, "native_turn_started")
+            .unwrap()
+            .is_none()
+    );
+
+    let plain = json!({"agent_id":root,"run_id":failed,"task":"fixture:retry"});
+    let refused = socket::client(&home, "resume", plain).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("--recover-after-crash"),
+        "{refused}"
+    );
+
+    fs::remove_file(reject).unwrap();
+    let admitted = socket::client(
+        &home,
+        "resume",
+        json!({
+            "agent_id":root,"run_id":failed,"task":"fixture:retry","recover_after_crash":true
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admitted["sequence"], 3);
+    let retried = child_id(&failed);
+    assert_eq!(
+        store
+            .last_event(&retried, "crash_recovery_admitted")
+            .unwrap()
+            .unwrap(),
+        json!({"resume_of":failed,"source":root})
+    );
+    let retried = wait_for_codex_crash_fixture(&store, &retried).await;
+    assert_eq!(
+        retried.status,
+        Status::Succeeded,
+        "{:?}",
+        retried.failure_kind
+    );
+    assert_eq!(retried.runtime_session_id.as_deref(), Some(fork.as_str()));
+}
+
+/// Wait for both terminal metadata and the recorded supervisor's exit.
+async fn wait_for_codex_crash_fixture(
+    store: &agent_run_store::Store<'_>,
+    id: &AgentId,
+) -> agent_run_store::Record {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let row = store.get(id).unwrap();
+            if row.status.terminal()
+                && agent_run_platform::process::observe(
+                    row.supervisor_pid,
+                    row.supervisor_identity.as_deref(),
+                    row.supervisor_birth_time,
+                ) != agent_run_platform::process::ProcessState::Alive
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 /// Global Codex Fast reaches native argv and resume without altering raw intent, grants or replay.
 #[tokio::test]
 async fn codex_global_fast_mode_start_and_resume_policy() {

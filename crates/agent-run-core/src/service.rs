@@ -1992,14 +1992,20 @@ impl Service {
             );
         }
         let adapter_state = store.latest_attempt_state(&parent.id)?;
-        let history = store.latest_attempt_state(&history_source(&store, parent)?.id)?;
+        let source = history_source(&store, parent)?;
+        let history = store.latest_attempt_state(&source.id)?;
         let unsealed = matches!(parent.status, Status::Lost | Status::Failed)
             && serde_json::from_str::<Value>(&adapter_state)
                 .is_ok_and(|state| state["native_history"].is_null())
             && frozen.authority.harness != agent_run_domain::catalog::HarnessId::OpenCode;
-        if unsealed && parent.status == Status::Lost && !recover_after_crash {
+        if unsealed
+            && source.status == Status::Lost
+            && !recover_after_crash
+            && serde_json::from_str::<Value>(&history)
+                .is_ok_and(|state| state["native_history"].is_null())
+        {
             return Err(Error::Unsupported(
-                "continuation_unavailable: the parent attempt recorded no native history seal; retry with recover_after_crash=true".into(),
+                "continuation_unavailable: the history source recorded no native history seal; retry with --recover-after-crash (recover_after_crash=true)".into(),
             ));
         }
         let crash_native = if recover_after_crash {
@@ -2150,7 +2156,8 @@ impl Service {
             .then_some(runtime_home.as_path());
         if preflight_digest.is_none() {
             if let Some(native) = &crash_native {
-                crate::continuity::check_crash_history(native.harness, &native.store, session)?;
+                let original = native.session.as_deref().ok_or(Error::ExecutionChanged)?;
+                crate::continuity::check_crash_history(native.harness, &native.store, original)?;
             } else {
                 verify_recorded_history(&history, &frozen, expected_root, session)?;
             }
@@ -3339,6 +3346,7 @@ pub fn system_resume_preflight(
         let session = row
             .runtime_session_id
             .as_deref()
+            .or(row.resume_of_runtime_session_id.as_deref())
             .ok_or_else(|| history(&"the parent recorded no native session"))?;
         verify_recorded_history(&state, &frozen, expected_root, session)
             .map_err(|error| history(&error))?;
@@ -3352,37 +3360,9 @@ pub fn system_resume_preflight(
     Ok(before)
 }
 
-/// The execution whose last attempt recorded the native history of the
-/// session that `parent` continues.
-///
-/// A continuation that failed before its own first native turn records no
-/// session of its own. Its history is the newest earlier execution of the
-/// same lineage that owns the session it was resuming; the returned record
-/// then names that execution. Any other shape (a forked session, a lineage
-/// that never reached a native session) returns `parent` itself, so the
-/// caller's existing verification still fails closed.
+/// Resolve the execution whose last attempt owns the history being resumed.
 pub fn history_source(store: &Store, parent: &Record) -> Result<Record> {
-    if parent.runtime_session_id.is_some() {
-        return Ok(parent.clone());
-    }
-    let Some(session) = parent.resume_of_runtime_session_id.as_deref() else {
-        return Ok(parent.clone());
-    };
-    let mut cursor = parent.parent_agent_id.clone();
-    while let Some(id) = cursor {
-        let ancestor = store.get(&id)?;
-        match (
-            ancestor.runtime_session_id.as_deref(),
-            ancestor.resume_of_runtime_session_id.as_deref(),
-        ) {
-            (Some(found), _) if found == session => return Ok(ancestor),
-            (None, Some(resuming)) if resuming == session => {
-                cursor = ancestor.parent_agent_id.clone();
-            }
-            _ => break,
-        }
-    }
-    Ok(parent.clone())
+    agent_run_store::provider_admission::history_source(&store.conn, parent)
 }
 
 /// Verifies the native-history seal the supervisor recorded in the parent's

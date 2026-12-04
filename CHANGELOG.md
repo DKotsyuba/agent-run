@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## 0.38.3
+
+### Fixed
+
+- Codex: explicit crash recovery can retry a recovery that failed before its first native turn. The retry resolves the original lost session from the fork admission and rechecks that both executions are quiescent.
+
 ## 0.38.2
 
 ### Fixed

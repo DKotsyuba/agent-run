@@ -919,6 +919,11 @@ fn app_server() {
                     "runtimeWorkspaceRoots":params.get("runtimeWorkspaceRoots").cloned().unwrap_or_else(|| json!([params["cwd"]])),
                     "thread":{"id":thread,"status":{"type":"idle"}},"threadId":thread,
                 });
+                // Reject after app-server spawn and before the adapter records
+                // the session or submits a turn.
+                if method == "thread/resume" && home.join("fixture-active-resume").exists() {
+                    echo["thread"]["status"]["type"] = json!("active");
+                }
                 if params["permissions"].as_str() == Some(":workspace")
                     || params["sandbox"].as_str() == Some("workspace-write")
                 {

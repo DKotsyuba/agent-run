@@ -108,29 +108,98 @@ pub struct ProviderResume<'a> {
     pub recover_after_crash: bool,
 }
 
-/// Resolve the original crash source, including retries after a proven pre-spawn loss.
+/// Resolve a sessionless recovery fork through its admission event. The
+/// requested selector names the copy, while the event names its original owner.
+fn recovery_source(conn: &rusqlite::Connection, row: &Record) -> Result<Option<AgentId>> {
+    let source: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data_json,'$.source') FROM events \
+             WHERE agent_id=? AND kind='crash_recovery_admitted' \
+             AND json_extract(data_json,'$.resume_of')=? ORDER BY seq DESC LIMIT 1",
+            params![
+                row.id.as_str(),
+                row.parent_agent_id.as_ref().map(AgentId::as_str)
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    source.map(|source| source.parse()).transpose()
+}
+
+/// Resolve the execution that owns the continued history, using the durable
+/// source binding for a recovery fork and the session selector otherwise.
+pub fn history_source(conn: &rusqlite::Connection, parent: &Record) -> Result<Record> {
+    let Some(session) = parent.resume_of_runtime_session_id.as_deref() else {
+        return Ok(parent.clone());
+    };
+    let mut row = parent.clone();
+    while row.runtime_session_id.is_none() {
+        let recovery = recovery_source(conn, &row)?;
+        let from_recovery = recovery.is_some();
+        let Some(next) = recovery.or(row.parent_agent_id) else {
+            break;
+        };
+        let ancestor = conn.query_row(
+            "SELECT * FROM agents WHERE id=?",
+            [next.as_str()],
+            Record::read,
+        )?;
+        if ancestor.root_agent_id != parent.root_agent_id || ancestor.sequence >= row.sequence {
+            break;
+        }
+        if ancestor.runtime_session_id.as_deref() == Some(session)
+            || (from_recovery
+                && ancestor.status == Status::Lost
+                && ancestor.runtime_session_id.is_some())
+        {
+            return Ok(ancestor);
+        }
+        if ancestor.runtime_session_id.is_some()
+            || ancestor.resume_of_runtime_session_id.as_deref() != Some(session)
+        {
+            break;
+        }
+        row = ancestor;
+    }
+    Ok(parent.clone())
+}
+
+/// Verify quiescence and the original session for a lost execution or a
+/// recovery retry whose latest execution never recorded a native session.
 pub fn verify_crash_parent(
     conn: &rusqlite::Connection,
     parent: &AgentId,
 ) -> Result<(AgentId, agent_run_domain::integration::NativeIntegration)> {
-    let (row, native, never_spawned) = crash_attempt(conn, parent)?;
-    let source = if row.runtime_session_id.is_none() && never_spawned {
-        let event: Option<String> = conn.query_row(
-            "SELECT json_extract(data_json,'$.source') FROM events WHERE agent_id=? AND kind='crash_recovery_admitted' ORDER BY seq DESC LIMIT 1",
-            [parent.as_str()],
-            |r| r.get(0),
-        ).optional()?.flatten();
-        event.map(|source| source.parse::<AgentId>()).transpose()?
-    } else {
-        None
-    };
+    let (row, native, never_spawned, failed_before_session) = crash_attempt(conn, parent)?;
+    let mut source = None;
+    if row.runtime_session_id.is_none() && never_spawned {
+        source = recovery_source(conn, &row)?;
+    }
+    if source.is_none() && failed_before_session {
+        let history = history_source(conn, &row)?;
+        if history.status == Status::Lost {
+            source = Some(history.id);
+        }
+    }
     if row.status != Status::Lost && source.is_none() {
         return Err(Error::Unsupported(
-            "continuation_unavailable: only a lost run or an interrupted pre-spawn recovery can be recovered".into(),
+            "continuation_unavailable: only a lost run or a recovery interrupted before its first native turn can be recovered".into(),
         ));
     }
     let (source, row, native) = if let Some(source) = source {
-        let (row, native, _) = crash_attempt(conn, &source)?;
+        let (row, native, _, _) = crash_attempt(conn, &source)?;
+        if row.status != Status::Lost
+            || (failed_before_session
+                && !never_spawned
+                && native
+                    .as_ref()
+                    .is_some_and(|native| native.harness != agent_run_domain::HarnessId::Codex))
+        {
+            return Err(Error::Unsupported(
+                "continuation_unavailable: recovery requires a lost source and proof that no native turn started".into(),
+            ));
+        }
         (source, row, native)
     } else {
         (parent.clone(), row, native)
@@ -185,6 +254,7 @@ fn crash_attempt(
 ) -> Result<(
     Record,
     Option<agent_run_domain::integration::NativeIntegration>,
+    bool,
     bool,
 )> {
     use agent_run_platform::process::{ProcessState, observe};
@@ -257,7 +327,14 @@ fn crash_attempt(
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .is_some_and(|proof| proof["never_spawned"] == true);
     let native = native.map(|raw| serde_json::from_str(&raw)).transpose()?;
-    Ok((row, native, never_spawned))
+    // Codex persists the session before submitting its first turn, even when
+    // app-server has already started. Its inventory rejection leaves this
+    // explicit history marker after cleanup.
+    let failed_before_session = row.status == Status::Failed
+        && row.runtime_session_id.is_none()
+        && inactive
+        && state["native_history_unavailable"] == "no native session was recorded";
+    Ok((row, native, never_spawned, failed_before_session))
 }
 
 /// Fingerprints the exact parent and last-attempt evidence used by a system
@@ -1256,9 +1333,11 @@ pub(crate) fn admit_in_tx(
         .filter(|resume| resume.recover_after_crash)
         .map(|resume| verify_crash_parent(tx, resume.parent))
         .transpose()?;
-    let fork = recovery.as_ref().map(|(source, _)| {
+    let fork = recovery.as_ref().map(|(source, native)| {
         let (resume, lineage) = lineage.expect("recovery has a parent");
-        if source != resume.parent {
+        if source != resume.parent
+            && native.session.as_deref() != Some(lineage.runtime_session_id.as_str())
+        {
             lineage.runtime_session_id.clone()
         } else {
             uuid::Uuid::new_v4().to_string()
