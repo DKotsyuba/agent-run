@@ -21,5 +21,9 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Reviewed first-party SDK source; Cargo.toml and Cargo.lock pin its exact revision.
-allow-git = ["https://github.com/DKotsyuba/agent-bridge.git"]
+# Reviewed first-party sources; Cargo.toml and Cargo.lock pin their exact revision.
+# agent-mcp-libs is the stack-wide naming crate (rev e9363cf, tag names-v0.1.0).
+allow-git = [
+    "https://github.com/DKotsyuba/agent-bridge.git",
+    "https://github.com/DKotsyuba/agent-mcp-libs",
+]

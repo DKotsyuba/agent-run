@@ -4,7 +4,7 @@
 //! verdicts within SQLite transactions owned by the calling [`Store`].
 
 use crate::Store;
-use agent_run_domain::{Result, agent_name, domain::AgentId, error::invalid};
+use agent_run_domain::{Result, domain::AgentId, error::invalid};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -371,7 +371,7 @@ fn claim_payload(tx: &Connection, delivery_id: &str, agent_id: Option<&str>) -> 
         [agent_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let name = display_name.unwrap_or_else(|| agent_name(&root));
+    let name = agent_run_domain::display(display_name.as_deref(), &root);
     let worker: Option<(String, String)> = tx
         .query_row(
             "SELECT kind,message FROM worker_notifications WHERE delivery_id=?",

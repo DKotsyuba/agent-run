@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "agent-mcp-names"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=e9363cfea62b7930267d64bd30245969fb9a88d7#e9363cfea62b7930267d64bd30245969fb9a88d7"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "agent-run"
 version = "0.38.0"
 dependencies = [
@@ -94,6 +102,7 @@ dependencies = [
 name = "agent-run-domain"
 version = "0.38.0"
 dependencies = [
+ "agent-mcp-names",
  "chrono",
  "jsonschema",
  "rusqlite",
