@@ -1935,7 +1935,10 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         if let Some(session) = resume_session {
             let recorded = match (&continuing, &row.parent_agent_id) {
                 (Some((_, state)), _) => state.clone(),
-                (None, Some(parent)) => store.latest_attempt_state(parent)?,
+                (None, Some(parent)) => {
+                    let source = crate::service::history_source(store, &store.get(parent)?)?;
+                    store.latest_attempt_state(&source.id)?
+                }
                 (None, None) => {
                     return Err(invalid("a resumed attempt has no recorded history source"));
                 }

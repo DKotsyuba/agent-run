@@ -16,8 +16,7 @@ fn idle_finish_fixture(
     grant: &agent_run_core::codex::Grant,
     history: &std::path::Path,
 ) -> (String, BTreeMap<String, String>) {
-    let legacy = json!({"model":grant.model,"cwd":grant.cwd,"roots":grant.roots,"writableRoots":grant.writable_roots,"sandbox":grant.sandbox,"approvalPolicy":grant.approval_policy,"threadId":"thread","thread":{"path":history}});
-    let modern = json!({"model":grant.model,"cwd":grant.cwd,"runtimeWorkspaceRoots":grant.roots,"sandbox":{"type":"readOnly","networkAccess":grant.network_access},"approvalPolicy":grant.approval_policy,"activePermissionProfile":{"id":grant.permission_profile.as_deref().unwrap_or(":read-only")},"threadId":"thread","thread":{"path":history}});
+    let (legacy, modern) = thread_echoes(grant, history);
     let tools: serde_json::Map<String, serde_json::Value> =
         agent_run_domain::worker::finish_tools_json(false)
             .into_iter()
@@ -54,6 +53,199 @@ printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{
 esac
 done"#;
     (script.into(), environment)
+}
+
+/// The exact grant echo of a started thread in both probe shapes.
+fn thread_echoes(
+    grant: &agent_run_core::codex::Grant,
+    history: &std::path::Path,
+) -> (serde_json::Value, serde_json::Value) {
+    (
+        json!({"model":grant.model,"cwd":grant.cwd,"roots":grant.roots,"writableRoots":grant.writable_roots,"sandbox":grant.sandbox,"approvalPolicy":grant.approval_policy,"threadId":"thread","thread":{"path":history}}),
+        json!({"model":grant.model,"cwd":grant.cwd,"runtimeWorkspaceRoots":grant.roots,"sandbox":{"type":"readOnly","networkAccess":grant.network_access},"approvalPolicy":grant.approval_policy,"activePermissionProfile":{"id":grant.permission_profile.as_deref().unwrap_or(":read-only")},"threadId":"thread","thread":{"path":history}}),
+    )
+}
+
+/// Drives one explicit continuation the way the supervisor does: the admitted
+/// row keeps its task, the native projection carries the resume boundary, and
+/// the app-server resumes the same thread id. `catalog` is the connected worker
+/// inventory. Returns the runner result, whether `turn/start` carried the
+/// boundary and the persisted runtime session id.
+async fn resume_inventory(
+    watch_policy: bool,
+    catalog: serde_json::Value,
+) -> (Result<(), String>, bool, Option<String>) {
+    let home = common::Home::new();
+    let mut req = home.request();
+    req.explicit_finish = true;
+    let (id, _) = home
+        .store()
+        .admit(&req, &home.config, &json!({}), None)
+        .unwrap();
+    // The frozen identity names the provider-v2 launch, not the admitting
+    // legacy runtime alias.
+    req.runtime = "codex-user".into();
+    let mut store = home.store();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='running',request_json=?,identity_json=? WHERE id=?",
+            (
+                serde_json::to_string(&req).unwrap(),
+                common::provider_identity(&home.path, &req.task, watch_policy).to_string(),
+                id.as_str(),
+            ),
+        )
+        .unwrap();
+    let row = store.get(&id).unwrap();
+    agent_run_core::service::ProviderLaunchIdentity::read(&row).unwrap();
+    let mut native_row = row.clone();
+    native_row.request.task = format!(
+        "{}\n\n{}",
+        agent_run_domain::worker::EXPLICIT_RESUME_BOUNDARY,
+        row.request.task
+    );
+    assert!(
+        agent_run_core::service::ProviderLaunchIdentity::read(&native_row).is_err(),
+        "the native projection is not the admitted identity"
+    );
+    native_row.resume_of_runtime_session_id = Some("thread".into());
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&home.path);
+    let mut persist = harness.supervisor(&home.path, prep, &id).await;
+    let app_home = home.path.join("codex-home");
+    agent_run_platform::fs::private_dir(&app_home).unwrap();
+    let runtime:agent_run_config::config::Runtime=serde_json::from_value(json!({"enabled":true,"adapter":"codex","binary":"/bin/sh","home":home.path.join("native"),"models":["fixture"]})).unwrap();
+    let role = agent_run_config::profiles::Profile {
+        name: "review".into(),
+        body: "Review fixture".into(),
+        write: false,
+        network: false,
+        revision: "fixture".into(),
+        canonical: false,
+        allow_external_read_roots: true,
+        read_roots: vec![],
+        skills: vec![],
+        mcp: vec![],
+        mcp_tools: Default::default(),
+        required_constraints: Default::default(),
+    };
+    let grant =
+        agent_run_core::codex::Grant::new(&runtime, &row.request, &role, &app_home).unwrap();
+    let (legacy, modern) = thread_echoes(&grant, &app_home.join("sessions").join("fixture.jsonl"));
+    let script = r#"while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+case "$line" in
+*'"method":"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+*'"method":"initialized"'*) : ;;
+*'"method":"model/list"'*) printf '{"id":%s,"result":{"data":[{"id":"fixture"}]}}\n' "$id" ;;
+*'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{"developer_instructions":null}}}\n' "$id" ;;
+*'"method":"thread/start"'*) case "$line" in *'"permissions"'*) echo="$ECHO_MODERN" ;; *) echo="$ECHO_LEGACY" ;; esac ; printf '{"id":%s,"result":%s}\n' "$id" "$echo" ;;
+*'"method":"thread/resume"'*) case "$line" in *'"permissions"'*) echo="$ECHO_MODERN" ;; *) echo="$ECHO_LEGACY" ;; esac ; printf '{"id":%s,"result":%s}\n' "$id" "$echo" ;;
+*'"method":"mcpServerStatus/list"'*) printf '{"id":%s,"result":%s}\n' "$id" "$CATALOG" ;;
+*'"method":"turn/start"'*)
+case "$line" in *"newly admitted explicit continuation"*) printf 'boundary\n' > "$TURN" ;; *) printf 'plain\n' > "$TURN" ;; esac
+printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
+;;
+esac
+done"#;
+    let mut process = Process::spawn(&LaunchPlan {
+        binary: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: home.path.clone(),
+        environment: BTreeMap::from([
+            ("CATALOG".into(), catalog.to_string()),
+            ("ECHO_LEGACY".into(), legacy.to_string()),
+            ("ECHO_MODERN".into(), modern.to_string()),
+            ("TURN".into(), home.path.join("turn").display().to_string()),
+        ]),
+        initial_input: None,
+    })
+    .unwrap();
+    // The runner keeps serving the silent fixture after its first turn; the
+    // settled outcome is either that turn or an earlier refusal.
+    let reached = async {
+        while !home.path.join("turn").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            biased;
+            result = agent_run_core::codex::run(
+                &mut process,
+                &mut persist,
+                &native_row,
+                &row,
+                &runtime,
+                &role,
+                &app_home,
+            ) => result.map(|_| ()).map_err(|error| error.to_string()),
+            () = reached => Ok(()),
+        }
+    })
+    .await
+    .expect("the continuation settles");
+    persist.flush().await.unwrap();
+    let proof = process.owner.cleanup(Duration::from_secs(2)).await.unwrap();
+    process.reap().await;
+    assert!(proof.confirmed && proof.group_gone);
+    let boundary = std::fs::read_to_string(home.path.join("turn"))
+        .is_ok_and(|marker| marker.trim() == "boundary");
+    (
+        result,
+        boundary,
+        home.store().get(&id).unwrap().runtime_session_id,
+    )
+}
+
+fn worker_catalog(tools: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"data":[{"name":"agent_run_worker","runtimeStatus":"connected","tools":tools
+        .into_iter()
+        .map(|tool| (tool["name"].as_str().unwrap().to_owned(), tool))
+        .collect::<serde_json::Map<String, serde_json::Value>>()}]})
+}
+
+/// The supervisor selects the worker catalog from the admitted row while the
+/// runner receives the resume boundary in the native task. The runner verifies
+/// against the same admitted policy, so the continuation starts its turn.
+#[tokio::test]
+async fn codex_resume_verifies_the_watch_catalog_from_the_admitted_identity() {
+    let (result, boundary, session) = resume_inventory(
+        true,
+        worker_catalog(agent_run_domain::worker::watch_tools_json(false)),
+    )
+    .await;
+    assert!(boundary, "the continuation reached turn/start");
+    assert!(
+        !matches!(&result, Err(e) if e.contains("differs from admission")),
+        "{result:?}"
+    );
+    assert_eq!(session.as_deref(), Some("thread"));
+}
+
+/// Exact catalog validation is unchanged: a missing watch tool under a frozen
+/// watch policy, or a watch tool without that policy, refuses before any turn.
+#[tokio::test]
+async fn codex_resume_watch_catalog_mismatch_refuses_before_the_turn() {
+    let watch = agent_run_domain::worker::watch_tools_json(false);
+    let missing: Vec<_> = watch
+        .iter()
+        .filter(|tool| tool["name"] != "watch_process")
+        .cloned()
+        .collect();
+    for (policy, catalog) in [(true, missing), (false, watch)] {
+        let (result, boundary, session) = resume_inventory(policy, worker_catalog(catalog)).await;
+        let error = result.expect_err("a differing catalog is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("native finish tool catalog differs from admission"),
+            "{error}"
+        );
+        assert!(!boundary, "no inference turn starts");
+        assert_eq!(session, None);
+    }
 }
 
 /// A worker calls its private finish after its last native turn already went

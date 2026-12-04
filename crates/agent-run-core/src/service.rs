@@ -1717,9 +1717,15 @@ impl Service {
         recover_after_crash: bool,
     ) -> Result<Value> {
         let parent = Store::open(&self.home)?.get(id)?;
-        if !parent.status.terminal()
-            || (parent.runtime_session_id.is_none() && !recover_after_crash)
-        {
+        // A continuation that failed before its first native turn records no
+        // session of its own; the session it was resuming is still the one
+        // native thread of the lineage, exactly as lineage admission resolves it.
+        let resumable = parent.runtime_session_id.is_some()
+            || parent
+                .resume_of_runtime_session_id
+                .as_ref()
+                .is_some_and(|session| !session.trim().is_empty());
+        if !parent.status.terminal() || (!resumable && !recover_after_crash) {
             return Err(invalid(
                 "resume requires a terminal run with a native session ID",
             ));
@@ -1986,13 +1992,20 @@ impl Service {
             );
         }
         let adapter_state = store.latest_attempt_state(&parent.id)?;
+        let source = history_source(&store, parent)?;
+        let history = store.latest_attempt_state(&source.id)?;
         let unsealed = matches!(parent.status, Status::Lost | Status::Failed)
             && serde_json::from_str::<Value>(&adapter_state)
                 .is_ok_and(|state| state["native_history"].is_null())
             && frozen.authority.harness != agent_run_domain::catalog::HarnessId::OpenCode;
-        if unsealed && parent.status == Status::Lost && !recover_after_crash {
+        if unsealed
+            && source.status == Status::Lost
+            && !recover_after_crash
+            && serde_json::from_str::<Value>(&history)
+                .is_ok_and(|state| state["native_history"].is_null())
+        {
             return Err(Error::Unsupported(
-                "continuation_unavailable: the parent attempt recorded no native history seal; retry with recover_after_crash=true".into(),
+                "continuation_unavailable: the history source recorded no native history seal; retry with --recover-after-crash (recover_after_crash=true)".into(),
             ));
         }
         let crash_native = if recover_after_crash {
@@ -2046,6 +2059,7 @@ impl Service {
         let session = parent
             .runtime_session_id
             .as_deref()
+            .or(parent.resume_of_runtime_session_id.as_deref())
             .or_else(|| {
                 crash_native
                     .as_ref()
@@ -2142,9 +2156,10 @@ impl Service {
             .then_some(runtime_home.as_path());
         if preflight_digest.is_none() {
             if let Some(native) = &crash_native {
-                crate::continuity::check_crash_history(native.harness, &native.store, session)?;
+                let original = native.session.as_deref().ok_or(Error::ExecutionChanged)?;
+                crate::continuity::check_crash_history(native.harness, &native.store, original)?;
             } else {
-                verify_recorded_history(&adapter_state, &frozen, expected_root, session)?;
+                verify_recorded_history(&history, &frozen, expected_root, session)?;
             }
         }
         let bound: std::collections::BTreeSet<_> = offered
@@ -3309,7 +3324,11 @@ pub fn system_resume_preflight(
     )
     .map_err(|_| Failure::AssetsUnverifiable)?;
     let state = store
-        .latest_attempt_state(parent)
+        .latest_attempt_state(
+            &history_source(&store, &row)
+                .map_err(|_| history(&"the history source is unreadable"))?
+                .id,
+        )
         .map_err(|_| history(&"the parent attempt state is unreadable"))?;
     let expected_root = (frozen.authority.harness == agent_run_domain::catalog::HarnessId::Codex)
         .then_some(runtime_home);
@@ -3327,6 +3346,7 @@ pub fn system_resume_preflight(
         let session = row
             .runtime_session_id
             .as_deref()
+            .or(row.resume_of_runtime_session_id.as_deref())
             .ok_or_else(|| history(&"the parent recorded no native session"))?;
         verify_recorded_history(&state, &frozen, expected_root, session)
             .map_err(|error| history(&error))?;
@@ -3338,6 +3358,11 @@ pub fn system_resume_preflight(
         return Err(Failure::ParentChanged);
     }
     Ok(before)
+}
+
+/// Resolve the execution whose last attempt owns the history being resumed.
+pub fn history_source(store: &Store, parent: &Record) -> Result<Record> {
+    agent_run_store::provider_admission::history_source(&store.conn, parent)
 }
 
 /// Verifies the native-history seal the supervisor recorded in the parent's
