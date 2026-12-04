@@ -3,8 +3,16 @@
 version = 4
 
 [[package]]
+name = "agent-mcp-names"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=e9363cfea62b7930267d64bd30245969fb9a88d7#e9363cfea62b7930267d64bd30245969fb9a88d7"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "agent-run"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-adapters",
  "agent-run-config",
@@ -31,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-adapters"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-config",
  "agent-run-domain",
@@ -51,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-config"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-domain",
  "agent-run-platform",
@@ -64,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-core"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-adapters",
  "agent-run-config",
@@ -92,8 +100,9 @@ dependencies = [
 
 [[package]]
 name = "agent-run-domain"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
+ "agent-mcp-names",
  "chrono",
  "jsonschema",
  "rusqlite",
@@ -107,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-platform"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-domain",
  "libc",
@@ -121,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-store"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-config",
  "agent-run-core",
@@ -1975,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-access"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "fs2",
  "libc",
@@ -2660,7 +2669,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "agent-run-config",
  "agent-run-domain",

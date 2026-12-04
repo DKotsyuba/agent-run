@@ -718,7 +718,10 @@ and non-ASCII text are accepted. Omitted or null start labels mean unnamed;
 omitted or null resume labels inherit the parent, and an explicit label replaces
 it. The normalized label participates in request-id replay: changing it with the
 same key returns `Conflict`. Public agent views expose it as nullable `name`;
-labels confer no authority and are never inferred from task text.
+labels confer no authority and are never inferred from task text. An unnamed
+agent is shown by the generated name of its lineage-root agent ID, derived by
+the stack-wide naming crate `agent-mcp-names` (the same rule and word lists in
+every agent-mcp service).
 
 Views expose nullable `usage` from the latest execution's existing `run_stats`
 row and `usage_cumulative` across lineage executions. Missing or pruned history, missing rows or

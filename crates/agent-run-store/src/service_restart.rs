@@ -693,7 +693,7 @@ fn queue_restart_result(
     };
     let mut message = AFTER_NOTICE.to_owned();
     for (agent, status, reason, display_name, profile) in entries {
-        let name = display_name.unwrap_or_else(|| agent_run_domain::agent_name(&agent));
+        let name = agent_run_domain::display(display_name.as_deref(), &agent);
         let label = agent_run_domain::agent_label(&name, &profile, &agent);
         message.push_str(&format!(
             "\n- Agent: {label}: {}",

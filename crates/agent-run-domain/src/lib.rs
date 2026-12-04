@@ -56,7 +56,7 @@ pub use error::{
     Result,
 };
 pub use fsm::{ACTIVE, TERMINAL, validate_transition};
-pub use names::{agent_label, agent_name};
+pub use names::{agent_label, agent_name, display};
 pub use provider_start::ProviderStartRequest;
 pub use tools::{
     ArgumentDefault, ArgumentDefinition, ToolDefinition, is_tool, registry, tool, tools_json,

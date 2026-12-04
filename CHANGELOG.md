@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## 0.38.1
+
+### Changed
+
+- Agent names come from the shared `agent-mcp-names` crate (agent-mcp-libs, pinned by rev, tag names-v0.1.0) instead of a local copy; generated names are unchanged. An explicit display name is trimmed when shown.
+
 ## 0.38.0
 
 ### Added

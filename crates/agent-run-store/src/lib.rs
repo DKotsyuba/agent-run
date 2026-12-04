@@ -163,9 +163,7 @@ pub struct Record {
 impl Record {
     /// Returns the explicit display label or the generated name for this lineage.
     pub fn shown_name(&self) -> String {
-        self.display_name
-            .clone()
-            .unwrap_or_else(|| agent_run_domain::agent_name(self.root_agent_id.as_str()))
+        agent_run_domain::display(self.display_name.as_deref(), self.root_agent_id.as_str())
     }
 }
 
