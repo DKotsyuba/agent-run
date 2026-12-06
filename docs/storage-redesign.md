@@ -791,3 +791,17 @@ ships with the tests listed, plus the existing gate (`cargo xtask check`,
 | Codex recreates `logs_2.sqlite` in an existing home; Claude rebuilds the plugin-directory cache; Codex state DB rebuildable | **[assumption]** — T5, T6; state DBs are kept regardless |
 | a stale-identity replay is refused before receipt lookup | **[assumption]** — T9 before release C changes the window |
 | OpenCode home sizes | **unmeasured** — no live OpenCode homes |
+
+## 7. Owner decisions (2026-12-06)
+
+1. Q1: no account plugins/apps for workers — `plugins = false` (and `apps = false`) for homes without declared Codex plugins.
+2. Q2: no host-wide `requirements.toml` change.
+3. Q3: `cleanupPeriodDays = 14` accepted, knowing it also prunes the orchestrator's own sessions; Run deletes transcripts it sealed when their lineage expires.
+4. Q4: tool caches stay per run and are evicted when cold (no shared mutable caches).
+5. Q5: 72 h disaster grace after the first post-migration write; `state.db.pre-0370` deleted now (Phase 0).
+6. Q6: keep `MAX_OPERATION_AGE_NS` at 7 days.
+7. Q7: per-run `TMPDIR`s.
+8. Q8: absolute paths are enough; no binary digests in seals.
+9. Q9: resumable history always wins; the budget GC never lowers the lineage cap.
+10. Q10: over budget = warn only.
+11. Q11: `cold_after = 6h`.
