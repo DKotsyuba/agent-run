@@ -16,6 +16,42 @@ use std::{
 /// The native profile name that binds an admitted workspace and cache grants.
 pub const PROJECTS_PROFILE: &str = "Projects";
 
+/// Native switches explicitly disabled in homes without declared plugins.
+pub(crate) const PLUGIN_FREE_DISABLED_FEATURES: &[&str] = &["plugins", "apps"];
+
+/// Reads the already-verified home config to identify homes with the new
+/// plugin-free policy. Older homes omit these switches and retain their policy.
+pub fn expects_plugin_free_config(home: &Path) -> Result<bool> {
+    let Some(bytes) = fs::Dir::open(home)?.optional(Path::new("config.toml"), 16 * 1024 * 1024)?
+    else {
+        return Ok(false);
+    };
+    let config: toml::Table = toml::from_str(
+        std::str::from_utf8(&bytes).map_err(|_| invalid("invalid sealed Codex config"))?,
+    )
+    .map_err(|_| invalid("invalid sealed Codex config"))?;
+    let features = config.get("features").and_then(toml::Value::as_table);
+    Ok(PLUGIN_FREE_DISABLED_FEATURES.iter().any(|name| {
+        features
+            .and_then(|table| table.get(*name))
+            .and_then(toml::Value::as_bool)
+            == Some(false)
+    }))
+}
+
+/// Requires explicit native confirmation of both disabled features before a
+/// thread starts or resumes. Diagnostics omit all response values.
+pub fn verify_plugin_free_config(response: &Value) -> Result<()> {
+    for feature in PLUGIN_FREE_DISABLED_FEATURES {
+        if response["config"]["features"][feature].as_bool() != Some(false) {
+            return Err(invalid(format!(
+                "native Codex config/read did not verify features.{feature} = false"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Native feature switches disabled for research, including command, plugin,
 /// environment-REPL and permission-expansion paths. Composition runs separately
 /// in the native V8 isolate; these names never grant OS access.

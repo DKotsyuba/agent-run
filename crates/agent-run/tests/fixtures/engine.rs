@@ -899,6 +899,9 @@ fn app_server() {
         };
         let params = &request["params"];
         match method {
+            "config/read" => emit(
+                json!({"id":id,"result":{"config":{"developer_instructions":null,"features":{"apps":false,"plugins":false}}}}),
+            ),
             "model/list" => emit(json!({"id":id,"result":{"data":[{"id":"fixture"}]}})),
             "thread/start" | "thread/resume" => {
                 thread = params["threadId"]

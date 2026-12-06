@@ -114,6 +114,84 @@ fn resumed_usage_plan() -> LaunchPlan {
     plan
 }
 
+/// Missing or overridden native switches reject a new home before model or
+/// thread admission. The fake server's first post-initialize reply is malformed
+/// for config/read, while existing tests use it to start a legacy home.
+#[tokio::test]
+async fn plugin_free_home_rejects_missing_native_config() {
+    let fixture = common::Home::new();
+    let mut request = fixture.request();
+    request.workdir = PathBuf::from(scratch());
+    let (id, _) = fixture
+        .store()
+        .admit(&request, &fixture.config, &json!({}), None)
+        .unwrap();
+    let mut store = fixture.store();
+    let record = store.get(&id).unwrap();
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&fixture.path);
+    let mut persist = harness.supervisor(&fixture.path, prep, &id).await;
+    let app_home = fixture.path.join("codex-home");
+    fs::private_dir(&app_home).unwrap();
+    std::fs::write(
+        app_home.join("config.toml"),
+        "[features]\napps = false\nplugins = false\n",
+    )
+    .unwrap();
+    let mut process = Process::spawn(&fake_plan()).unwrap();
+    let result = codex::run(
+        &mut process,
+        &mut persist,
+        &record,
+        &record,
+        &runtime(fixture.path.join("runtime")),
+        &profile(),
+        &app_home,
+    )
+    .await;
+    drop(process.input.take());
+    process.reap().await;
+    persist.flush().await.unwrap();
+    assert!(
+        result
+            .err()
+            .expect("missing native switches must reject the launch")
+            .to_string()
+            .contains("config/read did not verify features.plugins = false")
+    );
+    assert!(store.get(&id).unwrap().runtime_session_id.is_none());
+    assert!(!app_home.join("cache/models.json").exists());
+}
+
+/// Both features must be present as literal false values.
+#[test]
+fn plugin_free_config_requires_both_native_switches() {
+    use agent_run_adapters::codex::verify_plugin_free_config;
+
+    assert!(
+        verify_plugin_free_config(&json!({
+            "config": {"features": {"plugins": false, "apps": false}}
+        }))
+        .is_ok()
+    );
+    for (feature, other) in [("plugins", "apps"), ("apps", "plugins")] {
+        assert!(
+            verify_plugin_free_config(&json!({
+                "config": {"features": {other: false}}
+            }))
+            .is_err()
+        );
+        for value in [json!(true), json!("false"), json!(null)] {
+            assert!(
+                verify_plugin_free_config(&json!({
+                    "config": {"features": {other: false, feature: value}}
+                }))
+                .is_err()
+            );
+        }
+    }
+}
+
 /// A native server missing research controls fails before a thread or turn.
 /// The ordinary fixture deliberately returns a roster instead of config/read;
 /// absence is rejected, and the owned fixture process is closed and reaped.

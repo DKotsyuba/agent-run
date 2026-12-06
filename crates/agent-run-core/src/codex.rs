@@ -968,6 +968,7 @@ pub(crate) async fn run_managed(
     .await
 }
 
+/// Runs the admitted thread only after verifying its applicable native controls.
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     process: &mut Process,
@@ -1017,6 +1018,24 @@ async fn run_inner(
             .await?;
         agent_run_adapters::codex::verify_research_config(&config)?;
     }
+    // Managed and research checks above already require both switches. For
+    // ordinary launches the sealed bytes distinguish new homes from legacy ones.
+    let plugin_free_config = if managed.is_none()
+        && !role.research_tools_only()
+        && agent_run_adapters::codex::expects_plugin_free_config(home)?
+    {
+        let config = process
+            .rpc(
+                "config/read",
+                json!({"cwd": record.request.workdir}),
+                Duration::from_secs(30),
+            )
+            .await?;
+        agent_run_adapters::codex::verify_plugin_free_config(&config)?;
+        Some(config)
+    } else {
+        None
+    };
     let mut session = Session::new(record.resume_of_runtime_session_id.is_some());
     session.initialized()?;
     agent_run_adapters::codex::models::validate_cached_selection(
@@ -1086,13 +1105,18 @@ async fn run_inner(
         // Runtime turn semantics belong above task/user text. Preserve the
         // effective configured developer policy; never override base instructions
         // or native permission/approval fields to make a worker suspend.
-        let configured = process
-            .rpc(
-                "config/read",
-                json!({"cwd":record.request.workdir}),
-                Duration::from_secs(30),
-            )
-            .await?;
+        let configured = match plugin_free_config {
+            Some(config) => config,
+            None => {
+                process
+                    .rpc(
+                        "config/read",
+                        json!({"cwd":record.request.workdir}),
+                        Duration::from_secs(30),
+                    )
+                    .await?
+            }
+        };
         params["developerInstructions"] = json!(finish_developer_instructions(&configured)?);
         if record.parent_agent_id.is_some() {
             let policy = params["developerInstructions"]

@@ -255,8 +255,8 @@ lock and collector are unchanged. The proposal adds **no new object kind**.
 #### Codex
 
 1. **Do not create the plugin caches.** For a home whose sealed runtime
-   declares no Codex plugins, write `features.plugins = false` next to the
-   existing `remote_plugin = false`.
+   declares no Codex plugins, write `features.plugins = false` and
+   `features.apps = false` next to the existing `remote_plugin = false` (Q1).
    - [source] `PluginsConfigInput.plugins_enabled =
      features.enabled(Feature::Plugins)` (default true). Both the curated sync
      (`maybe_start_curated_repo_sync_for_config`) and the remote bundle sync
@@ -279,14 +279,15 @@ lock and collector are unchanged. The proposal adds **no new object kind**.
      MCP (`managed_role.rs`, `codex.rs`).
    - Integrity: `config.toml` is a frozen indexed file, so the flag is sealed
      and verified like every indexed byte. Additionally, require the native
-     `config/read` response to report `features.plugins == false` before the
+     `config/read` response to report both switches as boolean false before the
      first turn, the same fail-closed pattern `verify_managed_config` uses. A
      future Codex that renames or ignores the flag then fails the launch
      instead of silently refilling the disk.
    - Capability note: the remote bundles are the account's installed ChatGPT
      plugins (19 here: github, gmail, google-drive, …). Disabling plugins
-     matches the generated config's stated intent, but whether Codex workers
-     should ever see account plugins/apps is an owner decision (Q1).
+     implements Q1. Codex 0.167.1 uses `Feature::Apps` to gate account app
+     connectors (see `features/src/lib.rs` and `core/src/config/mod.rs` at
+     the `rust-v0.167.1` tag).
 
 2. **Homes that do declare Codex plugins** keep `plugins = true`. Their
    declared plugins use `plugin-views` (existing). The curated clone and remote
@@ -643,9 +644,9 @@ ships with the tests listed, plus the existing gate (`cargo xtask check`,
 
 ### Release A — stop creating the caches (adapter + verifier only)
 
-- Generated Codex config: `features.plugins = false` when the sealed runtime
-  declares no Codex plugins. Fix the misleading comment. Add the
-  `config/read` check.
+- Generated Codex config disables `features.plugins` and `features.apps`
+  when the sealed runtime declares no Codex plugins. Launch and resume require
+  the native `config/read` reply to confirm both sealed switches.
 - Effect: every new Codex home is ~15 MB instead of ~220 MB. Legacy homes are
   untouched (their frozen `config.toml` cannot change), but existing retention
   removes them as their lineages expire. At the measured rate that is within
@@ -655,14 +656,33 @@ ships with the tests listed, plus the existing gate (`cargo xtask check`,
   Claude homes 0.34 GB, account dir 0.87 GB, `state.db` 0.72 GB, plus the two
   DB copies.
 - Tests:
-  - T1, adapter unit: generated TOML contains the flag exactly when no Codex
-    plugin is declared; the index digest covers it.
-  - T2, `config/read` verifier: refuses a response missing the flag.
+  - T1, adapter unit: generated TOML disables both features exactly when no Codex
+    plugin is declared; the index digest covers both.
+  - T2, `config/read` verifier: refuses a response missing either switch.
   - T3, real-engine qualification on the candidate: a new Codex run and one
     resume leave no `.tmp/plugins` and no `plugins/cache`. Codex has no
     fixture; this repeats experiment E3 inside a real run. Worker MCP and
     managed skills must still be listed by the engine.
   - T4: a declared-plugin Codex home still loads its plugin (plugins stay on).
+
+Manual T3 qualification uses the candidate binary and Codex 0.167.1 with a
+fresh, isolated Agent Run home and a scratch worktree. Configure a usable test
+account, an ordinary Codex role with one known managed skill and the worker
+MCP, and no plugins on the Codex harness. Point the worker MCP at the candidate
+binary. Use a fresh worktree without a local Codex feature override.
+
+1. With `AGENT_RUN_HOME` set to the isolated home, start a Codex run in the
+   scratch worktree and wait for successful completion. Capture the native
+   `config/read` evidence for that cwd and check that
+   `result.config.features.plugins` and `result.config.features.apps` are both
+   boolean false. Check native `skills/list` (for the scratch cwd) and
+   `mcpServerStatus/list` for the expected skill and worker server. Use an
+   attempt-bound worker invocation during the turn to confirm the MCP works.
+2. Locate the run's actual `CODEX_HOME` and check that both `.tmp/plugins` and
+   `plugins/cache` are absent after the engine exits.
+3. Resume the completed run once and wait for successful completion. Repeat the
+   native config and inventory checks and check the same two paths in the
+   resumed execution's actual `CODEX_HOME` after exit.
 
 ### Release B — online cold-home eviction
 

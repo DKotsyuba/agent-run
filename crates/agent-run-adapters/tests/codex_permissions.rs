@@ -156,7 +156,32 @@ fn python_test_command_policy_codex_rules_cover_bare_and_absolute_commands() {
     assert!(review.contains("Review network command before execution"));
 }
 
-/// Keeps the historical read-only/write captures intact and checks the new catalog default.
+/// Both plugin-free switches are part of the frozen config and its digest.
+#[test]
+fn codex_plugin_free_switches_are_sealed() {
+    for feature in ["apps", "plugins"] {
+        let root = temporary_directory();
+        let home = root.join("home");
+        let (config, runtime, request, profile) = fixture(&root, false);
+        let (_, digest) =
+            materialize::materialize(&config, &runtime, &request, &profile, &home, &root).unwrap();
+        assert!(agent_run_adapters::codex::expects_plugin_free_config(&home).unwrap());
+        materialize::verify(&home, &digest).unwrap();
+        let path = home.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(config["features"][feature].as_bool(), Some(false));
+        // Replace the frozen file with an otherwise identical revision.
+        std::fs::write(
+            &path,
+            text.replace(&format!("{feature} = false"), &format!("{feature} = true")),
+        )
+        .unwrap();
+        assert!(materialize::verify(&home, &digest).is_err());
+    }
+}
+
+/// Keeps the historical read-only/write captures intact and checks the generated feature switches.
 #[test]
 fn python_golden_codex_home_config_matches_read_only_and_write_captures() {
     for (name, write) in [("read-only", false), ("write", true)] {
@@ -176,7 +201,7 @@ fn python_golden_codex_home_config_matches_read_only_and_write_captures() {
         )
         .expect("golden JSON");
         // Old snapshots retain their original bytes; only newly generated
-        // homes add the runtime-owned remote catalog switch and the tool
+        // homes add the runtime-owned feature switches and the tool
         // shell exclusion of Agent Run's private launch variables.
         let mut expected_config = expected["config.toml"]["content"]
             .as_str()
@@ -187,7 +212,7 @@ fn python_golden_codex_home_config_matches_read_only_and_write_captures() {
             )
             .replace(
                 "\n[projects.",
-                "\n[features]\nremote_plugin = false\n\n[projects.",
+                "\n[features]\napps = false\nplugins = false\nremote_plugin = false\n\n[projects.",
             );
         expected_config.push_str("\n[shell_environment_policy]\nexclude = [\"AGENT_RUN_*\"]\n");
         assert_eq!(

@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+
+- New Codex homes without declared plugins disable native plugins and apps to avoid populating plugin caches. Launch and resume verify both switches through the native app server.
+
 ## 0.38.3
 
 ### Fixed

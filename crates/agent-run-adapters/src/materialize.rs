@@ -886,15 +886,16 @@ fn materialize_with_provider(
                 }
             }
             let mut doc = toml::Table::new();
-            // Declared local plugins are already frozen in this home's snapshot.
-            // Do not download an unrelated remote catalog into every new home.
-            doc.insert(
-                "features".into(),
-                toml::Value::Table(toml::Table::from_iter([(
-                    "remote_plugin".into(),
-                    toml::Value::Boolean(false),
-                )])),
-            );
+            // Disable the remote catalog. The curated fallback still syncs
+            // unless the main plugin feature is disabled too.
+            let mut features =
+                toml::Table::from_iter([("remote_plugin".into(), toml::Value::Boolean(false))]);
+            if runtime.plugins.is_empty() {
+                for feature in super::codex::PLUGIN_FREE_DISABLED_FEATURES {
+                    features.insert((*feature).into(), toml::Value::Boolean(false));
+                }
+            }
+            doc.insert("features".into(), toml::Value::Table(features));
             let mut servers = toml::Table::new();
             for name in &profile.mcp {
                 let s = &config.mcp[name];

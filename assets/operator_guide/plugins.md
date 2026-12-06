@@ -13,7 +13,10 @@ plugins = ["/abs/path/to/tokenpipe-compressor", "/abs/path/to/agent-lsp-plugin"]
   native hooks, tools and skills. This applies to native Claude and custom
   providers such as GLM using the same harness.
 - **codex** copies declared plugins into the generated home and seeds their
-  hook trust digests, as it does for configured hooks.
+  hook trust digests, as it does for configured hooks. New Codex homes without
+  declared plugins disable native plugins and account apps. Agent Run checks
+  both settings with Codex before starting or resuming a thread in those homes.
+  Configured MCP servers and role skills remain available.
 
 Claude Code loads a plugin as a whole. Every exported skill must be present
 in the canonical skill catalog and declared by the selected role's
