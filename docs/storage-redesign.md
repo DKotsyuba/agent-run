@@ -796,7 +796,7 @@ ships with the tests listed, plus the existing gate (`cargo xtask check`,
 
 1. Q1: no account plugins/apps for workers — `plugins = false` (and `apps = false`) for homes without declared Codex plugins.
 2. Q2: no host-wide `requirements.toml` change.
-3. Q3: `cleanupPeriodDays = 14` accepted, knowing it also prunes the orchestrator's own sessions; Run deletes transcripts it sealed when their lineage expires.
+3. Q3: do NOT change `cleanupPeriodDays` — the owner's own Claude sessions must never be deleted. Run may delete only transcripts of its own worker runs that it sealed, when their lineage expires; anything unsealed or not created by Run stays.
 4. Q4: tool caches stay per run and are evicted when cold (no shared mutable caches).
 5. Q5: 72 h disaster grace after the first post-migration write; `state.db.pre-0370` deleted now (Phase 0).
 6. Q6: keep `MAX_OPERATION_AGE_NS` at 7 days.
