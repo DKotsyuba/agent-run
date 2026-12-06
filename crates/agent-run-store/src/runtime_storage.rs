@@ -813,12 +813,10 @@ pub struct ColdHome {
     pub runtime_home: String,
     pub index_sha256: String,
     pub harness: String,
-    /// All exact-spelling holders have been terminal for at least six hours.
-    pub cold: bool,
 }
 
 impl Store<'_> {
-    /// Pages cold and interrupted homes by key so a refused home cannot starve later ones.
+    /// Pages cold committed or unregistered homes by key for new eviction attempts.
     pub fn cold_runtime_homes(&self, after: &str, at: f64, limit: u32) -> Result<Vec<ColdHome>> {
         let mut stmt = self.conn.prepare(&format!(
             "WITH holders AS (
@@ -833,12 +831,9 @@ impl Store<'_> {
                                           ORDER BY finished_at DESC,sequence DESC) AS latest
                 FROM agents WHERE json_extract(identity_json,'$.runtime_home')>?1
             )
-            SELECT home,COALESCE(r.index_sha256,digest,''),harness,
-                   (held=0 AND COALESCE(finished_at<=?2,0)) AS cold FROM holders
+            SELECT home,COALESCE(r.index_sha256,digest,''),harness FROM holders
             LEFT JOIN runtime_storage_layouts r ON r.runtime_home=home
-            WHERE latest=1 AND (r.state='maintaining' OR
-                (COALESCE(r.state,'committed')='committed' AND
-                 (cold OR substr(r.operation_token,1,3)='ev_')))
+            WHERE latest=1 AND held=0 AND finished_at<=?2 AND COALESCE(r.state,'committed')='committed'
             ORDER BY home LIMIT ?3"
         ))?;
         let rows = stmt.query_map(rusqlite::params![after, at - COLD_AFTER, limit], |row| {
@@ -846,10 +841,24 @@ impl Store<'_> {
                 runtime_home: row.get(0)?,
                 index_sha256: row.get(1)?,
                 harness: row.get(2)?,
-                cold: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Finds outstanding fences even when a home has no remaining holder or is behind the scan cursor.
+    pub fn maintaining_runtime_homes(&self, limit: u32) -> Result<Vec<RuntimeStorageLayoutRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ROW_COLUMNS} FROM runtime_storage_layouts WHERE state='maintaining'
+             ORDER BY updated_at,runtime_home LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit], read_row)?;
+        rows.map(|row| validated(row?)).collect()
+    }
+
+    /// Rechecks the same cold-holder proof used when acquiring a maintenance fence.
+    pub fn runtime_home_is_cold(&self, home: &str, at: f64) -> Result<bool> {
+        runtime_home_is_cold(&self.conn, home, at)
     }
 
     /// Enters or completes one eviction fence in the same writer transaction used by admission.
@@ -863,27 +872,18 @@ impl Store<'_> {
                  WHERE runtime_home=?2 AND state='maintaining' AND operation_token=?3",
                 rusqlite::params![now(), op.runtime_home, token],
             )? == 1;
+            let already_committed = existing.is_some_and(|record| {
+                record.state == LayoutState::Committed && record.operation_token == *token
+            });
             tx.commit()?;
-            return Ok(committed);
+            return Ok(committed || already_committed);
         }
         let at = now();
         if existing
             .as_ref()
             .is_some_and(|row| row.state != LayoutState::Committed)
-            || !unsettled_home_holders(&tx, &op.runtime_home)?.is_empty()
+            || !runtime_home_is_cold(&tx, &op.runtime_home, at)?
         {
-            return Ok(false);
-        }
-        let cold: bool = tx.query_row(
-            "SELECT count(*)>0 AND count(finished_at)=count(*) AND max(finished_at)<=?2
-             FROM agents WHERE json_extract(identity_json,'$.runtime_home')=?1",
-            rusqlite::params![op.runtime_home, at - COLD_AFTER],
-            |row| {
-                row.get::<_, Option<bool>>(0)
-                    .map(|cold| cold.unwrap_or(false))
-            },
-        )?;
-        if !cold || has_aliased_holder(&tx, &op.runtime_home)? {
             return Ok(false);
         }
         if existing.is_some() {
@@ -915,4 +915,18 @@ impl Store<'_> {
         tx.commit()?;
         Ok(true)
     }
+}
+
+/// Proves a cold terminal cohort and the absence of unresolved holders for this physical home.
+fn runtime_home_is_cold(conn: &Connection, home: &str, at: f64) -> Result<bool> {
+    let cold: bool = conn.query_row(
+        "SELECT count(*)>0 AND count(finished_at)=count(*) AND max(finished_at)<=?2
+         FROM agents WHERE json_extract(identity_json,'$.runtime_home')=?1",
+        rusqlite::params![home, at - COLD_AFTER],
+        |row| {
+            row.get::<_, Option<bool>>(0)
+                .map(|cold| cold.unwrap_or(false))
+        },
+    )?;
+    Ok(cold && unsettled_home_holders(conn, home)?.is_empty() && !has_aliased_holder(conn, home)?)
 }

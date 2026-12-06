@@ -569,7 +569,7 @@ pub fn compact(home: &Path, apply: bool) -> Result<Value> {
     }))
 }
 
-/// `agent-run storage recover`: roll interrupted relocations forward offline.
+/// `agent-run storage recover`: roll interrupted relocations forward and release cold-cache fences offline.
 ///
 /// Only rows this home provably owns are finished, from their own recorded
 /// token, references and staged backups; a foreign or tampered home is
@@ -599,6 +599,9 @@ pub fn recover(home: &Path) -> Result<Value> {
             };
             for record in &page {
                 after = Some(record.runtime_home.clone());
+                if record.state == agent_run_store::runtime_storage::LayoutState::Maintaining {
+                    continue;
+                }
                 let path = PathBuf::from(&record.runtime_home);
                 if fs::Dir::open(&path).is_err() {
                     continue;
@@ -614,9 +617,17 @@ pub fn recover(home: &Path) -> Result<Value> {
         }
     }
     let mut outcomes = Vec::new();
-    for record in store.pending_runtime_storage_layouts(RECOVER_ROWS)? {
+    let mut pending = store.maintaining_runtime_homes(RECOVER_ROWS as u32)?;
+    pending.extend(store.pending_runtime_storage_layouts(RECOVER_ROWS)?);
+    for record in pending {
         let path = PathBuf::from(&record.runtime_home);
-        let result = match runtime_storage::recover(store, home, &path) {
+        let recovered =
+            if record.state == agent_run_store::runtime_storage::LayoutState::Maintaining {
+                runtime_storage::recover_eviction(store, home, &record)
+            } else {
+                runtime_storage::recover(store, home, &path)
+            };
+        let result = match recovered {
             Ok(()) => json!({"runtime_home": record.runtime_home, "recovered": true}),
             Err(error) => json!({
                 "runtime_home": record.runtime_home,

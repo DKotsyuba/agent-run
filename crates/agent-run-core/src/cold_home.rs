@@ -4,11 +4,10 @@ use crate::{Error, Result, fs, native_tree_cache, runtime_storage::LayoutBackend
 use agent_run_domain::error::invalid;
 use agent_run_store::{
     ops::MaintainRuntimeHome,
-    runtime_storage::{ColdHome, LayoutState},
+    runtime_storage::{ColdHome, LayoutState, RuntimeStorageLayoutRecord},
 };
 use std::{
     collections::BTreeMap,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -16,6 +15,7 @@ use std::{
 
 const HOMES_PER_PASS: u32 = 16;
 const STAGE_PREFIX: &str = ".agent-run-evict-";
+static CURSORS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
 
 /// Returns an entry without following links and distinguishes absence from refusal.
 fn optional_entry(dir: &fs::Dir, path: &Path) -> Result<Option<fs::Entry>> {
@@ -81,15 +81,17 @@ fn walk(
                     dir.discard_directory(path)?;
                 }
             }
-            _ => {
-                require_entry(entry, owner, fs::EntryType::File)?;
+            fs::EntryType::File | fs::EntryType::Symlink => {
+                require_entry(entry, owner, entry.kind)?;
                 if let Some(bytes) = drained.as_deref_mut() {
-                    let metadata = dir.open_file(path)?.metadata()?;
                     dir.discard(path)?;
-                    if metadata.nlink() == 1 {
-                        *bytes += metadata.len();
+                    if entry.kind == fs::EntryType::File && entry.links == 1 {
+                        *bytes += entry.size;
                     }
                 }
+            }
+            fs::EntryType::Special => {
+                return Err(invalid("unexpected special entry in cold cache"));
             }
         }
     }
@@ -175,7 +177,7 @@ fn plan(
     harness: &str,
     protected: &[&Path],
     deadline: Instant,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<(PathBuf, fs::Entry)>> {
     let mut planned = Vec::new();
     for (relative, kind) in roots(home, owner, harness, deadline)? {
         check_deadline(deadline)?;
@@ -199,8 +201,10 @@ fn plan(
         if kind == fs::EntryType::Directory {
             let child = directory(home, &relative, owner)?;
             if relative == Path::new(".tmp/plugins")
-                && optional_entry(&child, Path::new(".git"))?.is_none()
-                && optional_entry(&child, Path::new("plugins"))?.is_none()
+                && !optional_entry(&child, Path::new(".git"))?
+                    .is_some_and(|entry| entry.kind == fs::EntryType::Directory)
+                && !optional_entry(&child, Path::new("plugins"))?
+                    .is_some_and(|entry| entry.kind == fs::EntryType::Directory)
             {
                 return Err(invalid(
                     "curated plugin cache has no Git or HTTP working tree",
@@ -208,7 +212,7 @@ fn plan(
             }
             walk(&child, owner, deadline, 0, None)?;
         }
-        planned.push(relative);
+        planned.push((relative, entry));
     }
     Ok(planned)
 }
@@ -276,7 +280,95 @@ struct Pass<'a> {
     bytes: u64,
 }
 
-/// Qualifies one frozen home, rolls an interrupted switch forward, and drains its stage.
+/// Releases only the recorded fence. Its stage stays associated with the committed token.
+async fn release(store: &mut impl LayoutBackend, runtime_home: &str, token: &str) -> Result<()> {
+    if !store
+        .maintain(MaintainRuntimeHome {
+            runtime_home: runtime_home.to_owned(),
+            token: token.to_owned(),
+            finish_token: Some(token.to_owned()),
+            anchor_json: None,
+        })
+        .await?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+/// Releases a crashed fence before inspecting the path. Only an owned, cold home
+/// can have its proven stage drained, so missing or replaced homes remain untouched.
+pub(crate) async fn recover(
+    store: &mut impl LayoutBackend,
+    app_home: &Path,
+    record: &RuntimeStorageLayoutRecord,
+    deadline: Instant,
+    bytes: &mut u64,
+) -> Result<()> {
+    release(store, &record.runtime_home, &record.operation_token).await?;
+    if !store
+        .reader()
+        .runtime_home_is_cold(&record.runtime_home, crate::domain::now())?
+    {
+        return Ok(());
+    }
+    let Some(stage) = stage_name(&record.operation_token) else {
+        return Err(invalid("invalid cold cache maintenance token"));
+    };
+    let path = Path::new(&record.runtime_home);
+    let (home, owner) = owned_home(path)?;
+    crate::runtime_storage::verify(store.reader(), app_home, path, &record.index_sha256)?;
+    native_tree_cache::refuse_index_overlap(&home, stage.to_str().expect("ASCII stage"))?;
+    drain(&home, &stage, owner, deadline, bytes)
+}
+
+/// Opens a canonical owned home without following any ancestor links.
+fn owned_home(path: &Path) -> Result<(fs::Dir, fs::Entry)> {
+    if path.canonicalize()? != path {
+        return Err(invalid("cold cache home is no longer canonical"));
+    }
+    let home = fs::Dir::open_searchable(path)?;
+    let owner = home.entry(None)?;
+    // SAFETY: geteuid has no preconditions.
+    if owner.uid != unsafe { libc::geteuid() } {
+        return Err(invalid("cold cache home has a foreign owner"));
+    }
+    Ok((home, owner))
+}
+
+/// Moves the deeply checked roots into the stage while the fence is held.
+fn stage_roots(
+    home: &fs::Dir,
+    owner: fs::Entry,
+    stage: &Path,
+    planned: &[(PathBuf, fs::Entry)],
+    deadline: Instant,
+    mut checkpoint: impl FnMut(Step) -> Result<()>,
+) -> Result<()> {
+    native_tree_cache::refuse_index_overlap(home, stage.to_str().expect("ASCII stage"))?;
+    home.create_directory_exclusive(stage, 0o700)?;
+    stage_directory(home, stage, owner, deadline)?;
+    checkpoint(Step::BeforeRename)?;
+    for (root, checked) in planned {
+        check_deadline(deadline)?;
+        if home.entry(Some(root))? != *checked {
+            return Err(Error::ExecutionChanged);
+        }
+        let destination = stage.join(fs::sha256(root.as_os_str().as_encoded_bytes()));
+        if !home.rename_entry_no_replace(root, &destination)? {
+            return Err(invalid("cold cache stage already contains this root"));
+        }
+        if root == Path::new(".tmp/plugins") {
+            checkpoint(Step::AfterCloneRename)?;
+        } else if root == Path::new(".tmp/plugins.sha") {
+            checkpoint(Step::AfterShaRemoval)?;
+        }
+    }
+    home.sync()?;
+    checkpoint(Step::BeforeCommit)
+}
+
+/// Qualifies a frozen home, fences new admission while moving its caches, and drains its stage.
 async fn evict(
     store: &mut impl LayoutBackend,
     app_home: &Path,
@@ -285,99 +377,33 @@ async fn evict(
     mut checkpoint: impl FnMut(Step) -> Result<()>,
 ) -> Result<bool> {
     let path = Path::new(&candidate.runtime_home);
-    if path.canonicalize()? != path {
+    if !path
+        .parent()
+        .is_some_and(|parent| pass.allowed.iter().any(|root| root == parent))
+        || !store
+            .reader()
+            .runtime_home_is_cold(&candidate.runtime_home, crate::domain::now())?
+    {
         return Ok(false);
     }
-    let home = fs::Dir::open_searchable(path)?;
-    let owner = home.entry(None)?;
-    // SAFETY: geteuid has no preconditions.
-    if owner.uid != unsafe { libc::geteuid() } {
-        return Ok(false);
-    }
+    let (home, owner) = owned_home(path)?;
     let existing = store
         .reader()
         .runtime_storage_layout(&candidate.runtime_home)?;
     if existing
         .as_ref()
-        .is_some_and(|record| record.state == LayoutState::Prepared)
+        .is_some_and(|record| record.state != LayoutState::Committed)
     {
         return Ok(false);
     }
-    let resuming = existing
-        .as_ref()
-        .is_some_and(|record| record.state == LayoutState::Maintaining);
-    if !resuming
-        && let Some(stage) = existing
-            .as_ref()
-            .and_then(|record| stage_name(&record.operation_token))
-        && optional_entry(&home, &stage)?.is_some()
-    {
-        native_tree_cache::refuse_index_overlap(&home, stage.to_str().expect("ASCII stage"))?;
-        drain(&home, &stage, owner, pass.deadline, &mut pass.bytes)?;
-    }
-    if !resuming
-        && (!candidate.cold
-            || !path
-                .parent()
-                .is_some_and(|parent| pass.allowed.iter().any(|root| root == parent)))
-    {
-        return Ok(false);
-    }
-    if !resuming
-        && plan(
-            &home,
-            path,
-            owner,
-            &candidate.harness,
-            pass.protected,
-            pass.deadline,
-        )?
-        .is_empty()
-    {
-        return Ok(false);
-    }
-    let anchor = if existing.is_some() {
-        crate::runtime_storage::verify(store.reader(), app_home, path, &candidate.index_sha256)?;
-        None
-    } else {
-        let layout = crate::runtime_storage::verified_anchor(path, &candidate.index_sha256)?;
-        Some(String::from_utf8(layout.canonical_bytes()?).expect("JSON is UTF-8"))
-    };
-    let token = if resuming {
-        existing
-            .as_ref()
-            .expect("maintenance row exists")
-            .operation_token
-            .clone()
-    } else {
-        if existing
-            .as_ref()
-            .is_some_and(|record| stage_name(&record.operation_token).is_none())
-        {
-            // A committed relocation can still own backups under its original token.
+    // Old staging and relocation backups are eligible only in the proven-cold branch.
+    if let Some(record) = &existing {
+        if let Some(stage) = stage_name(&record.operation_token) {
+            native_tree_cache::refuse_index_overlap(&home, stage.to_str().expect("ASCII stage"))?;
+            drain(&home, &stage, owner, pass.deadline, &mut pass.bytes)?;
+        } else {
             crate::runtime_storage::recover_on(store, app_home, path).await?;
         }
-        check_deadline(pass.deadline)?;
-        let token = format!("ev_{}", uuid::Uuid::new_v4().simple());
-        if !store
-            .maintain(MaintainRuntimeHome {
-                runtime_home: candidate.runtime_home.clone(),
-                token: token.clone(),
-                finish_token: None,
-                anchor_json: anchor,
-            })
-            .await?
-        {
-            return Ok(false);
-        }
-        token
-    };
-    let stage =
-        stage_name(&token).ok_or_else(|| invalid("invalid cold cache maintenance token"))?;
-    native_tree_cache::refuse_index_overlap(&home, stage.to_str().expect("ASCII stage"))?;
-    let current = fs::Dir::open_searchable(path)?.entry(None)?;
-    if (current.device, current.inode) != (owner.device, owner.inode) {
-        return Err(Error::ExecutionChanged);
     }
     let planned = plan(
         &home,
@@ -387,41 +413,85 @@ async fn evict(
         pass.protected,
         pass.deadline,
     )?;
-    if !planned.is_empty() {
-        if optional_entry(&home, &stage)?.is_none() {
-            home.create_directory_exclusive(&stage, 0o700)?;
-        }
-        stage_directory(&home, &stage, owner, pass.deadline)?;
-        checkpoint(Step::BeforeRename)?;
-        for root in planned {
-            check_deadline(pass.deadline)?;
-            let destination = stage.join(fs::sha256(root.as_os_str().as_encoded_bytes()));
-            if !home.rename_entry_no_replace(&root, &destination)? {
-                return Err(invalid("cold cache stage already contains this root"));
-            }
-            if root == Path::new(".tmp/plugins") {
-                checkpoint(Step::AfterCloneRename)?;
-            } else if root == Path::new(".tmp/plugins.sha") {
-                checkpoint(Step::AfterShaRemoval)?;
-            }
-        }
+    if planned.is_empty() {
+        return Ok(false);
     }
-    home.sync()?;
-    checkpoint(Step::BeforeCommit)?;
-    if !store
+    let anchor = if existing.is_some() {
+        crate::runtime_storage::verify(store.reader(), app_home, path, &candidate.index_sha256)?;
+        None
+    } else {
+        let layout = crate::runtime_storage::verified_anchor(path, &candidate.index_sha256)?;
+        Some(String::from_utf8(layout.canonical_bytes()?).expect("JSON is UTF-8"))
+    };
+    check_deadline(pass.deadline)?;
+    let token = format!("ev_{}", uuid::Uuid::new_v4().simple());
+    let stage = stage_name(&token).expect("generated eviction token");
+    let acquired = store
         .maintain(MaintainRuntimeHome {
             runtime_home: candidate.runtime_home.clone(),
             token: token.clone(),
-            finish_token: Some(token),
-            anchor_json: None,
+            finish_token: None,
+            anchor_json: anchor,
         })
-        .await?
-    {
-        return Err(Error::Conflict);
+        .await;
+    match acquired {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(error) => {
+            // An unknown writer outcome may have committed the fresh token.
+            let _ = release(store, &candidate.runtime_home, &token).await;
+            return Err(error);
+        }
     }
+
+    // Deep validation ran before fencing. Give the ordered moves their own
+    // budget, and attempt the CAS even if a check or syscall fails.
+    let moved = (|| {
+        let current = fs::Dir::open_searchable(path)?.entry(None)?;
+        if (current.device, current.inode) != (owner.device, owner.inode) {
+            return Err(Error::ExecutionChanged);
+        }
+        stage_roots(
+            &home,
+            owner,
+            &stage,
+            &planned,
+            Instant::now() + Duration::from_secs(2),
+            &mut checkpoint,
+        )
+    })();
+    release(store, &candidate.runtime_home, &token).await?;
+    moved?;
     checkpoint(Step::BeforeDrain)?;
     drain(&home, &stage, owner, pass.deadline, &mut pass.bytes)?;
     Ok(true)
+}
+
+/// Logs a bounded digest of the affected home and a closed error class at most
+/// once per home per hour. Paths and error strings may contain sensitive data.
+pub(crate) fn log_failure(home: &str, error: &Error) {
+    static REPORTED: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    let Some(logger) = crate::logging::configured() else {
+        return;
+    };
+    let key = fs::sha256(home.as_bytes());
+    let mut reported = REPORTED
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("cold cache log lock");
+    let now = Instant::now();
+    reported.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
+    if reported.contains_key(&key) || reported.len() >= 1024 {
+        return;
+    }
+    reported.insert(key.clone(), now);
+    logger.log(
+        crate::logging::Level::Warning,
+        &format!(
+            "cold cache eviction failed home_sha256={key} kind={}",
+            error.public().kind
+        ),
+    );
 }
 
 /// Visits at most sixteen frozen homes in each two-second cooperative pass.
@@ -432,7 +502,6 @@ pub(crate) async fn sweep(
     allowed: &[PathBuf],
     protected: &[&Path],
 ) -> Result<(usize, bool)> {
-    static CURSORS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
     let cursors = CURSORS.get_or_init(Mutex::default);
     let after = cursors
         .lock()
@@ -446,26 +515,46 @@ pub(crate) async fn sweep(
         deadline: Instant::now() + Duration::from_secs(2),
         bytes: 0,
     };
-    let candidates = store
-        .reader()
-        .cold_runtime_homes(&after, at, HOMES_PER_PASS)?;
+    let recovering = store.reader().maintaining_runtime_homes(HOMES_PER_PASS)?;
+    let capacity = HOMES_PER_PASS - recovering.len() as u32;
+    let mut more = capacity == 0;
+    for record in recovering {
+        // Release all selected fences before starting new work, even if a prior drain spent the budget.
+        if let Err(error) = recover(store, app_home, &record, pass.deadline, &mut pass.bytes).await
+        {
+            log_failure(&record.runtime_home, &error);
+        }
+    }
+    let candidates = store.reader().cold_runtime_homes(&after, at, capacity)?;
+    let full_page = capacity > 0 && candidates.len() == capacity as usize;
     let mut last = after;
     let mut completed = 0;
-    let mut more = candidates.len() == HOMES_PER_PASS as usize;
+    let mut failed = false;
     for candidate in candidates {
         if Instant::now() >= pass.deadline {
             more = true;
             break;
         }
-        let result = evict(store, app_home, &candidate, &mut pass, |_| Ok(())).await;
-        completed += usize::from(matches!(result, Ok(true)));
-        if result.is_err() && Instant::now() >= pass.deadline {
-            more = true;
+        match evict(store, app_home, &candidate, &mut pass, |_| Ok(())).await {
+            Ok(evicted) => {
+                completed += usize::from(evicted);
+                if !failed {
+                    last = candidate.runtime_home;
+                }
+            }
+            Err(error) => {
+                log_failure(&candidate.runtime_home, &error);
+                failed = true;
+                more |= Instant::now() >= pass.deadline;
+            }
         }
-        last = candidate.runtime_home;
+    }
+    more |= full_page && !failed;
+    if failed {
+        more |= !store.reader().maintaining_runtime_homes(1)?.is_empty();
     }
     let mut cursors = cursors.lock().expect("cold home cursor lock");
-    if more {
+    if more || failed {
         cursors.insert(app_home.to_owned(), last);
     } else {
         cursors.remove(app_home);
@@ -551,8 +640,11 @@ mod tests {
         disk::write(file, bytes).unwrap();
     }
 
-    /// Runs one home to a selected crash boundary or to completion.
-    async fn attempt(fixture: &mut Fixture, crash: Option<Step>) -> Result<(bool, u64)> {
+    /// Runs one home with the supplied checkpoint behavior.
+    async fn attempt(
+        fixture: &mut Fixture,
+        checkpoint: impl FnMut(Step) -> Result<()>,
+    ) -> Result<(bool, u64)> {
         let mut pass = Pass {
             allowed: &fixture.run_roots,
             protected: &[],
@@ -564,13 +656,7 @@ mod tests {
             &fixture.app,
             &fixture.candidate,
             &mut pass,
-            |step| {
-                if Some(step) == crash {
-                    Err(Error::Runtime("injected crash".into()))
-                } else {
-                    Ok(())
-                }
-            },
+            checkpoint,
         )
         .await?;
         Ok((completed, pass.bytes))
@@ -621,10 +707,13 @@ mod tests {
             }
             put(&path, "state_5.sqlite-wal", b"state");
             put(&path, "thread_history_1.sqlite", b"history");
-            assert!(
-                matches!(attempt(&mut fixture, Some(step)).await, Err(Error::Runtime(message)) if message == "injected crash"),
-                "{step:?}"
-            );
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::runtime_storage::ready(attempt(&mut fixture, |current| {
+                    assert_ne!(current, step, "injected abrupt interruption");
+                    Ok(())
+                }))
+            }));
+            assert!(crash.is_err(), "{step:?}");
             let record = fixture
                 .store
                 .runtime_storage_layout(&fixture.candidate.runtime_home)
@@ -652,8 +741,19 @@ mod tests {
             let mut reopened = agent_run_store::fixture::open(&fixture.app).unwrap();
             std::mem::swap(&mut fixture.store, &mut reopened);
             drop(reopened);
-            let (_, bytes) = attempt(&mut fixture, None).await.unwrap();
-            assert!(bytes > 0);
+            if record.state == LayoutState::Maintaining {
+                let mut bytes = 0;
+                recover(
+                    &mut fixture.store,
+                    &fixture.app,
+                    &record,
+                    Instant::now() + Duration::from_secs(10),
+                    &mut bytes,
+                )
+                .await
+                .unwrap();
+            }
+            attempt(&mut fixture, |_| Ok(())).await.unwrap();
             assert!(!stage.exists());
             assert!(caches.iter().all(|cache| !path.join(cache).exists()));
             assert_eq!(
@@ -696,7 +796,7 @@ mod tests {
         put(&path, transcript, b"transcript");
         put(&path, ".bun/install/cache/package", b"package");
         put(&path, ".npmrc", b"config");
-        assert!(attempt(&mut fixture, None).await.unwrap().0);
+        assert!(attempt(&mut fixture, |_| Ok(())).await.unwrap().0);
         assert!(!path.join(cache).exists());
         assert!(!path.join(".bun/install/cache").exists());
         assert_eq!(disk::read(path.join(transcript)).unwrap(), b"transcript");
@@ -762,10 +862,155 @@ mod tests {
         disk::hard_link(path.join("logs_2.sqlite"), path.join("logs_2.sqlite-wal")).unwrap();
         put(&path, "state_5.sqlite", b"history");
         disk::hard_link(path.join("state_5.sqlite"), path.join("models_cache.json")).unwrap();
-        let (evicted, bytes) = attempt(&mut fixture, None).await.unwrap();
+        let (evicted, bytes) = attempt(&mut fixture, |_| Ok(())).await.unwrap();
         assert!(evicted);
         assert_eq!(bytes, 4);
         assert_eq!(disk::read(path.join("state_5.sqlite")).unwrap(), b"history");
+    }
+
+    /// A recoverable error after an ordered rename releases the fence before returning.
+    #[tokio::test]
+    async fn cold_home_deadline_after_rename_releases_fence() {
+        let mut fixture = fixture("codex", false);
+        let path = PathBuf::from(&fixture.candidate.runtime_home);
+        put(&path, ".tmp/plugins/.git/HEAD", b"fixture");
+        put(&path, ".tmp/plugins.sha", b"fixture");
+        let failure = attempt(&mut fixture, |step| {
+            if step == Step::AfterCloneRename {
+                check_deadline(Instant::now())?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(failure.to_string().contains("reached its deadline"));
+        let row = fixture
+            .store
+            .runtime_storage_layout(&fixture.candidate.runtime_home)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, LayoutState::Committed);
+        assert!(
+            path.join(stage_name(&row.operation_token).unwrap())
+                .is_dir()
+        );
+        assert!(!path.join(".tmp/plugins").exists());
+        assert!(path.join(".tmp/plugins.sha").exists());
+        agent_run_store::runtime_storage::check_maintenance_fence(&fixture.store.conn, &path)
+            .unwrap();
+        assert!(attempt(&mut fixture, |_| Ok(())).await.unwrap().0);
+        assert!(!path.join(".tmp/plugins.sha").exists());
+    }
+
+    /// Recovery considers the registry before the cursor, even for a missing home.
+    #[tokio::test]
+    async fn cold_home_sweep_releases_missing_fence_behind_cursor() {
+        let mut fixture = fixture("codex", false);
+        let path = PathBuf::from(&fixture.candidate.runtime_home);
+        put(&path, "logs_2.sqlite", b"fixture");
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::runtime_storage::ready(attempt(&mut fixture, |_| {
+                panic!("injected interruption")
+            }))
+        }));
+        assert!(crash.is_err());
+        let relocated = path.with_file_name("relocated");
+        disk::rename(&path, &relocated).unwrap();
+        CURSORS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(fixture.app.clone(), "zz".into());
+        sweep(
+            &mut fixture.store,
+            &fixture.app,
+            now(),
+            &fixture.run_roots,
+            &[],
+        )
+        .await
+        .unwrap();
+        let row = fixture
+            .store
+            .runtime_storage_layout(&fixture.candidate.runtime_home)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, LayoutState::Committed);
+        assert!(relocated.join("logs_2.sqlite").exists());
+    }
+
+    /// Relocation recovery and idempotent install accept a cache anchor's eviction token.
+    #[tokio::test]
+    async fn cold_home_eviction_token_does_not_name_relocation_backups() {
+        let mut fixture = fixture("codex", false);
+        let path = PathBuf::from(&fixture.candidate.runtime_home);
+        put(&path, "logs_2.sqlite", b"cache");
+        attempt(&mut fixture, |_| Ok(())).await.unwrap();
+        let row = fixture
+            .store
+            .runtime_storage_layout(&fixture.candidate.runtime_home)
+            .unwrap()
+            .unwrap();
+        crate::runtime_storage::recover_on(&mut fixture.store, &fixture.app, &path)
+            .await
+            .unwrap();
+        crate::runtime_storage::install_on(&mut fixture.store, &fixture.app, row.layout(), None)
+            .await
+            .unwrap();
+    }
+
+    /// Drain uses no-follow stat for unreadable files and unlinks nested symlinks only.
+    #[tokio::test]
+    async fn cold_home_drains_unreadable_files_and_unlinks_nested_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = fixture("codex", false);
+        let path = PathBuf::from(&fixture.candidate.runtime_home);
+        let outside = fixture.app.join("outside");
+        disk::write(&outside, "retain").unwrap();
+        for (file, mode) in [("no-access", 0), ("write-only", 0o200)] {
+            let relative = format!(".npm/_npx/{file}");
+            put(&path, &relative, b"abc");
+            disk::set_permissions(path.join(relative), disk::Permissions::from_mode(mode)).unwrap();
+        }
+        symlink(&outside, path.join(".npm/_npx/link")).unwrap();
+        let (evicted, bytes) = attempt(&mut fixture, |_| Ok(())).await.unwrap();
+        assert!(evicted);
+        assert_eq!(bytes, 6);
+        assert!(!path.join(".npm/_npx").exists());
+        assert_eq!(disk::read_to_string(outside).unwrap(), "retain");
+    }
+
+    /// A stale cold candidate cannot drain a committed stage when a holder is now lost.
+    #[tokio::test]
+    async fn cold_home_stale_stage_waits_for_cold_holder_proof() {
+        let mut fixture = fixture("codex", false);
+        let path = PathBuf::from(&fixture.candidate.runtime_home);
+        put(&path, "logs_2.sqlite", b"cache");
+        assert!(
+            attempt(&mut fixture, |step| {
+                if step == Step::BeforeDrain {
+                    return Err(invalid("drain interrupted"));
+                }
+                Ok(())
+            })
+            .await
+            .is_err()
+        );
+        let row = fixture
+            .store
+            .runtime_storage_layout(&fixture.candidate.runtime_home)
+            .unwrap()
+            .unwrap();
+        let stage = path.join(stage_name(&row.operation_token).unwrap());
+        for status in ["running", "lost"] {
+            fixture
+                .store
+                .conn
+                .execute("UPDATE agents SET status=?1", [status])
+                .unwrap();
+            assert!(!attempt(&mut fixture, |_| Ok(())).await.unwrap().0);
+            assert!(stage.exists());
+        }
     }
 
     /// A preflight refusal leaves every candidate untouched and never creates a fence.
@@ -800,7 +1045,10 @@ mod tests {
                 "malformed index" => put(&path, ".agent-run-snapshots.json", b"malformed"),
                 _ => {}
             }
-            assert!(attempt(&mut fixture, None).await.is_err(), "{unsafe_kind}");
+            assert!(
+                attempt(&mut fixture, |_| Ok(())).await.is_err(),
+                "{unsafe_kind}"
+            );
             assert!(path.join("logs_2.sqlite").exists(), "{unsafe_kind}");
             assert!(
                 fixture

@@ -964,6 +964,24 @@ async fn recover_prepared<B: LayoutBackend>(
     switch_home(store, app_home, record, &revision, None).await
 }
 
+/// Releases an interrupted cache fence under the caller's offline broker lock.
+pub fn recover_eviction(
+    store: &mut state::Store<'_>,
+    app_home: &Path,
+    record: &state::runtime_storage::RuntimeStorageLayoutRecord,
+) -> Result<()> {
+    if record.state != state::runtime_storage::LayoutState::Maintaining {
+        return Err(Error::Conflict);
+    }
+    ready(crate::cold_home::recover(
+        store,
+        app_home,
+        record,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        &mut 0,
+    ))
+}
+
 /// Removes the operation backup for every root of one record, but only after
 /// proving each staged tree still holds the exact replaced assets; an unknown
 /// or changed backup is left in place with an explicit failure.
@@ -978,6 +996,9 @@ fn discard_backups(
     refs: &BTreeMap<String, SharedTreeRef>,
     token: &str,
 ) -> Result<()> {
+    if !token.starts_with("rt_") {
+        return Ok(());
+    }
     let base = backup_base(token)?;
     let home = fs::Dir::open(home_path)?;
     match home.entry_type(Path::new(&base)) {

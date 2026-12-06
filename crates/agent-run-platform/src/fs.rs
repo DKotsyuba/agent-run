@@ -206,6 +206,10 @@ pub struct Entry {
     pub device: u64,
     /// Inode half of the entry's inode identity.
     pub inode: u64,
+    /// Logical size in bytes from the same no-follow stat.
+    pub size: u64,
+    /// Number of links to the inode from the same no-follow stat.
+    pub links: u64,
     /// Last modified time in Unix seconds, including available subseconds.
     pub modified: f64,
     /// Permission bits (`st_mode & 0o7777`) of the entry, without following it.
@@ -231,6 +235,11 @@ fn entry_of(status: &libc::stat) -> Entry {
         #[cfg(not(target_os = "macos"))]
         device: status.st_dev,
         inode: status.st_ino,
+        size: u64::try_from(status.st_size).unwrap_or_default(),
+        #[cfg(target_os = "macos")]
+        links: u64::from(status.st_nlink),
+        #[cfg(not(target_os = "macos"))]
+        links: status.st_nlink,
         socket: kind == libc::S_IFSOCK,
         modified: status.st_mtime as f64 + status.st_mtime_nsec as f64 / 1e9,
         #[cfg(target_os = "macos")]

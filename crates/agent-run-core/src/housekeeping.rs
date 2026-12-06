@@ -491,7 +491,10 @@ async fn sweep_inner<B: crate::runtime_storage::LayoutBackend>(
     let (evicted, eviction_backlog) =
         crate::cold_home::sweep(store, home, now, &eviction_roots, &protected)
             .await
-            .unwrap_or((0, false));
+            .unwrap_or_else(|error| {
+                crate::cold_home::log_failure(&home.to_string_lossy(), &error);
+                (0, false)
+            });
     pass.removed += evicted;
     for base in harness_homes {
         if let Ok(dir) = fs::Dir::open_searchable(&base) {

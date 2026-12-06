@@ -692,6 +692,13 @@ binary. Use a fresh worktree without a local Codex feature override.
   terminal execution predates their completed eviction. Filesystem free space
   still comes from the filesystem. The housekeeping diagnostic counts logical
   bytes by inode when the last link is removed.
+- An anchor created by eviction preserves the original private layout, including any
+  managed roots still stored privately. It does not relocate those roots. Offline
+  compaction may consolidate native caches, but converting an anchored home's private
+  managed layout needs a separate layout replacement operation.
+- Housekeeping releases interrupted fences before scanning new homes. Offline
+  `storage recover` can also release a fence and drain its proven stage. A missing,
+  aliased, or unverified home is reported without touching its files.
 - Effect: any legacy or plugin-enabled Codex home still retained shrinks from
   ~220 MB to ~8–15 MB a few hours after it turns cold, bounded to 16 homes per
   pass. If release B lands while legacy homes still exist, that is up to
