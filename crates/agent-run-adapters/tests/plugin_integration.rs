@@ -629,6 +629,19 @@ fn codex_config_lists_both_declared_mcp_servers() {
         Some("COMPILER_TOKEN")
     );
     assert_eq!(document["features"]["remote_plugin"].as_bool(), Some(false));
+    assert!(document["features"].get("plugins").is_none());
+    assert!(document["features"].get("apps").is_none());
+    assert!(!agent_run_adapters::codex::expects_plugin_free_config(&home).unwrap());
+    let marketplace: Value = serde_json::from_slice(
+        &std::fs::read(home.join(".agents/plugins/marketplace.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marketplace["name"], "personal");
+    assert_eq!(marketplace["plugins"][0]["name"], "demo-plugin");
+    assert_eq!(
+        marketplace["plugins"][0]["source"]["path"],
+        "./plugins/cache/personal/demo-plugin/1.0.0"
+    );
     assert_eq!(
         document["plugins"]["demo-plugin@personal"]["enabled"].as_bool(),
         Some(true)
