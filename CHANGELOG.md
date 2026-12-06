@@ -4,6 +4,12 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.38.5
+
+### Added
+
+- Storage: online eviction of rebuildable caches from cold run homes (6 h after the run ends, no live holder). A per-home maintenance fence (migration 048) keeps resume safe; resume waits up to 10 s and then gets a typed refusal. Native history, transcripts and answers are never evicted. `storage status` reports maintaining and evicted homes; offline `storage recover` releases stuck maintenance.
+
 ## 0.38.4
 
 ### Fixed
