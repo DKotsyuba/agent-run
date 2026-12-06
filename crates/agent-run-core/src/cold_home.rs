@@ -15,7 +15,16 @@ use std::{
 
 const HOMES_PER_PASS: u32 = 16;
 const STAGE_PREFIX: &str = ".agent-run-evict-";
-static CURSORS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
+const DEADLINE_ERROR: &str = "cold cache pass reached its deadline";
+
+/// One scan position and the home currently eligible for a quick deadline retry.
+#[derive(Clone, Default)]
+struct ScanPosition {
+    after: String,
+    deadline_home: Option<String>,
+}
+
+static CURSORS: OnceLock<Mutex<BTreeMap<PathBuf, ScanPosition>>> = OnceLock::new();
 
 /// Returns an entry without following links and distinguishes absence from refusal.
 fn optional_entry(dir: &fs::Dir, path: &Path) -> Result<Option<fs::Entry>> {
@@ -47,7 +56,7 @@ fn directory(dir: &fs::Dir, path: &Path, owner: fs::Entry) -> Result<fs::Dir> {
 /// Checks the work budget between filesystem operations.
 fn check_deadline(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
-        return Err(invalid("cold cache pass reached its deadline"));
+        return Err(invalid(DEADLINE_ERROR));
     }
     Ok(())
 }
@@ -502,8 +511,20 @@ pub(crate) async fn sweep(
     allowed: &[PathBuf],
     protected: &[&Path],
 ) -> Result<(usize, bool)> {
+    sweep_with_checkpoint(store, app_home, at, allowed, protected, |_, _| Ok(())).await
+}
+
+/// Runs a pass with an injectable checkpoint, retaining progress between passes.
+async fn sweep_with_checkpoint(
+    store: &mut impl LayoutBackend,
+    app_home: &Path,
+    at: f64,
+    allowed: &[PathBuf],
+    protected: &[&Path],
+    mut checkpoint: impl FnMut(&str, Step) -> Result<()>,
+) -> Result<(usize, bool)> {
     let cursors = CURSORS.get_or_init(Mutex::default);
-    let after = cursors
+    let mut position = cursors
         .lock()
         .expect("cold home cursor lock")
         .get(app_home)
@@ -523,11 +544,13 @@ pub(crate) async fn sweep(
         if let Err(error) = recover(store, app_home, &record, pass.deadline, &mut pass.bytes).await
         {
             log_failure(&record.runtime_home, &error);
+            more = true;
         }
     }
-    let candidates = store.reader().cold_runtime_homes(&after, at, capacity)?;
+    let candidates = store
+        .reader()
+        .cold_runtime_homes(&position.after, at, capacity)?;
     let full_page = capacity > 0 && candidates.len() == capacity as usize;
-    let mut last = after;
     let mut completed = 0;
     let mut failed = false;
     for candidate in candidates {
@@ -535,27 +558,37 @@ pub(crate) async fn sweep(
             more = true;
             break;
         }
-        match evict(store, app_home, &candidate, &mut pass, |_| Ok(())).await {
-            Ok(evicted) => {
-                completed += usize::from(evicted);
-                if !failed {
-                    last = candidate.runtime_home;
+        let home = &candidate.runtime_home;
+        match evict(store, app_home, &candidate, &mut pass, |step| {
+            checkpoint(home, step)
+        })
+        .await
+        {
+            Ok(evicted) => completed += usize::from(evicted),
+            Err(error) => {
+                log_failure(home, &error);
+                failed = true;
+                let deadline = matches!(&error, Error::Validation(message) if message == DEADLINE_ERROR)
+                    || Instant::now() >= pass.deadline;
+                if deadline && position.deadline_home.as_ref() != Some(home) {
+                    // Hold the cursor for one quick retry. A second deadline on
+                    // this home advances the scan and defers it to the next wrap.
+                    position.deadline_home = Some(home.clone());
+                    more = true;
+                    break;
                 }
             }
-            Err(error) => {
-                log_failure(&candidate.runtime_home, &error);
-                failed = true;
-                more |= Instant::now() >= pass.deadline;
-            }
         }
+        position.after = candidate.runtime_home;
+        position.deadline_home = None;
     }
-    more |= full_page && !failed;
+    more |= full_page;
     if failed {
         more |= !store.reader().maintaining_runtime_homes(1)?.is_empty();
     }
     let mut cursors = cursors.lock().expect("cold home cursor lock");
-    if more || failed {
-        cursors.insert(app_home.to_owned(), last);
+    if more {
+        cursors.insert(app_home.to_owned(), position);
     } else {
         cursors.remove(app_home);
     }
@@ -803,9 +836,9 @@ mod tests {
         assert_eq!(disk::read(path.join(".npmrc")).unwrap(), b"config");
     }
 
-    /// The normal housekeeping entrypoint advances through more than one bounded page.
+    /// The normal housekeeping entrypoint advances past a permanent refusal through more than one bounded page.
     #[tokio::test]
-    async fn cold_home_housekeeping_caps_and_advances_each_pass() {
+    async fn cold_home_housekeeping_pages_past_permanent_failure() {
         let mut fixture = fixture("codex", false);
         let runs = &fixture.run_roots[0];
         let configuration = format!(
@@ -814,7 +847,7 @@ mod tests {
         );
         disk::write(fixture.app.join("config.toml"), configuration).unwrap();
         let finished = now() - 7.0 * 3600.0;
-        for index in 0..17 {
+        for index in 0..18 {
             let path = runs.join(format!("cold-{index:02}"));
             put(&path, "logs_2.sqlite", b"fixture");
             let digest = agent_run_platform::snapshot_tree::finalize_runtime_snapshots(
@@ -833,8 +866,10 @@ mod tests {
                 rusqlite::params![AgentId::new().to_string(), finished, identity.to_string()],
             ).unwrap();
         }
+        let refused = runs.join("cold-00");
+        put(&refused, ".agent-run-snapshots.json", b"malformed");
         let remaining = || {
-            (0..17)
+            (1..18)
                 .filter(|index| runs.join(format!("cold-{index:02}/logs_2.sqlite")).exists())
                 .count()
         };
@@ -851,6 +886,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(remaining(), 0);
+        assert!(refused.join("logs_2.sqlite").exists());
     }
 
     /// Discarding two cache names for one inode counts the bytes just once.
@@ -866,6 +902,34 @@ mod tests {
         assert!(evicted);
         assert_eq!(bytes, 4);
         assert_eq!(disk::read(path.join("state_5.sqlite")).unwrap(), b"history");
+    }
+
+    /// Repeated deadline errors request only one quick retry before the scan wraps.
+    #[tokio::test]
+    async fn cold_home_repeated_deadline_stops_requesting_fast_passes() {
+        let mut fixture = fixture("codex", false);
+        let path = PathBuf::from(&fixture.candidate.runtime_home);
+        put(&path, "logs_2.sqlite", b"fixture");
+        let mut attempts = 0;
+        for expected_more in [true, false] {
+            let result = sweep_with_checkpoint(
+                &mut fixture.store,
+                &fixture.app,
+                now(),
+                &fixture.run_roots,
+                &[],
+                |_, step| {
+                    assert_eq!(step, Step::BeforeRename);
+                    attempts += 1;
+                    check_deadline(Instant::now())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, (0, expected_more));
+        }
+        assert_eq!(attempts, 2);
+        assert!(path.join("logs_2.sqlite").exists());
     }
 
     /// A recoverable error after an ordered rename releases the fence before returning.
@@ -916,12 +980,14 @@ mod tests {
         assert!(crash.is_err());
         let relocated = path.with_file_name("relocated");
         disk::rename(&path, &relocated).unwrap();
-        CURSORS
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap()
-            .insert(fixture.app.clone(), "zz".into());
-        sweep(
+        CURSORS.get_or_init(Mutex::default).lock().unwrap().insert(
+            fixture.app.clone(),
+            ScanPosition {
+                after: "zz".into(),
+                deadline_home: None,
+            },
+        );
+        let (_, more) = sweep(
             &mut fixture.store,
             &fixture.app,
             now(),
@@ -930,6 +996,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(more, "recovery errors request a fast follow-up");
         let row = fixture
             .store
             .runtime_storage_layout(&fixture.candidate.runtime_home)

@@ -431,10 +431,11 @@ example ≤16 homes and ≤2 s per pass) and never sits on a terminal path.
    before refusing with `continuation_unavailable`. Eviction is unlink-only
    and completes well inside that. The collector treats `maintaining` like
    `prepared` (it pins and never ages out).
-3. Re-check eligibility with the existing `native_tree_cache` rules: no
-   overlap with the frozen index (a malformed index refuses), exact shapes
-   only, marker validation for remote parents, no symlinked or foreign
-   entries.
+3. Check each cache tree before acquiring the fence, then recheck the
+   home and root identities before moving them. Require exact cache shapes,
+   valid remote markers, and no overlap with the frozen index. Refuse malformed
+   indexes, foreign entries, and symlinked cache roots or ancestors. Nested
+   symlinks are unlinked from the staged cache without following their targets.
 4. For each cache path, **atomically rename** it into
    `<home>/.agent-run-evict-<token>/` (one `renameat` per root), then remove
    cache files such as `.tmp/plugins.sha` and `logs_2.sqlite-*`.
@@ -443,11 +444,13 @@ example ≤16 homes and ≤2 s per pass) and never sits on a terminal path.
      and re-clones (git path) or finds no dir and re-downloads (HTTP path).
      Both `startup_sync` checks require the repo dir to exist [source], so no
      intermediate state can make Codex trust a half-deleted clone.
-5. Compare-and-swap the row back to `committed` with the same layout bytes.
-   Then delete the evict dir with the same no-flush drain that
-   `native_tree_cache` uses for proven discards. A crash leaves only
-   `.agent-run-evict-*`, which the next pass removes (exact name shape,
-   owned, inside a registered home).
+5. Compare-and-swap the row back to `committed` with the same layout bytes,
+   including after an error partway through the ordered moves. Each cache
+   root is moved atomically and can rebuild independently. The curated clone
+   moves before its SHA sidecar, so a leftover SHA never makes a missing clone
+   usable. Drain the owned stage without per-entry flushes. After an abrupt
+   stop, housekeeping or offline recovery can release the outstanding fence
+   and drain its proven stage in a cold home.
 6. Count reclaimed bytes as unique-inode bytes (the existing `storage status`
    rule).
 
@@ -710,9 +713,11 @@ binary. Use a fresh worktree without a local Codex feature override.
     resume. Codex recreates them and the turn succeeds.
   - T6: the GLM plugin-directory cache is rebuilt after eviction.
   - T7: fault injection at every step (before rename, after rename, after
-    unlink of `plugins.sha`, before commit, before drain). Recovery is
-    roll-forward. A resume racing each window either waits and succeeds or
-    gets the typed refusal after 10 s; it never sees a half-evicted home.
+    removal of `plugins.sha`, before commit, before drain). An abrupt stop
+    leaves a fence that recovery releases. A recoverable error releases it
+    immediately, even when only some roots moved. A racing resume waits for
+    release or gets the typed refusal after 10 s. It can see either state of
+    each rebuildable root, with the frozen index and history intact.
   - T8: eviction refuses an index overlap, a symlinked cache path, a foreign
     owner, a missing or invalid remote marker, or a protected or `lost`
     holder. `storage status` never reports logical savings as free space.
