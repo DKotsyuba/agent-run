@@ -2077,3 +2077,63 @@ fn v44_cooldown_migration_preserves_binding_and_starts_with_empty_audit() {
         0
     );
 }
+
+/// Schema 48 preserves every v47 registry field and permits a maintenance fence.
+#[test]
+fn migration_048_preserves_runtime_layout_and_allows_maintenance() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("state.db");
+    let conn = build_fixture(&path, 47);
+    let digest = "a".repeat(64);
+    conn.execute(
+        "INSERT INTO runtime_storage_layouts VALUES('/runtime/fixture',?1,'{}',?1,'prepared',
+         'rt_0123456789abcdef','agt_fixture',17.0)",
+        [&digest],
+    )
+    .unwrap();
+    assert!(
+        conn.execute("UPDATE runtime_storage_layouts SET state='maintaining'", [])
+            .is_err()
+    );
+    drop(conn);
+    assert_eq!(migrations::migrate(&path).unwrap(), 48);
+    let conn = Connection::open(path).unwrap();
+    let fields = conn
+        .query_row(
+            "SELECT runtime_home,index_sha256,layout_json,layout_sha256,state,
+         operation_token,owner_agent_id,updated_at FROM runtime_storage_layouts",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, f64>(7)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fields,
+        (
+            "/runtime/fixture".into(),
+            digest.clone(),
+            "{}".into(),
+            digest,
+            "prepared".into(),
+            "rt_0123456789abcdef".into(),
+            "agt_fixture".into(),
+            17.0
+        )
+    );
+    assert_eq!(
+        conn.execute("UPDATE runtime_storage_layouts SET state='maintaining'", [])
+            .unwrap(),
+        1
+    );
+    assert_eq!(schema_objects(&conn), fresh_schema_objects());
+}

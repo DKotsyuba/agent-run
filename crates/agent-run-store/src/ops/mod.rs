@@ -251,6 +251,7 @@ inventory! {
     137 StoreTaskRecords "store_task_records" L B n;
     138 RecordTaskExports "record_task_exports" L B n;
     139 ResetTaskExports "reset_task_exports" L N n;
+    140 MaintainRuntimeHome "maintain_runtime_home" L B n;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -396,6 +397,7 @@ op! {
     PrepareRuntimeLayout => LayoutReceipt;
     CommitRuntimeLayout => LayoutReceipt;
     RemoveRuntimeLayout => bool;
+    MaintainRuntimeHome => bool;
     CaptureIncident => bool;
 }
 
@@ -568,6 +570,7 @@ op_enum! {
         PruneIncidentLedger,
         PruneReceipts,
         RemoveRuntimeLayout,
+        MaintainRuntimeHome,
         CaptureIncident,
     }
 }

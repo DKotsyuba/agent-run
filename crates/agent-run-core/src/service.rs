@@ -69,6 +69,31 @@ pub struct LaunchIdentity {
     pub snapshot_sha256: Option<String>,
 }
 
+/// Recognizes the broker's exact maintenance refusal, leaving other refusals immediate.
+fn maintenance_refusal(error: &Error) -> bool {
+    match error {
+        Error::Unsupported(message) => {
+            message == agent_run_store::runtime_storage::MAINTENANCE_REFUSAL
+        }
+        Error::Persistence { source, .. } => maintenance_refusal(source),
+        _ => false,
+    }
+}
+
+/// Yields between admission attempts without holding the writer or a read transaction.
+async fn pause_for_maintenance(deadline: &mut Option<tokio::time::Instant>) -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let deadline = *deadline.get_or_insert(now + Duration::from_secs(10));
+    let next = (now + Duration::from_millis(100)).min(deadline);
+    tokio::time::sleep_until(next).await;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Unsupported(
+            agent_run_store::runtime_storage::MAINTENANCE_REFUSAL.into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Durable v2 admission authority; account credentials stay on the attempt.
 ///
 /// The zero asset digest and absent runtime home mark preparation before the
@@ -1611,21 +1636,31 @@ impl Service {
         config_revision: &str,
         restart_id: Option<i64>,
     ) -> Result<Value> {
-        let admitted = self
-            .lane("admission")?
-            .local(
-                agent_run_store::ops::AdmitStart {
-                    owner_uid: self.peer_uid,
-                    request: request.clone(),
-                    config: config.clone(),
-                    config_revision: config_revision.to_owned(),
-                    identity: serde_json::to_value(identity)?,
-                    parent: parent.map(|row| row.id.clone()),
-                    restart_id,
-                },
-                crate::broker_writer::BROKER_BUDGET,
-            )
-            .await?;
+        let identity = serde_json::to_value(identity)?;
+        let mut fence_deadline = None;
+        let admitted = loop {
+            let result = self
+                .lane("admission")?
+                .local(
+                    agent_run_store::ops::AdmitStart {
+                        owner_uid: self.peer_uid,
+                        request: request.clone(),
+                        config: config.clone(),
+                        config_revision: config_revision.to_owned(),
+                        identity: identity.clone(),
+                        parent: parent.map(|row| row.id.clone()),
+                        restart_id,
+                    },
+                    crate::broker_writer::BROKER_BUDGET,
+                )
+                .await;
+            match result {
+                Err(error) if maintenance_refusal(&error) => {
+                    pause_for_maintenance(&mut fence_deadline).await?
+                }
+                result => break result?,
+            }
+        };
         let (id, created) = (admitted.agent_id, !admitted.replayed);
         if created {
             // A failed READY read does not cancel an already admitted durable job.
@@ -2074,6 +2109,21 @@ impl Service {
         // shared layout verifies the same original index through its bound
         // trees, and a still-prepared row refuses — the parent's history is
         // never rebuilt from changed live sources.
+        let mut fence_deadline = None;
+        loop {
+            let store = Store::open(&self.home)?;
+            let result = agent_run_store::runtime_storage::check_maintenance_fence(
+                &store.conn,
+                &runtime_home,
+            );
+            drop(store);
+            match result {
+                Err(error) if maintenance_refusal(&error) => {
+                    pause_for_maintenance(&mut fence_deadline).await?
+                }
+                result => break result?,
+            }
+        }
         let preflight_digest =
             if let (Some(launcher), Some(route)) = (&self.system_launcher, &frozen.system_route) {
                 // Bind the worker's read-only proof to the same parent snapshot
@@ -2327,6 +2377,9 @@ impl Service {
                 )
                 .await
             {
+                Err(error) if maintenance_refusal(&error) => {
+                    pause_for_maintenance(&mut fence_deadline).await?;
+                }
                 Err(Error::QuotaAdmission(
                     QuotaAdmissionError::QuotaClockRollback
                     | QuotaAdmissionError::QuotaDecisionInvalid,

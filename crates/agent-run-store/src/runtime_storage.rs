@@ -3,8 +3,8 @@
 //! One row per canonical runtime home records which shared managed trees the
 //! home's layout installed, keyed by the home itself. The row is the pin: a
 //! `prepared` row blocks any new continuation admission into that home until
-//! it is committed — its registration may only be retried idempotently by its
-//! recorded owner, never replaced — and it never expires by age. A
+//! it is committed. A `maintaining` row holds the same fence while the
+//! broker evicts disposable caches. Both states pin the home indefinitely. A
 //! `committed` row only describes the mapping while the home exists and pins
 //! nothing on its own. There is no blob reference count to drift: physical
 //! reclamation is decided later by core against the row states, never by
@@ -78,6 +78,8 @@ pub enum LayoutState {
     Prepared,
     /// The layout describes the installed mapping while the home exists.
     Committed,
+    /// A broker eviction operation holds exclusive access to disposable cache roots.
+    Maintaining,
 }
 
 impl LayoutState {
@@ -86,6 +88,7 @@ impl LayoutState {
         match self {
             Self::Prepared => "prepared",
             Self::Committed => "committed",
+            Self::Maintaining => "maintaining",
         }
     }
 }
@@ -283,7 +286,7 @@ struct LayoutRow {
     layout_json: String,
     /// Digest the row claims for `layout_json`.
     layout_sha256: String,
-    /// Stored state spelling: `prepared` or `committed`.
+    /// Stored state spelling, validated when the row is read.
     state: String,
     /// Compare-and-swap token of the preparing operation.
     operation_token: String,
@@ -321,7 +324,10 @@ fn validated(row: LayoutRow) -> Result<RuntimeStorageLayoutRecord> {
         updated_at,
     } = row;
     let (layout, digest) = validate_layout_text(&layout_json)?;
-    if digest != layout_sha256 || layout.runtime_home != runtime_home {
+    if digest != layout_sha256
+        || layout.runtime_home != runtime_home
+        || layout.index_sha256 != index_sha256
+    {
         return Err(Error::Integrity(format!(
             "runtime storage layout row for {runtime_home} failed its own digest check"
         )));
@@ -329,6 +335,7 @@ fn validated(row: LayoutRow) -> Result<RuntimeStorageLayoutRecord> {
     let state = match state.as_str() {
         "prepared" => LayoutState::Prepared,
         "committed" => LayoutState::Committed,
+        "maintaining" => LayoutState::Maintaining,
         other => {
             return Err(Error::Integrity(format!(
                 "runtime storage layout row for {runtime_home} has unknown state {other}"
@@ -450,15 +457,8 @@ fn holds_nothing_live(tx: &rusqlite::Connection, agent: &AgentId) -> Result<bool
     Ok(unresolved == 0)
 }
 
-/// Blocks a continuation admission whose frozen parent home has a prepared
-/// layout row. Called inside the admission transaction itself, so a layout
-/// prepared a moment later or earlier can never race a new child into the
-/// home. A committed row, or an identity without a recorded runtime home,
-/// admits unchanged.
-pub(crate) fn refuse_prepared_resume_home(
-    tx: &rusqlite::Connection,
-    identity: &Value,
-) -> Result<()> {
+/// Refuses continuation into a prepared or maintaining home inside the admission transaction.
+pub(crate) fn refuse_fenced_resume_home(tx: &rusqlite::Connection, identity: &Value) -> Result<()> {
     let Some(home) = identity
         .get("runtime_home")
         .and_then(Value::as_str)
@@ -466,14 +466,11 @@ pub(crate) fn refuse_prepared_resume_home(
     else {
         return Ok(());
     };
-    let state: Option<String> = tx
-        .query_row(
-            "SELECT state FROM runtime_storage_layouts WHERE runtime_home=?1",
-            [home],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if state.as_deref() == Some(LayoutState::Prepared.as_str()) {
+    let state = fence_state(tx, std::path::Path::new(home))?;
+    if state.as_deref() == Some("maintaining") {
+        return Err(Error::Unsupported(MAINTENANCE_REFUSAL.into()));
+    }
+    if state.as_deref() == Some("prepared") {
         return Err(Error::Unsupported(format!(
             "continuation_unavailable: runtime home {home} has a prepared storage layout that \
              must be committed before a new continuation is admitted"
@@ -595,6 +592,9 @@ impl Store<'_> {
             ))
         })?;
         if existing.operation_token != operation_token || existing.layout_sha256 != layout_sha256 {
+            return Err(Error::Conflict);
+        }
+        if existing.state == LayoutState::Maintaining {
             return Err(Error::Conflict);
         }
         if existing.state == LayoutState::Prepared {
@@ -729,6 +729,9 @@ impl Store<'_> {
             [runtime_home],
             |row| row.get(0),
         )?;
+        if row_in(&tx, runtime_home)?.is_some_and(|row| row.state == LayoutState::Maintaining) {
+            return Err(Error::Conflict);
+        }
         if references > 0 {
             return Err(invalid(format!(
                 "runtime storage layout for {runtime_home} is still referenced by {references} \
@@ -742,5 +745,174 @@ impl Store<'_> {
         )?;
         tx.commit()?;
         Ok(removed == 1)
+    }
+}
+
+/// Public continuation refusal returned when a maintenance fence outlasts the wait.
+pub const MAINTENANCE_REFUSAL: &str =
+    "continuation_unavailable: runtime home cache maintenance is in progress";
+
+/// Looks up the fence using the frozen spelling and, when needed, its physical key.
+fn fence_state(conn: &Connection, home: &std::path::Path) -> Result<Option<String>> {
+    let lookup = |path: &std::path::Path| -> Result<Option<String>> {
+        let Some(key) = path.to_str() else {
+            return Ok(None);
+        };
+        Ok(conn
+            .query_row(
+                "SELECT state FROM runtime_storage_layouts WHERE runtime_home=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    };
+    let state = lookup(home)?;
+    if state.is_none()
+        && let Ok(canonical) = home.canonicalize()
+        && canonical != home
+    {
+        return lookup(&canonical);
+    }
+    Ok(state)
+}
+
+/// Checks only the online maintenance fence before expensive resume proofs.
+pub fn check_maintenance_fence(conn: &Connection, home: &std::path::Path) -> Result<()> {
+    if fence_state(conn, home)?.as_deref() == Some("maintaining") {
+        return Err(Error::Unsupported(MAINTENANCE_REFUSAL.into()));
+    }
+    Ok(())
+}
+
+/// Minimum time in seconds since the newest execution using a home finished.
+pub const COLD_AFTER: f64 = 6.0 * 3600.0;
+
+/// Detects unresolved holders whose frozen spelling aliases this physical home.
+fn has_aliased_holder(tx: &Connection, home: &str) -> Result<bool> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT DISTINCT json_extract(a.identity_json,'$.runtime_home') AS home FROM agents a
+         WHERE home IS NOT NULL AND home != ?1 AND
+         (a.status IN {ACTIVE_SQL} OR a.status='lost' OR EXISTS(
+             SELECT 1 FROM attempts t WHERE t.agent_id=a.id AND NOT ({INERT_ATTEMPT})))"
+    ))?;
+    let rows = stmt.query_map([home], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        if std::path::Path::new(&row?)
+            .canonicalize()
+            .is_ok_and(|path| path == std::path::Path::new(home))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// One frozen identity eligible for filesystem qualification or maintenance recovery.
+#[derive(Debug)]
+pub struct ColdHome {
+    pub runtime_home: String,
+    pub index_sha256: String,
+    pub harness: String,
+    /// All exact-spelling holders have been terminal for at least six hours.
+    pub cold: bool,
+}
+
+impl Store<'_> {
+    /// Pages cold and interrupted homes by key so a refused home cannot starve later ones.
+    pub fn cold_runtime_homes(&self, after: &str, at: f64, limit: u32) -> Result<Vec<ColdHome>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH holders AS (
+                SELECT json_extract(identity_json,'$.runtime_home') AS home,
+                       COALESCE(json_extract(identity_json,'$.snapshot_sha256'),
+                                json_extract(identity_json,'$.authority.assets_sha256')) AS digest,
+                       COALESCE(json_extract(identity_json,'$.authority.harness'),runtime) AS harness,
+                       MAX(CASE WHEN status IN {ACTIVE_SQL} OR status='lost' OR finished_at IS NULL
+                                THEN 1 ELSE 0 END) OVER (PARTITION BY json_extract(identity_json,'$.runtime_home')) AS held,
+                       finished_at,
+                       ROW_NUMBER() OVER (PARTITION BY json_extract(identity_json,'$.runtime_home')
+                                          ORDER BY finished_at DESC,sequence DESC) AS latest
+                FROM agents WHERE json_extract(identity_json,'$.runtime_home')>?1
+            )
+            SELECT home,COALESCE(r.index_sha256,digest,''),harness,
+                   (held=0 AND COALESCE(finished_at<=?2,0)) AS cold FROM holders
+            LEFT JOIN runtime_storage_layouts r ON r.runtime_home=home
+            WHERE latest=1 AND (r.state='maintaining' OR
+                (COALESCE(r.state,'committed')='committed' AND
+                 (cold OR substr(r.operation_token,1,3)='ev_')))
+            ORDER BY home LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![after, at - COLD_AFTER, limit], |row| {
+            Ok(ColdHome {
+                runtime_home: row.get(0)?,
+                index_sha256: row.get(1)?,
+                harness: row.get(2)?,
+                cold: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Enters or completes one eviction fence in the same writer transaction used by admission.
+    /// An absent row can be created only from a verified, empty anchor supplied by the caller.
+    pub fn maintain_runtime_home(&mut self, op: &crate::ops::MaintainRuntimeHome) -> Result<bool> {
+        let tx = crate::writer::WriteTx::begin(&self.conn)?;
+        let existing = row_in(&tx, &op.runtime_home)?;
+        if let Some(token) = &op.finish_token {
+            let committed = tx.execute(
+                "UPDATE runtime_storage_layouts SET state='committed',updated_at=?1
+                 WHERE runtime_home=?2 AND state='maintaining' AND operation_token=?3",
+                rusqlite::params![now(), op.runtime_home, token],
+            )? == 1;
+            tx.commit()?;
+            return Ok(committed);
+        }
+        let at = now();
+        if existing
+            .as_ref()
+            .is_some_and(|row| row.state != LayoutState::Committed)
+            || !unsettled_home_holders(&tx, &op.runtime_home)?.is_empty()
+        {
+            return Ok(false);
+        }
+        let cold: bool = tx.query_row(
+            "SELECT count(*)>0 AND count(finished_at)=count(*) AND max(finished_at)<=?2
+             FROM agents WHERE json_extract(identity_json,'$.runtime_home')=?1",
+            rusqlite::params![op.runtime_home, at - COLD_AFTER],
+            |row| {
+                row.get::<_, Option<bool>>(0)
+                    .map(|cold| cold.unwrap_or(false))
+            },
+        )?;
+        if !cold || has_aliased_holder(&tx, &op.runtime_home)? {
+            return Ok(false);
+        }
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE runtime_storage_layouts SET state='maintaining',operation_token=?1,
+                 owner_agent_id=NULL,updated_at=?2 WHERE runtime_home=?3",
+                rusqlite::params![op.token, at, op.runtime_home],
+            )?;
+        } else {
+            let json = op.anchor_json.as_deref().ok_or(Error::Conflict)?;
+            let (layout, digest) = validate_layout_text(json)?;
+            if layout.runtime_home != op.runtime_home || !layout.roots.is_empty() {
+                return Err(Error::Conflict);
+            }
+            tx.execute(
+                "INSERT INTO runtime_storage_layouts(runtime_home,index_sha256,layout_json,
+                 layout_sha256,state,operation_token,updated_at)
+                 VALUES(?1,?2,?3,?4,'maintaining',?5,?6)",
+                rusqlite::params![
+                    op.runtime_home,
+                    layout.index_sha256,
+                    json,
+                    digest,
+                    op.token,
+                    at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 }

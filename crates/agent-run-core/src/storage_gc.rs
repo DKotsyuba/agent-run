@@ -495,7 +495,8 @@ async fn registered_references<B: crate::runtime_storage::LayoutBackend>(
             // its physical home exists, and one more time while any protected
             // path still lies inside the home.
             let live = match record.state {
-                crate::state::runtime_storage::LayoutState::Prepared => true,
+                crate::state::runtime_storage::LayoutState::Prepared
+                | crate::state::runtime_storage::LayoutState::Maintaining => true,
                 crate::state::runtime_storage::LayoutState::Committed => {
                     !home_gone || protected.iter().any(|path| path.starts_with(&home))
                 }

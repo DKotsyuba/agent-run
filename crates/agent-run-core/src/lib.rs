@@ -13,6 +13,7 @@ pub mod batch_receipt;
 pub mod broker_writer;
 pub mod capacity;
 pub mod codex;
+mod cold_home;
 /// Durable command result handling shared by supervisor and engine runners.
 pub mod commands;
 pub mod continuity;

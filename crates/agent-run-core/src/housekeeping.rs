@@ -478,6 +478,21 @@ async fn sweep_inner<B: crate::runtime_storage::LayoutBackend>(
         &mut pass,
         &mut seen,
     );
+    let mut eviction_roots: Vec<_> = harness_homes.iter().map(|base| base.join("runs")).collect();
+    if let Some(runtimes) = config.get("runtimes").and_then(toml::Value::as_table) {
+        eviction_roots.extend(runtimes.values().filter_map(|runtime| {
+            runtime
+                .get("home")
+                .and_then(toml::Value::as_str)
+                .map(|base| Path::new(base).join("runs"))
+        }));
+    }
+    let protected: Vec<_> = proof.protected_paths().collect();
+    let (evicted, eviction_backlog) =
+        crate::cold_home::sweep(store, home, now, &eviction_roots, &protected)
+            .await
+            .unwrap_or((0, false));
+    pass.removed += evicted;
     for base in harness_homes {
         if let Ok(dir) = fs::Dir::open_searchable(&base) {
             sweep_runtime_runs(
@@ -512,7 +527,7 @@ async fn sweep_inner<B: crate::runtime_storage::LayoutBackend>(
         );
     }
     let more = pass.finish()?;
-    Ok(pass.removed + usize::from((more || collected.1) && pass.removed == 0))
+    Ok(pass.removed + usize::from((more || collected.1 || eviction_backlog) && pass.removed == 0))
 }
 
 /// True when one canonical run id's encoded creation is older than the cutoff.

@@ -687,8 +687,11 @@ binary. Use a fresh worktree without a local Codex feature override.
 ### Release B — online cold-home eviction
 
 - Housekeeping eviction (3.3): registry `maintaining` state (numbered
-  migration), wait-on-fence resume admission, atomic rename + drain, counts in
-  `storage status`.
+  migration 048), wait-on-fence resume admission, atomic rename + drain.
+  `storage status` counts `maintaining` homes and `evicted` homes whose latest
+  terminal execution predates their completed eviction. Filesystem free space
+  still comes from the filesystem. The housekeeping diagnostic counts logical
+  bytes by inode when the last link is removed.
 - Effect: any legacy or plugin-enabled Codex home still retained shrinks from
   ~220 MB to ~8–15 MB a few hours after it turns cold, bounded to 16 homes per
   pass. If release B lands while legacy homes still exist, that is up to

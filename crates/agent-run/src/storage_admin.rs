@@ -304,13 +304,28 @@ fn survey(home: &Path, store: &Store) -> Result<Survey> {
                         .into(),
                 );
             }
+            Some(agent_run_store::runtime_storage::LayoutState::Maintaining) => {
+                if entry.state != "protected" {
+                    entry.state = "maintaining";
+                }
+                entry
+                    .reasons
+                    .push("cold cache eviction is in progress".into());
+            }
             Some(agent_run_store::runtime_storage::LayoutState::Committed) => {
                 if entry.state == "protected" {
                     entry
                         .reasons
                         .push("the home holds a committed shared layout".into());
                 } else {
-                    entry.state = "shared";
+                    entry.state = if layout.as_ref().is_some_and(|record| {
+                        record.operation_token.starts_with("ev_")
+                            && record.updated_at >= entry.sealed_at
+                    }) {
+                        "evicted"
+                    } else {
+                        "shared"
+                    };
                     entry.reasons.clear();
                 }
             }
@@ -369,7 +384,15 @@ fn survey(home: &Path, store: &Store) -> Result<Survey> {
             })
         })
         .collect();
-    let states = ["eligible", "shared", "protected", "prepared", "unknown"];
+    let states = [
+        "eligible",
+        "shared",
+        "protected",
+        "prepared",
+        "maintaining",
+        "evicted",
+        "unknown",
+    ];
     let mut totals_json = json!({});
     for state in states {
         totals_json[&format!("{state}_homes")] = json!(counted.get(state).copied().unwrap_or(0));
@@ -396,7 +419,9 @@ fn survey(home: &Path, store: &Store) -> Result<Survey> {
         // public report carries no migrating execution identifiers.
         executors: homes
             .values()
-            .filter(|entry| matches!(entry.state, "eligible" | "shared") && entry.active.is_empty())
+            .filter(|entry| {
+                matches!(entry.state, "eligible" | "shared" | "evicted") && entry.active.is_empty()
+            })
             .filter_map(|entry| {
                 entry
                     .executor

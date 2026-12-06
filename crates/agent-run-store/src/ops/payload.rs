@@ -1862,3 +1862,16 @@ pub struct ResetTaskExports {
     /// Unix seconds.
     pub since: f64,
 }
+
+/// Broker-only transaction to acquire or complete a cold-cache eviction fence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintainRuntimeHome {
+    /// Frozen canonical runtime home key.
+    pub runtime_home: String,
+    /// Fresh operation token when entering maintenance.
+    pub token: String,
+    /// Exact token to compare-and-swap when completing maintenance.
+    pub finish_token: Option<String>,
+    /// Canonical empty layout for a verified home that has no registry row yet.
+    pub anchor_json: Option<String>,
+}

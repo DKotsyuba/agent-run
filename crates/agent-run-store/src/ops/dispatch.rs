@@ -93,6 +93,7 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::PrepareRuntimeLayout
             | K::CommitRuntimeLayout
             | K::RemoveRuntimeLayout
+            | K::MaintainRuntimeHome
             | K::ProviderHistory
             | K::CompleteTerminalCommands
             | K::AllocateNextAttempt
@@ -663,6 +664,7 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
             &op.input,
             op.at,
         )?),
+        L::MaintainRuntimeHome(op) => out(store.maintain_runtime_home(&op)?),
         L::RemoveRuntimeLayout(op) => out(store.remove_runtime_storage_layout(&op.runtime_home)?),
         L::CaptureIncident(op) => out(store.capture_incident(&op.projection)?),
         L::AdmitStart(op) => {

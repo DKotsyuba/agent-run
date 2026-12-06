@@ -52,7 +52,7 @@ const POOL_AGENT_EXPIRED: &str = "(x.status IN ('succeeded','failed','timed_out'
           WHERE rs.finished_at IS NULL AND (ra.agent_id=x.id OR ra.resumed_execution_id=x.id)) \
      AND NOT EXISTS (SELECT 1 FROM workflow_steps s WHERE s.agent_id=x.id) \
      AND NOT EXISTS (SELECT 1 FROM managed_service_leases l WHERE l.agent_id=x.id AND l.released_at IS NULL) \
-     AND NOT EXISTS (SELECT 1 FROM runtime_storage_layouts r WHERE r.state='prepared' \
+     AND NOT EXISTS (SELECT 1 FROM runtime_storage_layouts r WHERE r.state IN ('prepared','maintaining') \
           AND r.runtime_home=json_extract(x.identity_json,'$.runtime_home')) \
      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.agent_id=x.id \
           AND d.state IN ('pending','retry_wait','sending')))";
@@ -91,7 +91,7 @@ fn agent_eligible(at: &str) -> String {
          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.agent_id=a.id AND d.state='sending' \
            AND (d.lease_until IS NULL OR d.lease_until > {at})) \
          AND NOT EXISTS (SELECT 1 FROM runtime_storage_layouts r \
-           WHERE r.state='prepared' \
+           WHERE r.state IN ('prepared','maintaining') \
              AND r.runtime_home=json_extract(a.identity_json,'$.runtime_home'))"
     )
 }
@@ -516,7 +516,7 @@ impl Store<'_> {
         // homes keep ageing out normally.
         let mut pending = self
             .conn
-            .prepare("SELECT runtime_home FROM runtime_storage_layouts WHERE state='prepared'")?;
+            .prepare("SELECT runtime_home FROM runtime_storage_layouts WHERE state IN ('prepared','maintaining')")?;
         let mut rows = pending.query([])?;
         while let Some(row) = rows.next()? {
             check(row)?;
