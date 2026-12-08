@@ -769,6 +769,26 @@ fn quota_admission_verdicts_are_typed_and_stable() {
         .unwrap(),
         cooldown
     );
+    // An owner exclusion is its own verdict: neither exhaustion nor a cooldown,
+    // and its message never suggests waiting for a reset.
+    let excluded = QuotaAdmissionError::OwnerExcluded {
+        provider: ProviderId::from_str("codex").unwrap(),
+        model: "gpt-5.1".into(),
+    };
+    assert_eq!(excluded.kind(), "owner_excluded");
+    let public = agent_run_domain::Error::QuotaAdmission(excluded.clone()).public();
+    assert_eq!(public.kind, "owner_excluded");
+    assert!(
+        public
+            .message
+            .contains("provider codex is excluded by the owner in Agent Quota")
+    );
+    assert!(!public.message.contains("exhausted") && !public.message.contains("reset"));
+    assert_eq!(
+        serde_json::from_value::<QuotaAdmissionError>(serde_json::to_value(&excluded).unwrap())
+            .unwrap(),
+        excluded
+    );
     assert_eq!(
         agent_run_domain::Error::Capacity.public().kind,
         "CapacityExhausted"
@@ -785,6 +805,7 @@ fn quota_admission_verdicts_are_typed_and_stable() {
         "no_eligible_account",
         "quota_exhausted",
         "binding_cooldown",
+        "owner_excluded",
         "RequestConflict",
     ] {
         assert_eq!(broker(Some(code)).public().kind, code);

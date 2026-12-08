@@ -847,10 +847,12 @@ impl Service {
         let mut submission = 0;
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
         let admission = loop {
-            let snapshot = if live_quota {
-                decisions.read(config.capacity.quota.as_ref()).await
+            let (snapshot, pace) = if live_quota {
+                let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
+                let pace = decisions.read_pace();
+                (snapshot, pace)
             } else {
-                None
+                (None, None)
             };
             let mut candidates = if let Some(candidates) = &trusted {
                 candidates.clone()
@@ -859,7 +861,7 @@ impl Service {
                 let request = request.clone();
                 self.read(move |store| {
                     let pin = request.account.as_ref().map(|label| label.as_str());
-                    Ok(crate::capacity::quota_adapter::candidates_at(
+                    Ok(crate::capacity::quota_adapter::admission_candidates_at(
                         store,
                         &catalog,
                         &request.provider,
@@ -867,6 +869,7 @@ impl Service {
                         pin,
                         &std::collections::BTreeSet::new(),
                         snapshot.as_deref(),
+                        pace.as_deref(),
                         now(),
                     )?
                     .candidates)
@@ -1038,6 +1041,7 @@ impl Service {
             // One external snapshot serves every job in this attempt; never hold
             // a local transaction while awaiting another service.
             let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
+            let pace = decisions.read_pace();
             let requests: Vec<_> = prepared
                 .iter()
                 .map(|(job, _)| job.request.clone())
@@ -1051,7 +1055,7 @@ impl Service {
                     for request in &requests {
                         let pin = request.account.as_ref().map(|label| label.as_str());
                         sets.push(
-                            crate::capacity::quota_adapter::candidates_at(
+                            crate::capacity::quota_adapter::admission_candidates_at(
                                 store,
                                 &rank_catalog,
                                 &request.provider,
@@ -1059,6 +1063,7 @@ impl Service {
                                 pin,
                                 &std::collections::BTreeSet::new(),
                                 snapshot.as_deref(),
+                                pace.as_deref(),
                                 decision_time,
                             )?
                             .candidates,
@@ -1269,6 +1274,7 @@ impl Service {
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
         let outcome = loop {
             let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
+            let pace = decisions.read_pace();
             let requests: Vec<_> = jobs.iter().map(|job| job.request.clone()).collect();
             let rank_catalog = catalog.clone();
             let sets = self
@@ -1279,7 +1285,7 @@ impl Service {
                     for request in &requests {
                         let pin = request.account.as_ref().map(|label| label.as_str());
                         sets.push(
-                            crate::capacity::quota_adapter::candidates_at(
+                            crate::capacity::quota_adapter::admission_candidates_at(
                                 store,
                                 &rank_catalog,
                                 &request.provider,
@@ -1287,6 +1293,7 @@ impl Service {
                                 pin,
                                 &std::collections::BTreeSet::new(),
                                 snapshot.as_deref(),
+                                pace.as_deref(),
                                 decision_time,
                             )?
                             .candidates,
@@ -2319,6 +2326,7 @@ impl Service {
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
         let admission = loop {
             let snapshot = decisions.read(current.capacity.quota.as_ref()).await;
+            let pace = decisions.read_pace();
             let ranked_catalog = frozen_catalog.clone();
             let provider = authority.provider.clone();
             let model = authority.model.clone();
@@ -2326,7 +2334,7 @@ impl Service {
             let hard = hard.clone();
             let candidates = self
                 .read(move |store| {
-                    Ok(crate::capacity::quota_adapter::candidates_at(
+                    Ok(crate::capacity::quota_adapter::admission_candidates_at(
                         store,
                         &ranked_catalog,
                         &provider,
@@ -2334,6 +2342,7 @@ impl Service {
                         pin.as_deref(),
                         &hard,
                         snapshot.as_deref(),
+                        pace.as_deref(),
                         now(),
                     )?
                     .candidates)

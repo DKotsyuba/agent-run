@@ -28,6 +28,9 @@ pub enum MachineCode {
     QuotaExhausted,
     /// A provider binding is temporarily excluded after a native failure.
     BindingCooldown,
+    /// The owner excluded the provider in Agent Quota; only the owner lifting
+    /// the rule admits it again, never a wait or credits.
+    OwnerExcluded,
     /// The caller supplied an invalid public value.
     ValidationError,
     /// A derived path escaped its declared owned root.
@@ -81,6 +84,7 @@ impl MachineCode {
             Self::NoEligibleAccount => "no_eligible_account",
             Self::QuotaExhausted => "quota_exhausted",
             Self::BindingCooldown => "binding_cooldown",
+            Self::OwnerExcluded => "owner_excluded",
             Self::ValidationError => "ValidationError",
             Self::PathEscapeError => "PathEscapeError",
             Self::AgentNotFound => "AgentNotFound",
@@ -106,12 +110,13 @@ impl MachineCode {
     }
 
     /// Every public machine code, in declaration order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::SelectionStale,
         Self::SelectionBusy,
         Self::NoEligibleAccount,
         Self::QuotaExhausted,
         Self::BindingCooldown,
+        Self::OwnerExcluded,
         Self::ValidationError,
         Self::PathEscapeError,
         Self::AgentNotFound,
@@ -547,6 +552,9 @@ impl Error {
             }
             Self::QuotaAdmission(QuotaAdmissionError::BindingCooldown { .. }) => {
                 MachineCode::BindingCooldown
+            }
+            Self::QuotaAdmission(QuotaAdmissionError::OwnerExcluded { .. }) => {
+                MachineCode::OwnerExcluded
             }
             Self::Validation(_) | Self::Json(_) => MachineCode::ValidationError,
             Self::PathEscape(_) => MachineCode::PathEscapeError,

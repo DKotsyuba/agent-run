@@ -3,13 +3,16 @@
 //! This module does not collect, forecast, reserve, or admit. Each decision
 //! starts with a fresh snapshot and refetches after local selection conflicts.
 
-use super::provider_ranking::{self, LaneStanding, LaneVerdict};
+use super::{
+    pace_adapter,
+    provider_ranking::{self, LaneStanding, LaneVerdict},
+};
 use crate::{Result, error::invalid, quota_client, state::Store};
 use agent_run_domain::{
-    HarnessId, ProviderConnection, ProviderId,
+    Error, HarnessId, ProviderConnection, ProviderId,
     catalog::{
-        AccountId, PhysicalQuotaKey, ProviderCatalog, ProviderModel, QuotaCandidateSet,
-        QuotaDecision,
+        AccountId, PhysicalQuotaKey, ProviderCatalog, ProviderModel, QuotaAdmissionError,
+        QuotaCandidateSet, QuotaDecision,
     },
 };
 use serde::Serialize;
@@ -60,6 +63,7 @@ pub async fn fetch(
 #[derive(Default)]
 pub(crate) struct DecisionSnapshots {
     last: Option<Arc<quota_client::Snapshot>>,
+    last_pace: Option<Arc<quota_client::PaceSnapshot>>,
     revalidate: bool,
     rechecks: u32,
     rollback_fallback: bool,
@@ -67,15 +71,33 @@ pub(crate) struct DecisionSnapshots {
 
 impl DecisionSnapshots {
     /// Fetches for a new attempt, or reuses only this decision's last snapshot
-    /// after the external retry budget has been exhausted.
+    /// after the external retry budget has been exhausted. The pace snapshot of
+    /// the owner's exclusion rules is fetched concurrently, adding no latency.
     pub(crate) async fn read(
         &mut self,
         endpoint: Option<&crate::config::QuotaEndpoint>,
     ) -> Option<Arc<quota_client::Snapshot>> {
         if !self.revalidate {
-            self.last = fetch(endpoint).await.map(Arc::new);
+            let (snapshot, pace) =
+                tokio::join!(fetch(endpoint), pace_adapter::fetch_pace(endpoint));
+            self.last = snapshot.map(Arc::new);
+            self.last_pace = match pace {
+                pace_adapter::PaceRead::Available(pace) => Some(Arc::new(*pace)),
+                _ => None,
+            };
         }
         self.last.clone()
+    }
+
+    /// Returns the pace snapshot read together with the last [`Self::read`].
+    ///
+    /// It carries the owner's exclusion rules and shares this decision's retry
+    /// state: it is refetched with the plain snapshot and reused only while
+    /// revalidating. `None` means the rules could not be read (no endpoint, an
+    /// older Quota, an outage or an unsupported version); see
+    /// [`admission_candidates_at`] for the fail-safe policy.
+    pub(crate) fn read_pace(&self) -> Option<Arc<quota_client::PaceSnapshot>> {
+        self.last_pace.clone()
     }
 
     /// Requests another bounded attempt after an expired class decision.
@@ -100,6 +122,7 @@ impl DecisionSnapshots {
     /// A fresh fetch is retried while budget remains, then unknown is used once.
     pub(crate) fn retry_invalidated(&mut self, submission: &mut u32, retries: u32) -> bool {
         self.last = None;
+        self.last_pace = None;
         self.revalidate = false;
         self.rechecks = 0;
         if *submission < retries {
@@ -125,6 +148,79 @@ impl DecisionSnapshots {
 /// Paid Codex credits apply only to the native Codex connection.
 pub(crate) fn supports_credits(harness: HarnessId, connection: &ProviderConnection) -> bool {
     harness == HarnessId::Codex && *connection == ProviderConnection::Native
+}
+
+/// Builds the admission candidate set honouring the owner's exclusion rules.
+///
+/// This is the single admission entry point for start, batch, resume, pool and
+/// failover; each caller passes the plain snapshot and the pace snapshot of
+/// the same decision. Accounts whose binding the owner excluded in Quota
+/// ([`pace_adapter::owner_excluded_accounts`]) are removed before ranking, so
+/// paid credits can never mark them [`LaneVerdict::CreditBacked`]. When the
+/// exclusion leaves no account while an excluded one was otherwise present, the typed
+/// [`QuotaAdmissionError::OwnerExcluded`] is returned instead of a generic
+/// no-account or exhaustion error. A pinned excluded account is refused the same way.
+///
+/// Fail-safe policy: when the rules are unreadable (`pace` is `None`) or their
+/// evidence is missing or expired, nothing is excluded and admission proceeds
+/// exactly as for unknown quota; Run never invents a refusal from missing evidence.
+#[allow(clippy::too_many_arguments)] // Mirrors `candidates_at` plus the pace snapshot.
+pub fn admission_candidates_at(
+    store: &Store,
+    catalog: &ProviderCatalog,
+    provider: &ProviderId,
+    model: &str,
+    pin: Option<&str>,
+    hard_ineligible: &BTreeSet<AccountId>,
+    snapshot: Option<&quota_client::Snapshot>,
+    pace: Option<&quota_client::PaceSnapshot>,
+    at: f64,
+) -> Result<CandidateOutput> {
+    let excluded = catalog
+        .provider(provider)
+        .map(|definition| pace_adapter::owner_excluded_accounts(pace, definition, model, at))
+        .unwrap_or_default();
+    if excluded.is_empty() {
+        return candidates_at(
+            store,
+            catalog,
+            provider,
+            model,
+            pin,
+            hard_ineligible,
+            snapshot,
+            at,
+        );
+    }
+    let mut hard = hard_ineligible.clone();
+    hard.extend(excluded);
+    match candidates_at(store, catalog, provider, model, pin, &hard, snapshot, at) {
+        Err(Error::QuotaAdmission(QuotaAdmissionError::NoEligibleAccount { .. })) => {
+            // The rule is the cause only if an excluded account was otherwise
+            // present (even if quota-exhausted or cooling down); an empty roster
+            // keeps its own verdict.
+            match candidates_at(
+                store,
+                catalog,
+                provider,
+                model,
+                pin,
+                hard_ineligible,
+                snapshot,
+                at,
+            ) {
+                Err(
+                    error @ Error::QuotaAdmission(QuotaAdmissionError::NoEligibleAccount { .. }),
+                ) => Err(error),
+                _ => Err(QuotaAdmissionError::OwnerExcluded {
+                    provider: provider.clone(),
+                    model: model.to_owned(),
+                }
+                .into()),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Builds one candidate set from a validated snapshot and current local eligibility.

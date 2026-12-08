@@ -2992,6 +2992,7 @@ async fn failover(
         let snapshot = decisions
             .read(identity.provider_config.capacity.quota.as_ref())
             .await;
+        let pace = decisions.read_pace();
         let ranked_home = home.to_path_buf();
         let ranked_catalog = frozen.clone();
         let ranked_provider = authority.provider.clone();
@@ -3003,7 +3004,7 @@ async fn failover(
                 crate::service::READ_ALLOWANCE,
             )?;
             Ok::<_, Error>(
-                crate::capacity::quota_adapter::candidates_at(
+                crate::capacity::quota_adapter::admission_candidates_at(
                     &local,
                     &ranked_catalog,
                     &ranked_provider,
@@ -3011,6 +3012,7 @@ async fn failover(
                     None,
                     &ranked_hard,
                     snapshot.as_deref(),
+                    pace.as_deref(),
                     domain::now(),
                 )?
                 .candidates,
@@ -3018,7 +3020,12 @@ async fn failover(
         })
         .await
         .map_err(|_| "no_eligible_account".to_owned())?
-        .map_err(|_| "no_eligible_account".to_owned())?;
+        .map_err(|error| match error {
+            Error::QuotaAdmission(
+                agent_run_domain::catalog::QuotaAdmissionError::OwnerExcluded { .. },
+            ) => "owner_excluded".to_owned(),
+            _ => "no_eligible_account".to_owned(),
+        })?;
         let catalog = serde_json::to_value(&frozen).map_err(|error| error.to_string())?;
         let allocation = store
             .allocate_next_attempt(ops::AllocateNextAttempt {

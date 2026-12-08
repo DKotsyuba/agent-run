@@ -25,6 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Maximum physical windows kept as reservation keys of one candidate.
 const MAX_KEYS: usize = 32;
 
+/// Quota's reason code of a binding the owner excluded ("do not use").
+pub const OWNER_EXCLUDED: &str = "owner_excluded";
+
 /// Result of requesting Quota's pace view.
 pub enum PaceRead {
     /// A validated pace snapshot of schema 1 and pace policy 1.
@@ -104,6 +107,47 @@ pub fn binding_of<'a>(
             && binding.native_model == native
     })?;
     Some((view, binding))
+}
+
+/// Accounts whose binding for `model` the owner currently excludes in Quota.
+///
+/// A binding counts only on valid evidence: `at` lies in
+/// `[evaluated_at, valid_until)`, Quota reports it `Blocked` with reason
+/// [`OWNER_EXCLUDED`], and the rule's own `priority_expires_at` has not passed.
+/// Everything else is no claim, so a missing pace snapshot, a missing or expired
+/// binding, or a clock before the evaluation excludes nothing; this is the same
+/// unverified-evidence handling [`score`] applies to non-Claude bindings. The
+/// owner rule therefore needs no restart: it is read from each fresh snapshot.
+pub fn owner_excluded_accounts(
+    snapshot: Option<&PaceSnapshot>,
+    definition: &ProviderDefinition,
+    model: &str,
+    at: f64,
+) -> BTreeSet<AccountId> {
+    let Some(snapshot) = snapshot.filter(|s| at >= s.evaluated_at) else {
+        return BTreeSet::new();
+    };
+    let Some(offering) = definition
+        .models
+        .iter()
+        .find(|offering| offering.id == model)
+    else {
+        return BTreeSet::new();
+    };
+    definition
+        .bindings
+        .iter()
+        .map(|binding| &binding.account)
+        .filter(|account| {
+            binding_of(snapshot, account, &definition.id, offering).is_some_and(|(_, binding)| {
+                binding.eligibility == PaceEligibility::Blocked
+                    && binding.reason_code == OWNER_EXCLUDED
+                    && binding.valid_until.is_none_or(|until| at < until)
+                    && binding.priority_expires_at.is_none_or(|until| at < until)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Whether a Claude subscription's owner reserve applies even when Quota

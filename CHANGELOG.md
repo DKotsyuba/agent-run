@@ -4,6 +4,12 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.38.6
+
+### Fixed
+
+- Admission honours the owner's provider exclusion from Agent Quota. `start`, `start_batch`, `resume`, Pool starts and automatic account failover now refuse an excluded provider synchronously with the new typed error `owner_excluded` (`provider <id> is excluded by the owner in Agent Quota; choose another provider`), distinct from `quota_exhausted` and `no_eligible_account`. Paid Codex credits never override the exclusion, and running agents are not cancelled. The rule is read from Quota's pace snapshot at every admission, so removing or expiring it admits again without a Run restart. When Quota or its pace read is unavailable, older, or the evidence is expired, nothing is excluded and admission proceeds as for unknown quota. The `credit_backed` mark in the delegation guide also omits excluded providers.
+
 ## 0.38.5
 
 ### Added
