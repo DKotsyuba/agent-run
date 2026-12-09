@@ -48,18 +48,18 @@ fn cancel_envelope(kind: &str) -> WriteEnvelope {
     .unwrap()
 }
 
-/// The inventory has 125 active rows with stable, unique wire ids and
+/// The inventory has 127 active rows with stable, unique wire ids and
 /// unique snake-case names, and row 79 is internal-only. Removed rows keep
 /// their ids reserved: none decodes and none is reused.
 #[test]
 fn inventory_is_closed_with_stable_unique_ids() {
     let all = OpKindRef::all();
-    assert_eq!(all.len(), 125);
+    assert_eq!(all.len(), 127);
     let reserved = agent_run_store::ops::RESERVED_WIRE_IDS;
     for (index, kind) in all.iter().enumerate() {
         assert_eq!(
             kind.wire_id() as usize,
-            (1..=140)
+            (1..=142)
                 .filter(|id| !reserved.contains(&(*id as u16)))
                 .nth(index)
                 .unwrap()
@@ -101,7 +101,15 @@ fn inventory_is_closed_with_stable_unique_ids() {
         OpKindRef::from_wire_id(140),
         Some(OpKindRef::MaintainRuntimeHome)
     );
-    assert_eq!(OpKindRef::from_wire_id(141), None);
+    assert_eq!(
+        OpKindRef::from_wire_id(141),
+        Some(OpKindRef::DeclareWorkerWait)
+    );
+    assert_eq!(
+        OpKindRef::from_wire_id(142),
+        Some(OpKindRef::SettleWorkerWaits)
+    );
+    assert_eq!(OpKindRef::from_wire_id(143), None);
     for retired in [4, 5, 6, 7, 47, 48, 49, 50, 51, 54, 55, 58, 95, 103, 104] {
         assert!(reserved.contains(&retired));
         assert_eq!(OpKindRef::from_wire_id(retired), None);
@@ -271,7 +279,24 @@ fn authority_matrix_confines_roles() {
     for role in [&cli, &collector, &supervisor] {
         assert!(!OpKindRef::AcceptHealthReply.permits(role));
     }
-    for kind in [OpKindRef::HealthTick, OpKindRef::AcceptHealthReply] {
+    // `wait`: the declaration is worker-only, its settlement broker-only; both local.
+    assert_eq!(OpKindRef::DeclareWorkerWait.wire_id(), 141);
+    assert_eq!(OpKindRef::SettleWorkerWaits.wire_id(), 142);
+    assert!(OpKindRef::DeclareWorkerWait.permits(&worker));
+    assert!(!OpKindRef::DeclareWorkerWait.permits(&WriteAuthority::Broker));
+    assert!(OpKindRef::SettleWorkerWaits.permits(&WriteAuthority::Broker));
+    for role in [&cli, &worker, &collector, &supervisor] {
+        assert!(!OpKindRef::SettleWorkerWaits.permits(role));
+    }
+    for role in [&cli, &collector, &supervisor] {
+        assert!(!OpKindRef::DeclareWorkerWait.permits(role));
+    }
+    for kind in [
+        OpKindRef::HealthTick,
+        OpKindRef::AcceptHealthReply,
+        OpKindRef::DeclareWorkerWait,
+        OpKindRef::SettleWorkerWaits,
+    ] {
         assert!(!kind.is_remote());
         assert_eq!(
             WriteEnvelope::from_wire(kind.wire_id(), b"{}")

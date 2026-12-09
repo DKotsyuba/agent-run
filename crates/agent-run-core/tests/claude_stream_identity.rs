@@ -305,6 +305,61 @@ async fn background_notification_preserves_task_answer() {
     assert_eq!(answer.as_deref(), Some("TASK_ANSWER"));
 }
 
+/// A root-level background Bash result starts a task and the owned
+/// task-notification ends it; the idle health check reads both as wait facts.
+#[tokio::test]
+async fn background_bash_result_and_notification_record_task_events() {
+    let notification = "c0454a3f-7d83-4e18-bd6d-8b6a7d369490";
+    let home = common::Home::new();
+    let (id, _) = home
+        .store()
+        .admit(&home.request(), &home.config, &json!({}), None)
+        .unwrap();
+    let mut store = home.store();
+    let record = store.get(&id).unwrap();
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&home.path);
+    let mut persist = harness.supervisor(&home.path, prep, &id).await;
+    let lines = [
+        json!({"type":"system","subtype":"init","session_id":"s"}),
+        json!({"type":"assistant","message":{"id":"m1","role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 300","run_in_background":true}},
+            {"type":"tool_use","id":"toolu_fg","name":"Bash","input":{"command":"echo hi"}}]},
+            "session_id":"s","parent_tool_use_id":null}),
+        json!({"type":"user","session_id":"s","parent_tool_use_id":null,"message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_bg","content":"Command running in background with ID: bg1. Output is being written to: /t/bg1.output"},
+            {"type":"tool_result","tool_use_id":"toolu_fg","content":"Command running in background without an id here"}]}}),
+        json!({"type":"result","subtype":"success","is_error":false,"result":"TASK_ANSWER"}),
+        json!({"type":"user","isReplay":true,"uuid":notification,"session_id":"s",
+            "parent_tool_use_id":null,
+            "origin":{"kind":"task-notification","producer":"session-task"},
+            "message":{"role":"user","content":"<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>"}}),
+        json!({"type":"result","subtype":"success","is_error":false,
+            "user_message_uuid":notification,"result":"CONTEXT_ANSWER"}),
+    ];
+    let mut process = Process::spawn(&fake_engine(&home.path, &lines)).expect("fake engine");
+    stream::run(&mut process, &mut persist, &record, &record, None)
+        .await
+        .expect("stream completes");
+    persist.flush().await.unwrap();
+    let mut statement = store
+        .conn
+        .prepare("SELECT data_json FROM events WHERE agent_id=? AND kind='native_background_task_v1' ORDER BY seq")
+        .unwrap();
+    let facts: Vec<Value> = statement
+        .query_map([id.as_str()], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        facts,
+        vec![
+            json!({"version":1,"task":"bg1","state":"started"}),
+            json!({"version":1,"task":"bg1","state":"finished","status":"completed"}),
+        ]
+    );
+}
+
 /// Foreign notification sessions refuse before rebind and retain no content in diagnostics.
 #[tokio::test]
 async fn background_notification_rejects_session_rebind_with_safe_reason() {

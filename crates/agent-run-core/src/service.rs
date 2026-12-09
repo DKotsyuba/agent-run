@@ -275,6 +275,8 @@ struct CachedConfig {
 }
 /// Exactly one validated schema for the currently active file revision.
 #[derive(Clone)]
+// One cached value lives per broker, so the size gap between variants is immaterial.
+#[allow(clippy::large_enum_variant)]
 enum CachedConfigValue {
     /// Historical consumer configuration.
     Legacy(Config),
@@ -3000,6 +3002,16 @@ impl Service {
             view["completion_mode"] = json!("explicit_finish");
             view["turn_count"] = lifecycle["turn_count"].clone();
             view["idle_seconds"] = lifecycle["idle_seconds"].clone();
+            // A declared `wait` shows an idle worker as waiting, with its reason.
+            if !row.status.terminal()
+                && row.status == Status::Running
+                && let Some(wait) = store.active_wait(&row.id)?
+            {
+                view["wait"] = wait.view();
+                if lifecycle["phase"] == "idle" {
+                    view["phase"] = json!("waiting");
+                }
+            }
         }
         if let Some(health) = store.health_view_for_record(row)? {
             view["health"] = health;

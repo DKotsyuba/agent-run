@@ -600,6 +600,9 @@ pub struct ProviderConfig {
     /// Task-record export to Agent Stats; omission leaves the exporter off.
     #[serde(default, skip_serializing_if = "StatsExport::is_disabled")]
     pub stats: Box<StatsExport>,
+    /// Idle-alarm allowances for background work and declared waits.
+    #[serde(default, skip_serializing_if = "WorkerWait::is_default")]
+    pub worker_wait: Box<WorkerWait>,
     /// Existing service lifecycle controls.
     #[serde(default)]
     pub core: Core,
@@ -651,6 +654,48 @@ impl ProcessObservation {
     /// Whether omission would preserve all policy values.
     pub fn is_disabled(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// `[worker_wait]`: how long the idle health check tolerates a live harness
+/// background task or a declared `wait`. Omission keeps the defaults and the
+/// historical snapshot digests.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerWait {
+    /// Seconds a worker may stay idle after its background task finished
+    /// before the idle alarm applies again. Default 120.
+    pub grace_seconds: u64,
+    /// Longest a live background task or declared wait suppresses the idle
+    /// alarm, and the timeout of a `wait` that names none. Default 7200.
+    pub max_wait_seconds: u64,
+}
+
+impl Default for WorkerWait {
+    fn default() -> Self {
+        Self {
+            grace_seconds: 120,
+            max_wait_seconds: 7200,
+        }
+    }
+}
+
+impl WorkerWait {
+    /// Whether omission would preserve both values.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reject zero and day-exceeding values before they can disable the alarm.
+    fn validate(&self) -> Result<()> {
+        if !(1..=86_400).contains(&self.grace_seconds)
+            || !(1..=604_800).contains(&self.max_wait_seconds)
+        {
+            return Err(invalid(
+                "[worker_wait] grace_seconds must be 1..86400 and max_wait_seconds 1..604800",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -748,6 +793,7 @@ impl ProviderConfig {
     /// A file with neither harnesses nor providers is the explicitly empty
     /// catalog a fresh `init` writes: valid, with nothing to start or collect.
     pub fn validate(&mut self, home: &Path) -> Result<()> {
+        self.worker_wait.validate()?;
         if self.stats.socket.as_ref().is_some_and(|socket| {
             !socket.is_absolute()
                 || socket
@@ -1632,6 +1678,51 @@ mod stats_export_tests {
             "[stats]\nsocket='relative.sock'\n",
         ] {
             assert!(ProviderConfig::parse(&format!("{base}{bad}"), home.path()).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_wait_tests {
+    use super::*;
+
+    /// `[worker_wait]` defaults to 120 s grace and a 2 h maximum, omits itself
+    /// when default so snapshot digests stay stable, and rejects zero.
+    #[test]
+    fn worker_wait_section_is_optional_bounded_and_omitted_by_default() {
+        let home = tempfile::tempdir().unwrap();
+        let config = ProviderConfig::parse("schema_version=2\n", home.path()).unwrap();
+        assert_eq!(config.worker_wait.grace_seconds, 120);
+        assert_eq!(config.worker_wait.max_wait_seconds, 7200);
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("worker_wait")
+                .is_none()
+        );
+        let tuned = ProviderConfig::parse(
+            "schema_version=2\n[worker_wait]\ngrace_seconds=30\nmax_wait_seconds=600\n",
+            home.path(),
+        )
+        .unwrap();
+        assert_eq!(tuned.worker_wait.grace_seconds, 30);
+        assert_eq!(tuned.worker_wait.max_wait_seconds, 600);
+        assert!(
+            serde_json::to_value(&tuned)
+                .unwrap()
+                .get("worker_wait")
+                .is_some()
+        );
+        for bad in [
+            "[worker_wait]\ngrace_seconds=0\n",
+            "[worker_wait]\nmax_wait_seconds=0\n",
+            "[worker_wait]\nmax_wait_seconds=604801\n",
+            "[worker_wait]\nunknown=1\n",
+        ] {
+            assert!(
+                ProviderConfig::parse(&format!("schema_version=2\n{bad}"), home.path()).is_err(),
+                "{bad}"
+            );
         }
     }
 }

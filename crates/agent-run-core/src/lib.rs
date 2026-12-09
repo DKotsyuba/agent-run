@@ -7,6 +7,7 @@ mod attempt_binding;
 mod attempt_transport;
 /// Private authenticated attempt receipt and protocol transport.
 pub mod attempt_wire;
+mod background_tasks;
 /// Read-only lookup of permanently admitted batch receipts.
 pub mod batch_receipt;
 /// In-process producer lanes of the resident broker.
@@ -80,6 +81,7 @@ pub mod supervisor;
 /// Frozen routes and launch boundary for the optional system broker.
 pub mod system_launch;
 pub mod worker_finish;
+pub mod worker_wait;
 /// The single resident writer service and its submission handle.
 pub mod writer;
 /// Connection and frame-assembly admission of the private writer socket.

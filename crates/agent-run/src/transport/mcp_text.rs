@@ -1504,7 +1504,7 @@ fn agent_fields(view: &Value) -> Value {
         "name": view["name"].as_str().map(display_label).unwrap_or_default(),
         "usage": usage_line(&view["usage"]),
         "usage_lineage": lineage_line(&view["usage_cumulative"]),
-        "health": health_line(&view["health"]),
+        "health": wait_line(view).or_else(|| health_line(&view["health"])),
         "tool_counts": view["tool_counts"]["calls"].as_u64().map(|calls| {
             let mut line = format!("{calls} native calls");
             if let Some(failed) = view["tool_counts"]["failed"].as_u64() {
@@ -1570,6 +1570,20 @@ fn token_count(count: u64) -> String {
     }
 }
 
+/// The worker's own declared wait, shown as `waiting: <reason> (pid N)`. A real
+/// health attention (lost control channel, blocker) still takes precedence.
+fn wait_line(view: &Value) -> Option<String> {
+    let wait = view["wait"].as_object()?;
+    if view["health"]["state"] == "needs_attention" {
+        return None;
+    }
+    let reason = display_label(wait.get("reason")?.as_str()?);
+    Some(match wait.get("pid").and_then(Value::as_i64) {
+        Some(pid) => format!("waiting: {reason} (pid {pid})"),
+        None => format!("waiting: {reason}"),
+    })
+}
+
 /// Translate health observations into agent-facing state and recovery guidance.
 fn health_line(health: &Value) -> Option<String> {
     let state = health["state"].as_str()?;
@@ -1595,6 +1609,9 @@ fn health_line(health: &Value) -> Option<String> {
             | "native_observation_unavailable",
         ) => "worker activity could not be verified — check the transcript",
         _ => match state {
+            "waiting" if health["waiting_for"] == "background_task" => {
+                "waiting for a background task — check the transcript for progress"
+            }
             "waiting" => "waiting for a native tool — check the transcript for progress",
             "checking" => "checking worker activity — check the transcript for progress",
             "observing" => "monitoring worker activity",
@@ -2398,6 +2415,31 @@ mod tests {
             page.contains("next offset: 2 — more matching rows remain"),
             "{page}"
         );
+    }
+
+    /// A declared wait is shown as `waiting: <reason> (pid N)`; a health
+    /// attention outranks it.
+    #[test]
+    fn list_agents_shows_declared_wait() {
+        let mut agent = agent_view();
+        agent["phase"] = json!("waiting");
+        agent["wait"] =
+            json!({"id":"wait_1","reason":"cargo check","pid":4242,"since":1.0,"until":2.0});
+        let page = text(
+            "list_agents",
+            &json!({"items":[agent.clone()],"total":1,"offset":0,"limit":20,"complete":true}),
+        );
+        assert!(page.contains("running (waiting)"), "{page}");
+        assert!(
+            page.contains("health: waiting: cargo check (pid 4242)"),
+            "{page}"
+        );
+        agent["health"] = json!({"state":"needs_attention","reason":"control_unresponsive"});
+        let page = text(
+            "list_agents",
+            &json!({"items":[agent],"total":1,"offset":0,"limit":20,"complete":true}),
+        );
+        assert!(page.contains("worker control is unavailable"), "{page}");
     }
 
     /// A health diagnosis survives closed projection and is visible without

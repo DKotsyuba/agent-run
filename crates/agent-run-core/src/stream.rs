@@ -1595,6 +1595,16 @@ async fn run_inner(
                 .observing(store.worker_turn(&record.id, false, crate::domain::now()))
                 .await?;
         }
+        // An owned task-notification ends its background task (idle-health wait source).
+        if let Some((task, status)) = crate::background_tasks::finished(&v) {
+            process
+                .observing(store.event(
+                    &record.id,
+                    agent_run_store::worker_wait::BACKGROUND_EVENT,
+                    &json!({"version":1,"task":task,"state":"finished","status":status}),
+                ))
+                .await?;
+        }
         if record.request.profile == "research" && v["type"] == "system" && v["subtype"] == "init" {
             let _ = process
                 .observing(store.event(
@@ -1881,6 +1891,24 @@ async fn run_inner(
                                 && block.get("is_error").and_then(Value::as_bool) != Some(true)
                             {
                                 crate::worker_finish::receipt(process, store, record, &text)
+                                    .await?;
+                            }
+                            // A root-level background Bash result starts a task that a later
+                            // owned task-notification ends; it is a valid wait source meanwhile.
+                            if parent_tool.is_none()
+                                && block["tool_use_id"]
+                                    .as_str()
+                                    .and_then(|id| tool_names.get(id))
+                                    .is_some_and(|name| name == "Bash")
+                                && block.get("is_error").and_then(Value::as_bool) != Some(true)
+                                && let Some(task) = crate::background_tasks::started(&v, &text)
+                            {
+                                process
+                                    .observing(store.event(
+                                        &record.id,
+                                        agent_run_store::worker_wait::BACKGROUND_EVENT,
+                                        &json!({"version":1,"task":task,"state":"started"}),
+                                    ))
                                     .await?;
                             }
                             process

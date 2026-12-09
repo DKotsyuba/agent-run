@@ -252,6 +252,8 @@ inventory! {
     138 RecordTaskExports "record_task_exports" L B n;
     139 ResetTaskExports "reset_task_exports" L N n;
     140 MaintainRuntimeHome "maintain_runtime_home" L B n;
+    141 DeclareWorkerWait "declare_worker_wait" L N y;
+    142 SettleWorkerWaits "settle_worker_waits" L B n;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -351,6 +353,8 @@ op! {
     RegisterWorkerCatalog => ();
     RegisterProcessWatch => agent_run_domain::process_watch::WatchReceipt;
     SettleProcessWatches => ();
+    DeclareWorkerWait => serde_json::Value;
+    SettleWorkerWaits => u64;
     RateExecution => agent_run_domain::task_record::RateResult;
     StoreTaskRecords => Vec<crate::task_records::StoredRecord>;
     RecordTaskExports => ();
@@ -541,6 +545,8 @@ op_enum! {
         RegisterWorkerCatalog,
         RegisterProcessWatch,
         SettleProcessWatches,
+        DeclareWorkerWait,
+        SettleWorkerWaits,
         RateExecution,
         StoreTaskRecords,
         RecordTaskExports,
@@ -644,6 +650,7 @@ impl OpKindRef {
         match self {
             Self::RegisterWorkerCatalog
             | Self::RegisterProcessWatch
+            | Self::DeclareWorkerWait
             | Self::AcceptWorkerFinish
             | Self::AcceptHealthReply
             | Self::NotifyOrchestrator => matches!(authority, A::Worker { .. }),

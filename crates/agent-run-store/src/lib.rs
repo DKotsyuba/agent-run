@@ -70,6 +70,8 @@ pub mod transcript_exact;
 /// Authenticated, bounded worker reports and their durable outbox rows.
 pub mod worker;
 pub mod worker_finish;
+/// Declared worker waits and harness background-task facts for idle health.
+pub mod worker_wait;
 /// Writer lease, fences, nested write scopes and read-only handles.
 pub mod writer;
 use agent_run_domain::{

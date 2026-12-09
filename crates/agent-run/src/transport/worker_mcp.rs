@@ -81,6 +81,12 @@ impl WorkerProxy {
         Ok(tools)
     }
 
+    /// The plain explicit worker (not managed, research or process-watching)
+    /// also serves `wait`, registered as catalog v7.
+    fn wait_enabled(&self) -> bool {
+        self.explicit_finish && !self.managed && !self.research && !self.watch_process
+    }
+
     /// Loads the embedded profile inventory used by the existing health proof.
     fn base_tools(&self) -> std::result::Result<Vec<Tool>, ErrorData> {
         if self.explicit_finish {
@@ -88,6 +94,8 @@ impl WorkerProxy {
                 agent_run_domain::worker::watch_tools_json(self.managed)
             } else if self.managed {
                 agent_run_domain::worker::managed_tools_json()
+            } else if self.wait_enabled() {
+                agent_run_domain::worker::wait_tools_json()
             } else {
                 agent_run_domain::worker::finish_tools_json(self.research)
             };
@@ -169,6 +177,8 @@ impl WorkerProxy {
             token: self.token.clone(),
             version: if self.watch_process {
                 agent_run_domain::worker::WATCH_CATALOG_VERSION
+            } else if self.wait_enabled() {
+                agent_run_domain::worker::WAIT_CATALOG_VERSION
             } else if self.explicit_finish {
                 agent_run_domain::worker::FINISH_CATALOG_VERSION
             } else {
@@ -178,6 +188,8 @@ impl WorkerProxy {
                 agent_run_domain::worker::watch_catalog_digest(self.managed)
             } else if self.explicit_finish && self.managed {
                 agent_run_domain::worker::managed_catalog_digest()
+            } else if self.wait_enabled() {
+                agent_run_domain::worker::wait_catalog_digest()
             } else if self.explicit_finish {
                 agent_run_domain::worker::finish_catalog_digest(self.research)
             } else if self.research {
@@ -218,9 +230,17 @@ impl WorkerProxy {
                 "process observation is disabled for this worker",
             );
         }
+        if tool == agent_run_domain::worker::WorkerTool::Wait && !self.wait_enabled() {
+            return super::mcp_text::error_result(
+                "unknown_tool",
+                "wait is not available to this worker",
+            );
+        }
         // The broker repeats these strict domain checks authoritatively.
         use agent_run_domain::worker::WorkerTool;
         let validated = match tool {
+            WorkerTool::Wait => agent_run_domain::worker::WaitRequest::decode(arguments)
+                .and_then(|input| Ok(serde_json::to_value(input)?)),
             WorkerTool::WatchProcess => {
                 agent_run_domain::process_watch::WatchRequest::decode(arguments)
                     .and_then(|input| Ok(serde_json::to_value(input)?))
@@ -294,7 +314,11 @@ impl WorkerProxy {
         value: Value,
         request_id: Option<&str>,
     ) -> rmcp::model::CallToolResult {
-        if tool == agent_run_domain::worker::WorkerTool::HealthReply {
+        if matches!(
+            tool,
+            agent_run_domain::worker::WorkerTool::HealthReply
+                | agent_run_domain::worker::WorkerTool::Wait
+        ) {
             return rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
                 value.to_string(),
             )]);
@@ -432,14 +456,26 @@ impl ServerHandler for WorkerProxy {
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         // Refused before any broker contact: no catalog proof, intent or event.
-        if request.name == agent_run_domain::worker::WorkerTool::Finish.as_str()
+        let restricted = [
+            (
+                agent_run_domain::worker::WorkerTool::Finish,
+                SUBAGENT_FINISH_REFUSAL,
+            ),
+            (
+                agent_run_domain::worker::WorkerTool::Wait,
+                SUBAGENT_WAIT_REFUSAL,
+            ),
+        ]
+        .into_iter()
+        .find(|(tool, _)| request.name == tool.as_str());
+        if let Some((_, refusal)) = restricted
             && (native_subagent(&context.meta.0.0)
                 || request
                     .meta
                     .as_ref()
                     .is_some_and(|meta| native_subagent(&meta.0.0)))
         {
-            return Ok(subagent_finish_refusal().into());
+            return Ok(super::mcp_text::finish_error_result("PreconditionFailed", refusal).into());
         }
         self.register_catalog().await;
         let input = Value::Object(request.arguments.unwrap_or_default());
@@ -460,6 +496,10 @@ impl ServerHandler for WorkerProxy {
 /// Refusal shown to a native subagent thread that calls `finish`.
 pub const SUBAGENT_FINISH_REFUSAL: &str =
     "You are a subagent: report to your parent thread; only the root agent may call finish.";
+
+/// Refusal shown to a native subagent thread that calls `wait`.
+pub const SUBAGENT_WAIT_REFUSAL: &str =
+    "You are a subagent: report to your parent thread; only the root agent may call wait.";
 
 /// Request `_meta` key under which Codex attaches its per-turn identity to
 /// every MCP tool call (`codex-rs/core/src/mcp_tool_call.rs`).
@@ -494,11 +534,6 @@ fn native_subagent(meta: &serde_json::Map<String, Value>) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     })
-}
-
-/// The side-effect-free tool error for a subagent `finish`.
-fn subagent_finish_refusal() -> CallToolResult {
-    super::mcp_text::finish_error_result("PreconditionFailed", SUBAGENT_FINISH_REFUSAL)
 }
 
 /// Largest private worker context file accepted (a handful of short names).
@@ -771,7 +806,9 @@ mod tests {
         for research in [false, true] {
             proxy.research = research;
             proxy.explicit_finish = true;
-            assert_eq!(proxy.tools().unwrap().len(), if research { 4 } else { 3 });
+            // Plain explicit workers add `wait` (4 tools); research keeps its confined 4.
+            assert_eq!(proxy.tools().unwrap().len(), 4);
+            assert_eq!(proxy.get_tool("wait").is_some(), !research);
             assert!(proxy.get_tool("finish").is_some());
             assert!(proxy.get_tool("health_reply").is_some());
             assert_eq!(proxy.get_tool("save_report").is_some(), research);
@@ -1116,6 +1153,139 @@ mod tests {
             assert_eq!(
                 finishes[0].1["input"],
                 json!({"summary":"Done.","status":"done"})
+            );
+        }
+        drop(input_writer);
+        let _ = server.await;
+    }
+
+    /// `wait` is served in catalog v7 to the plain explicit worker only, is
+    /// refused to a native subagent before any broker contact, validates locally
+    /// and reaches the broker for the root thread.
+    #[tokio::test]
+    async fn wait_is_root_only_and_plain_explicit_only() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let make = |explicit: bool, managed: bool, watch: bool, research: bool| WorkerProxy {
+            broker: Arc::new(Broker::default()),
+            run_id: "ag-20260928-000000-0000000001".parse().unwrap(),
+            attempt_id: "attempt".into(),
+            token: "a".repeat(64),
+            catalog_registered: Arc::new(AtomicBool::new(false)),
+            research,
+            explicit_finish: explicit,
+            watch_process: watch,
+            managed,
+            pool_tools: Arc::default(),
+            pooled: false,
+        };
+        assert!(make(true, false, false, false).get_tool("wait").is_some());
+        for (explicit, managed, watch, research) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(
+                make(explicit, managed, watch, research)
+                    .get_tool("wait")
+                    .is_none(),
+                "{explicit} {managed} {watch} {research}"
+            );
+        }
+        let broker = Arc::new(Broker::default());
+        let mut proxy = make(true, false, false, false);
+        proxy.broker = broker.clone();
+        let (mut input_writer, input_reader) = tokio::io::duplex(64 * 1024);
+        let (output_writer, output_reader) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            proxy
+                .serve((input_reader, output_writer))
+                .await
+                .unwrap()
+                .waiting()
+                .await
+        });
+        let mut output = BufReader::new(output_reader);
+        let mut call = async |id: u64, arguments: Value, turn: Value| -> Value {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"wait","arguments":arguments,
+            "_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{},
+                "callId":"call",
+                "x-codex-turn-metadata":turn
+            }}});
+            input_writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                output.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let child = call(
+            1,
+            json!({"reason":"tests","pid":4242}),
+            json!({"session_id":"root","thread_id":"child","parent_thread_id":"root",
+                "subagent_kind":"thread_spawn"}),
+        )
+        .await;
+        assert_eq!(child["result"]["isError"], true, "{child}");
+        assert!(child.to_string().contains(SUBAGENT_WAIT_REFUSAL), "{child}");
+        assert!(broker.0.lock().unwrap().is_empty());
+        let invalid = call(
+            2,
+            json!({"reason":"tests","pid":1}),
+            json!({"session_id":"root","thread_id":"root"}),
+        )
+        .await;
+        assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+        assert!(
+            broker
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, params)| params["tool"] != "wait"),
+            "an invalid wait never reaches the broker"
+        );
+        let root = call(
+            3,
+            json!({"reason":"cargo check","pid":4242,"timeout_seconds":600}),
+            json!({"session_id":"root","thread_id":"root"}),
+        )
+        .await;
+        assert!(root.get("result").is_some(), "{root}");
+        {
+            let calls = broker.0.lock().unwrap();
+            let waits: Vec<_> = calls
+                .iter()
+                .filter(|(method, params)| {
+                    method == agent_run_domain::worker::TOOL_METHOD && params["tool"] == "wait"
+                })
+                .collect();
+            assert_eq!(waits.len(), 1);
+            assert_eq!(
+                waits[0].1["input"],
+                json!({"reason":"cargo check","pid":4242,"timeout_seconds":600})
+            );
+            let proof: Vec<_> = calls
+                .iter()
+                .filter(|(method, _)| method == agent_run_domain::worker::CATALOG_METHOD)
+                .collect();
+            assert_eq!(
+                proof[0].1["version"],
+                agent_run_domain::worker::WAIT_CATALOG_VERSION
+            );
+            assert_eq!(
+                proof[0].1["digest"],
+                agent_run_domain::worker::wait_catalog_digest()
             );
         }
         drop(input_writer);

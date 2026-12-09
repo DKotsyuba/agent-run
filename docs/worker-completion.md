@@ -96,8 +96,10 @@ A synchronous MCP call needs a producer that actually emits an asynchronous
 native completion; this runtime does not fabricate completion events. Unknown
 or foreign events cannot create a turn or certify task success.
 
-The public view retains `status=running` while exposing `phase=idle` or
-`phase=closing`, the internal `turn_count` and observed `idle_seconds`. Public
+A worker that declared `wait` is shown as `phase=waiting` (an idle worker with
+a recorded reason) until its next turn; see [worker MCP](worker-mcp.md#declared-waits).
+The public view retains `status=running` while exposing `phase=idle`,
+`phase=waiting` or `phase=closing`, the internal `turn_count` and observed `idle_seconds`. Public
 admission `sequence` advances only for an explicit resume, not internal wakes.
 A real native exit without an accepted callback is non-success. No elapsed
 silence alone terminates an idle worker.

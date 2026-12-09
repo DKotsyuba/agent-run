@@ -138,8 +138,18 @@ impl Store<'_> {
                 .as_f64()
                 .unwrap_or(phase_started_at);
         }
+        // A declared `wait` shows an idle worker as waiting, with its reason.
+        let wait = if record.status == Status::Running {
+            self.active_wait(&record.id)?
+        } else {
+            None
+        };
+        if wait.is_some() && phase == "idle" {
+            phase = "waiting".into();
+        }
         Ok(AgentView {
             health: self.health_view(&record.id)?,
+            wait: wait.map(|wait| wait.view()),
             mcp: selected_mcp(record.identity.as_ref()),
             parent_run_id: None,
             run_id: None,

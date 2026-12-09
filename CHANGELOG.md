@@ -4,6 +4,17 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.38.9
+
+### Added
+
+- Explicit workers get a `wait` tool (private worker catalog v7, a sibling of `finish`) for a deliberate pause: a short `reason`, an optional `pid` of the worker's own process tree and an optional `timeout_seconds` (1–86400). The broker admits the pid only when it descends from the attempt's captured root process or is a supervisor-captured member of the same attempt, records the wait as attempt events, shows an idle worker as `phase=waiting` with `wait` and `health: waiting: <reason> (pid N)` in `list_agents`/`status`, watches the pid with `/proc` polling and wakes the worker through the existing native-wake queue with `Wait ended: pid N exited` or `Wait timed out after Ns`. A wait without a timeout ends after `[worker_wait] max_wait_seconds`. Any new native turn clears the wait. A native Codex subagent calling `wait` is refused exactly like `finish`. Codex workers that already have `watch_process` (catalog v6), managed and research workers keep their catalogs; earlier catalogs stay recognized.
+- `[worker_wait]` configuration: `grace_seconds` (default 120) and `max_wait_seconds` (default 7200). Both are omitted from snapshots at their defaults.
+
+### Fixed
+
+- The idle health check no longer reports `idle_without_wait_source` while a Claude Code background task is live. A root-level background `Bash` result (explicit `run_in_background` or a command moved to the background after its timeout) starts a tracked task, and the owned `task-notification` ends it. The alarm applies again only if the worker stays idle for `grace_seconds` after the task finished without continuing, or when the task outlives `max_wait_seconds`. Codex background commands keep being protected by their unmatched native tool call. A declared `wait` suppresses the alarm the same way.
+
 ## 0.38.7
 
 ### Fixed

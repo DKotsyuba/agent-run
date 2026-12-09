@@ -864,6 +864,22 @@ list the broker's UID in `task_writer_uids`. The same switch enables the
 UserPromptSubmit reminder that names at most three unrated agents, once each.
 Omitting the section keeps historical configuration snapshot digests.
 
+## Background waits
+
+The optional `[worker_wait]` section tunes how the idle health check treats a
+live harness background task and the `wait` worker tool
+([idle health](idle-ping.md)):
+
+```toml
+[worker_wait]
+grace_seconds = 120      # idle time tolerated after a background task finished
+max_wait_seconds = 7200  # longest a task or declared wait suppresses the alarm
+```
+
+Both default to the values shown; `grace_seconds` is 1–86400 and
+`max_wait_seconds` 1–604800. A default section is omitted from snapshots, so
+historical configuration digests are unchanged.
+
 ## Process observation
 
 The optional credential-free section has three independent switches. Their

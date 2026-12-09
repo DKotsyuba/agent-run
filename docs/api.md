@@ -7,7 +7,7 @@ three expose the same operator tool surface through one shared dispatcher
 under the same name with the same parameters.
 
 Workers use a [separate fixed MCP surface](worker-mcp.md): `notify_orchestrator`,
-plus `health_reply` and `finish` in explicit-completion mode. Private worker
+plus `health_reply`, `finish` and `wait` in explicit-completion mode. Private worker
 broker routes are not in operator discovery and require the current
 run/attempt capability on every call.
 

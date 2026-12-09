@@ -1827,6 +1827,35 @@ pub struct SettleProcessWatches {
     pub at: f64,
 }
 
+/// Worker-authenticated `wait` declaration; the pid, if any, was admitted by
+/// the broker against the attempt's own process tree before this op.
+#[derive(Clone, Serialize)]
+pub struct DeclareWorkerWait {
+    /// Exact execution.
+    pub execution: AgentId,
+    /// Exact attempt owning the capability.
+    pub attempt: String,
+    /// Ephemeral private capability, never stored or logged.
+    pub token: String,
+    /// Validated request.
+    pub request: agent_run_domain::worker::WaitRequest,
+    /// Exact kernel incarnation of the watched pid.
+    pub identity: Option<agent_run_platform::process::watch::WatchIdentity>,
+    /// Configured maximum wait, applied when the request names no timeout.
+    pub max_wait_seconds: u64,
+    /// Declaration time.
+    pub at: f64,
+}
+
+/// Broker-observed ends of declared waits, each settled into one native wake.
+#[derive(Clone, Serialize)]
+pub struct SettleWorkerWaits {
+    /// Bounded page of observed endings.
+    pub settled: Vec<crate::worker_wait::WaitSettlement>,
+    /// Observation time.
+    pub at: f64,
+}
+
 /// Store the orchestrator's verdict on one terminal execution (`rate`).
 #[derive(Debug, Clone, Serialize)]
 pub struct RateExecution {
