@@ -20,6 +20,8 @@ pub mod native_owner_v2;
 pub mod opencode;
 pub mod plugins;
 pub mod provider;
+/// Data-driven provider error map and per-attempt provider error evidence.
+pub mod provider_error;
 pub mod redact;
 /// Keeps private Agent Run launch variables out of agent tool processes.
 pub mod worker_scope;

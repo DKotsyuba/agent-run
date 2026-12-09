@@ -4,6 +4,15 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.0
+
+### Added
+
+- Provider error map. A data-driven map (`assets/provider_errors.json`) classifies provider failures from the HTTP status, provider error code (z.ai codes such as `1234`, `1302`, `1308`), harness-native error identifiers (Codex `codexErrorInfo`, Claude Code assistant `error`) and the failure text into `rate_limited`, `quota_exhausted`, `provider_server_error`, `overloaded`, `auth_expired`, `logged_out`, `context_too_long`, `content_rejected`, `network_timeout` or `unknown_provider_error`, each with persistence (`transient`/`persistent`) and a recommended action. A failed attempt's report is recorded as the `provider_failure` event.
+- Completion notices, `answer` and `list_agents` state who failed (`failure_source`: `provider`, `run`, `harness` or `worker`) and, for provider failures, show the report, for example `Provider failure: glm (z.ai) provider_server_error HTTP 500 code 1234, 11 attempts 11:33–12:09 UTC (transient); Run itself is healthy.` with its recommendation. A resumed run that fails again with the same class notes that resuming replays the same native context. Existing fields are unchanged.
+- Early stop on repeated provider server errors. Claude Code `system/api_retry` frames are recorded as `provider_api_retry` events; after `core.provider_error_early_stop` identical consecutive server errors (default 3, 0 disables) Run ends the attempt with `failure_kind` `provider_error` instead of waiting out the harness's retry loop. Rate limits and overload never stop early.
+- Codex `error` notifications and failed turns feed the same provider evidence (attempt count and time window).
+
 ## 0.38.6
 
 ### Fixed

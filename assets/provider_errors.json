@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "about": "Provider error map. Rules are evaluated in order; the first rule whose every present criterion matches decides the class. Criteria: providers (substring of the trusted provider id), codes (provider error code parsed from the error text), status / status_range (HTTP status), native (harness-native error identifiers), kinds (Run failure_kind), text (lowercase substrings of the redacted failure text). A text-only rule applies only when standalone is true, when the text carries an api_marker, or when other provider evidence exists. Sources: z.ai https://docs.z.ai/api-reference/api-code; Codex app-server TurnError.codexErrorInfo; Claude Code SDK assistant error and system api_retry frames.",
+  "classes": {
+    "rate_limited": {
+      "persistence": "transient",
+      "action": "retry_later",
+      "advice": "Retry later; the provider is throttling requests. Lower concurrency or switch to another provider or account if it persists."
+    },
+    "quota_exhausted": {
+      "persistence": "persistent",
+      "action": "switch_provider",
+      "advice": "Switch to another provider or account, or wait for the quota window to reset and then resume with the same agent_id."
+    },
+    "provider_server_error": {
+      "persistence": "transient",
+      "action": "fresh_start_with_summary",
+      "advice": "Start fresh with a summary of the work so far or use another provider; retry later only if the outage is brief. A resume replays the same context and may fail the same way."
+    },
+    "overloaded": {
+      "persistence": "transient",
+      "action": "retry_later",
+      "advice": "Retry later or use another provider; the provider reported that it is overloaded."
+    },
+    "auth_expired": {
+      "persistence": "persistent",
+      "action": "owner_login",
+      "advice": "The owner must refresh this account's credential (/login or a new API key); then resume with the same agent_id."
+    },
+    "logged_out": {
+      "persistence": "persistent",
+      "action": "owner_login",
+      "advice": "The owner must log the harness in for this account (/login); then resume with the same agent_id."
+    },
+    "context_too_long": {
+      "persistence": "persistent",
+      "action": "fresh_start_with_summary",
+      "advice": "Start fresh with a summary or use a model with a larger context window; a resume replays the same oversized context."
+    },
+    "content_rejected": {
+      "persistence": "persistent",
+      "action": "revise_request",
+      "advice": "Revise the task or inputs that triggered the provider's content policy, or use another provider."
+    },
+    "network_timeout": {
+      "persistence": "transient",
+      "action": "retry_later",
+      "advice": "Retry later; if it repeats, check the network path or gateway to the provider."
+    },
+    "unknown_provider_error": {
+      "persistence": "unknown",
+      "action": "inspect",
+      "advice": "Inspect the transcript and failure_text, then retry or switch to another provider."
+    }
+  },
+  "providers": [
+    {"match": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "label": "z.ai"},
+    {"match": ["deepseek"], "label": "DeepSeek"},
+    {"match": ["opencode"], "label": "OpenCode"},
+    {"match": ["claude", "anthropic"], "label": "Anthropic"},
+    {"match": ["codex", "openai"], "label": "OpenAI"}
+  ],
+  "api_markers": [
+    "api error",
+    "api_error",
+    "apierror",
+    "status code",
+    "http status",
+    "upstream",
+    "inference gateway",
+    "provider",
+    "request failed"
+  ],
+  "rules": [
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1000", "1001", "1002", "1003", "1004", "1005"], "class": "auth_expired"},
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1113", "1220", "1308", "1309", "1310", "1311", "1314", "1315", "1316", "1317", "1318", "1319", "1320", "1321"], "class": "quota_exhausted"},
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1302", "1313"], "class": "rate_limited"},
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1305"], "class": "overloaded"},
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1200", "1230", "1234"], "class": "provider_server_error"},
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1261"], "class": "context_too_long"},
+    {"providers": ["glm", "zai", "z.ai", "zhipu", "bigmodel"], "codes": ["1301"], "class": "content_rejected"},
+
+    {"native": ["native.quota_exhausted", "native.billing_unavailable", "codex.usageLimitExceeded", "claude.billing_error"], "class": "quota_exhausted"},
+    {"status": [429], "text": ["usage limit", "insufficient balance", "insufficient_quota", "exceeded your current quota", "quota exceeded"], "class": "quota_exhausted"},
+    {"status": [529], "class": "overloaded"},
+    {"status": [401, 403], "class": "auth_expired"},
+    {"status": [413], "class": "context_too_long"},
+    {"status": [429], "class": "rate_limited"},
+    {"status": [408, 504], "text": ["timed out", "timeout"], "class": "network_timeout"},
+    {"status_range": [500, 599], "class": "provider_server_error"},
+
+    {"native": ["codex.rateLimitExceeded", "claude.rate_limit", "native.throttled"], "class": "rate_limited"},
+    {"native": ["codex.serverOverloaded", "claude.overloaded"], "class": "overloaded"},
+    {"native": ["codex.internalServerError", "claude.server_error"], "class": "provider_server_error"},
+    {"native": ["codex.unauthorized", "claude.authentication_failed", "claude.oauth_org_not_allowed", "claude.account_on_hold", "claude.verification_required", "claude.cloud_credential_error", "native.auth"], "class": "auth_expired"},
+    {"native": ["codex.contextWindowExceeded", "native.context_window"], "class": "context_too_long"},
+    {"native": ["codex.cyberPolicy", "codex.misalignmentPolicyViolation"], "class": "content_rejected"},
+    {"native": ["codex.httpConnectionFailed", "codex.responseStreamConnectionFailed", "codex.responseStreamDisconnected", "codex.responseTooManyFailedAttempts", "native.network"], "class": "network_timeout"},
+
+    {"kinds": ["quota_exhausted", "billing_unavailable", "codex_usageLimitExceeded"], "class": "quota_exhausted"},
+    {"kinds": ["rate_limited", "codex_rateLimitExceeded"], "class": "rate_limited"},
+    {"kinds": ["provider_overloaded", "codex_serverOverloaded"], "class": "overloaded"},
+    {"kinds": ["codex_internalServerError"], "class": "provider_server_error"},
+    {"kinds": ["codex_unauthorized"], "class": "auth_expired"},
+    {"kinds": ["codex_contextWindowExceeded"], "class": "context_too_long"},
+    {"kinds": ["codex_cyberPolicy", "codex_misalignmentPolicyViolation"], "class": "content_rejected"},
+
+    {"standalone": true, "text": ["please run /login", "not logged in", "claude auth login", "run codex login"], "class": "logged_out"},
+    {"standalone": true, "text": ["oauth token has expired", "oauth access token has expired", "oauth access token has been revoked", "failed to authenticate", "invalid api key", "invalid bearer token", "authentication_error", "authentication failed"], "class": "auth_expired"},
+    {"standalone": true, "text": ["usage limit reached", "insufficient balance", "insufficient_quota", "exceeded your current quota", "you've hit your usage limit", "you have hit your usage limit"], "class": "quota_exhausted"},
+    {"standalone": true, "text": ["prompt is too long", "prompt too long", "context_length_exceeded", "maximum context length", "exceeds the context window"], "class": "context_too_long"},
+    {"standalone": true, "text": ["unsafe or sensitive content", "content_policy_violation", "content management policy"], "class": "content_rejected"},
+    {"kinds": ["auth_failed", "auth_error"], "class": "auth_expired"},
+    {"text": ["overloaded_error", "overloaded"], "class": "overloaded"},
+    {"text": ["rate_limit_error", "rate limit", "too many requests"], "class": "rate_limited"},
+    {"text": ["content_filter", "content policy"], "class": "content_rejected"},
+    {"text": ["internal server error", "server_error", "bad gateway", "service unavailable"], "class": "provider_server_error"},
+    {"text": ["timed out", "timeout", "econnreset", "econnrefused", "connection error", "connection reset", "network error", "socket hang up", "fetch failed"], "class": "network_timeout"}
+  ]
+}

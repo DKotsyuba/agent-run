@@ -77,6 +77,8 @@ mod persist_diagnostics;
 mod persist_recovery;
 #[path = "../provider_catalog.rs"]
 mod provider_catalog;
+#[path = "../provider_errors.rs"]
+mod provider_errors;
 #[path = "../provider_ranking.rs"]
 mod provider_ranking;
 #[path = "../quota_adapter_v1.rs"]

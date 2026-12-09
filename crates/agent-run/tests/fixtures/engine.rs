@@ -747,6 +747,31 @@ fn main() {
             json!({"type":"assistant","session_id":session,"message":{"content":[{"type":"text","text":quota_frame.to_string()}]}}),
         );
     }
+    // Claude Code 2.1.339 provider API error frames: `system/api_retry` per
+    // failed call, then the terminal API-error assistant frame and result.
+    // `provider-500` repeats one server error (Run stops it early);
+    // `provider-zai` fails once with the real z.ai 1234 text.
+    if task == "fixture:provider-500" || task == "fixture:provider-zai" {
+        let retries = if task == "fixture:provider-500" { 5 } else { 1 };
+        for attempt in 1..=retries {
+            emit(
+                json!({"type":"system","subtype":"api_retry","attempt":attempt,"max_retries":10,
+                "retry_delay_ms":1,"error_status":500,"error":"server_error","session_id":session,
+                "uuid":format!("retry-{attempt}")}),
+            );
+        }
+        let text = "API Error: 500 [1234][Network error, error id: 20261208112333abc, please try again later] check your inference gateway (api.z.ai).";
+        emit(
+            json!({"type":"assistant","session_id":session,"parent_tool_use_id":null,
+            "error":"server_error","is_api_error_message":true,"api_error_status":500,
+            "message":{"id":"api-error","role":"assistant","content":[{"type":"text","text":text}]}}),
+        );
+        emit(
+            json!({"type":"result","subtype":"success","is_error":true,"api_error_status":500,
+            "session_id":session,"user_message_uuid":result_input,"result":text,"num_turns":1}),
+        );
+        return;
+    }
     if task == "fixture:invalid-result-error-type" {
         emit(
             json!({"type":"result","subtype":"success","is_error":"SOURCE_SECRET",

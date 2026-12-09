@@ -1635,3 +1635,31 @@ mod stats_export_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod provider_error_early_stop_tests {
+    use super::*;
+
+    /// `core.provider_error_early_stop` defaults to 3, accepts 0..=100 and
+    /// stays out of serialized documents while it is the default.
+    #[test]
+    fn early_stop_threshold_defaults_bounds_and_serialization() {
+        let home = tempfile::tempdir().unwrap();
+        let config = ProviderConfig::parse("schema_version=2\n", home.path()).unwrap();
+        assert_eq!(config.core.provider_error_early_stop, 3);
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(
+            serialized["core"]
+                .get("provider_error_early_stop")
+                .is_none()
+        );
+        for (value, ok) in [(0, true), (7, true), (100, true), (101, false)] {
+            let text = format!("schema_version=2\n[core]\nprovider_error_early_stop={value}\n");
+            let parsed = ProviderConfig::parse(&text, home.path());
+            assert_eq!(parsed.is_ok(), ok, "{value}");
+            if let Ok(parsed) = parsed {
+                assert_eq!(parsed.core.provider_error_early_stop, value);
+            }
+        }
+    }
+}

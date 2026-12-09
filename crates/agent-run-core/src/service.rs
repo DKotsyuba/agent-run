@@ -2610,17 +2610,32 @@ impl Service {
             Some(_) => "running",
             None => row.status.as_str(),
         };
-        let Some(path) = &row.answer_path else {
-            return Ok(
-                json!({"agent_id":id,"status":status,"available":false,"path":null,"size_bytes":null,"sha256":null,"content":null,"inline_complete":false,"relative_path":null,"kind":null,"media_type":null,"proof_version":null}),
-            );
+        let mut value = match &row.answer_path {
+            None => {
+                json!({"agent_id":id,"status":status,"available":false,"path":null,"size_bytes":null,"sha256":null,"content":null,"inline_complete":false,"relative_path":null,"kind":null,"media_type":null,"proof_version":null})
+            }
+            Some(path) => {
+                let proof = crate::observation::answer_proof(&row)?;
+                let root = self.home.join("agents").join(id.as_str());
+                let (version, content) = verify::read(&root, &proof, verify::INLINE_ANSWER)?;
+                json!({"agent_id":id,"status":row.status,"available":true,"path":path,"size_bytes":proof.bytes,"sha256":proof.sha256,"inline_complete":content.is_some(),"content":content,"relative_path":path.strip_prefix(&root).ok(),"kind":"agent_answer","media_type":verify::MEDIA_TYPE,"proof_version":version})
+            }
         };
-        let proof = crate::observation::answer_proof(&row)?;
-        let root = self.home.join("agents").join(id.as_str());
-        let (version, content) = verify::read(&root, &proof, verify::INLINE_ANSWER)?;
-        Ok(
-            json!({"agent_id":id,"status":row.status,"available":true,"path":path,"size_bytes":proof.bytes,"sha256":proof.sha256,"inline_complete":content.is_some(),"content":content,"relative_path":path.strip_prefix(&root).ok(),"kind":"agent_answer","media_type":verify::MEDIA_TYPE,"proof_version":version}),
-        )
+        // A failed execution says who failed: the provider (with its
+        // classified report), Run, the harness or the worker.
+        if let (Some(source), provider) = agent_run_store::delivery::failure_attribution(
+            &store.conn,
+            id.as_str(),
+            value["status"].as_str().unwrap_or_default(),
+            row.failure_kind.as_deref(),
+        )? {
+            value["failure_kind"] = json!(row.failure_kind);
+            value["failure_source"] = json!(source);
+            if let Some(provider) = provider {
+                value["provider_failure"] = serde_json::to_value(provider)?;
+            }
+        }
+        Ok(value)
     }
     pub fn transcript(&self, id: &AgentId, cursor: i64, limit: usize) -> Result<Value> {
         Store::open(&self.home)?.transcript(id, cursor, limit)
@@ -2991,6 +3006,20 @@ impl Service {
                 Value::Null
             };
             view["failure_text"] = serde_json::to_value(reason)?;
+        }
+        // Failed executions say who failed; a provider failure carries its
+        // classified report.
+        let (source, provider) = agent_run_store::delivery::failure_attribution(
+            &store.conn,
+            row.id.as_str(),
+            view["status"].as_str().unwrap_or_default(),
+            view["failure_kind"].as_str(),
+        )?;
+        if let Some(source) = source {
+            view["failure_source"] = json!(source);
+        }
+        if let Some(provider) = provider {
+            view["provider_failure"] = serde_json::to_value(provider)?;
         }
         if let Some(lifecycle) = store.worker_lifecycle_view_at(&row.id, observed)? {
             if !row.status.terminal() && row.status == Status::Running {

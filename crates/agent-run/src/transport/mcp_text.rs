@@ -232,6 +232,10 @@ struct AgentTextView {
     failure_kind: String,
     /// Display-safe failure explanation.
     failure_text: String,
+    /// Who caused the failure (`provider`, `run`, `harness`, `worker`).
+    failure_source: String,
+    /// Display lines of a classified provider failure.
+    provider_lines: Vec<String>,
     /// Binding status; missing is unknown rather than false.
     bound: Option<bool>,
     /// Durable state or explicit unknown.
@@ -372,6 +376,12 @@ struct AnswerTextView {
     kind: Option<String>,
     /// Optional media type.
     media_type: Option<String>,
+    /// Failure classification of a failed execution.
+    failure_kind: Option<String>,
+    /// Who caused the failure (`provider`, `run`, `harness`, `worker`).
+    failure_source: Option<String>,
+    /// Display lines of a classified provider failure.
+    provider_lines: Vec<String>,
 }
 
 /// Exact trusted guide/document text through the same bounded embedded template.
@@ -1499,6 +1509,8 @@ fn agent_fields(view: &Value) -> Value {
         "task": view["task_summary"].as_str().filter(|s| !s.is_empty()).map(label).unwrap_or_default(),
         "failure_kind": text("failure_kind"),
         "failure_text": view["failure_text"].as_str().filter(|s| !s.is_empty()).map(label).unwrap_or_default(),
+        "failure_source": text("failure_source"),
+        "provider_lines": provider_lines(&view["provider_failure"]),
         "bound": view["delivery"]["bound"].as_bool(),
         "delivery_state": view["delivery"]["state"].as_str().unwrap_or("unknown"),
         "delivery_error": view["delivery"]["last_error"]
@@ -1510,6 +1522,22 @@ fn agent_fields(view: &Value) -> Value {
             .is_some_and(|cleanup| !cleanup["confirmed"].as_bool().unwrap_or(false)),
         "process_state": view["process_state"].as_str().map(exact_display).unwrap_or_default(),
     })
+}
+
+/// Display lines of a valid provider failure report; empty when absent or
+/// invalid, so a malformed stored report never reaches the text.
+fn provider_lines(value: &Value) -> Vec<String> {
+    serde_json::from_value::<agent_run_domain::provider_failure::ProviderFailure>(value.clone())
+        .ok()
+        .filter(agent_run_domain::provider_failure::ProviderFailure::validate)
+        .map(|failure| {
+            failure
+                .lines()
+                .iter()
+                .map(|line| display_label(line))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Start/resume context: the durable id plus the just-committed snapshot.
@@ -1657,6 +1685,9 @@ fn answer_context(value: &Value) -> Value {
         "relative_path": value["relative_path"].as_str().map(exact_display),
         "size_bytes": value["size_bytes"].as_u64(),
         "kind": value["kind"].as_str(), "media_type": value["media_type"].as_str(),
+        "failure_kind": value["failure_kind"].as_str().map(exact_display),
+        "failure_source": value["failure_source"].as_str().map(exact_display),
+        "provider_lines": provider_lines(&value["provider_failure"]),
     })
 }
 
@@ -2091,6 +2122,48 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("private-execution"), "{page}");
+    }
+
+    /// A provider failure in `list_agents` and `answer` names the source,
+    /// the classified failure and the recommendation; a malformed stored
+    /// report is dropped rather than rendered.
+    #[test]
+    fn provider_failures_are_explicit_in_list_and_answer() {
+        let failure = json!({
+            "class":"provider_server_error","persistence":"transient","provider":"glm",
+            "provider_label":"z.ai","harness":"claude-code","http_status":500,
+            "provider_code":"1234","attempts":11,"first_at":1_796_729_600.0,
+            "last_at":1_796_731_745.0,"action":"fresh_start_with_summary",
+            "advice":"Start fresh with a summary or use another provider."
+        });
+        let mut agent = agent_view();
+        agent["status"] = json!("failed");
+        agent["failure_kind"] = json!("engine_error");
+        agent["failure_source"] = json!("provider");
+        agent["provider_failure"] = failure.clone();
+        let page = text(
+            "list_agents",
+            &json!({"items":[agent],"total":1,"offset":0,"limit":20,"complete":true}),
+        );
+        assert!(page.contains("\n  failure source: provider\n"), "{page}");
+        assert!(page.contains("\n  Provider failure: glm (z.ai) provider_server_error HTTP 500 code 1234, 11 attempts 11:33–12:09 UTC (transient); Run itself is healthy.\n"), "{page}");
+        assert!(
+            page.contains("\n  Recommended: Start fresh with a summary"),
+            "{page}"
+        );
+        let answer = json!({
+            "agent_id":"ag-1","sequence":1,"status":"failed","available":false,
+            "inline_complete":false,"content":null,"path":null,"relative_path":null,
+            "size_bytes":null,"sha256":null,"kind":null,"media_type":null,"proof_version":null,
+            "failure_kind":"engine_error","failure_source":"provider","provider_failure":failure,
+        });
+        let page = text("answer", &answer);
+        assert!(page.contains("- Failure: engine_error\n- Failure source: provider\n- Provider failure: glm (z.ai)"), "{page}");
+        let mut malformed = answer;
+        malformed["provider_failure"]["advice"] = json!("a\nb");
+        let page = text("answer", &malformed);
+        assert!(!page.contains("Provider failure"), "{page}");
+        assert!(page.contains("- Failure source: provider"), "{page}");
     }
 
     /// Minimal agent view proving sparse optional metadata remains renderable.

@@ -145,6 +145,8 @@ fn python_view_dtos_keep_field_order_and_nulls() {
         silence_seconds: None,
         failure_kind: None,
         failure_text: None,
+        failure_source: None,
+        provider_failure: None,
         answer_available: false,
         answer_bytes: None,
         answer_sha256: None,

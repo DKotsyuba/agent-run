@@ -138,7 +138,15 @@ impl Store<'_> {
                 .as_f64()
                 .unwrap_or(phase_started_at);
         }
+        let (failure_source, provider_failure) = crate::delivery::failure_attribution(
+            &self.conn,
+            record.id.as_str(),
+            record.status.as_str(),
+            record.failure_kind.as_deref(),
+        )?;
         Ok(AgentView {
+            failure_source: failure_source.map(str::to_owned),
+            provider_failure,
             health: self.health_view(&record.id)?,
             mcp: selected_mcp(record.identity.as_ref()),
             parent_run_id: None,

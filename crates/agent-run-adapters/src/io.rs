@@ -205,6 +205,9 @@ pub struct Process {
     /// waited (for example during [`Process::observing`]); consumed by the next
     /// checkpoint or [`Process::next`].
     ownership_failure: Option<Error>,
+    /// Provider API errors the harness driver observed in this attempt, and
+    /// the early-stop policy the supervisor set before the driver ran.
+    pub provider_evidence: crate::provider_error::ProviderEvidence,
 }
 impl Process {
     /// Spawns the planned engine with isolated environment and line-framed pipes.
@@ -407,6 +410,7 @@ impl Process {
             ownership_revision: None,
             ownership_pending: None,
             ownership_failure: None,
+            provider_evidence: Default::default(),
         })
     }
 
