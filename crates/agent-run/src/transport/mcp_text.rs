@@ -1006,6 +1006,9 @@ pub fn failure_result(
         return result;
     }
     let public = error.public();
+    if tool == "finish" {
+        return finish_error_result(public.kind, &public.message);
+    }
     let mut result = error_result(public.kind, &public.message);
     if let Some((sequence, status)) = error.sequence_mismatch() {
         result.structured_content = Some(json!({
@@ -1037,13 +1040,26 @@ pub fn public_success_result_with_request(
 /// No raw context, renderer source or error chain reaches the caller.
 #[must_use]
 pub fn error_result(kind: &str, message: &str) -> CallToolResult {
+    error_result_view(kind, label(message))
+}
+
+/// Worker `finish` refusal: the whole bounded public message (at most 512
+/// characters) stays visible, so a field-specific diagnosis and its minimal
+/// valid example are not shortened away. Controls are still escaped.
+#[must_use]
+pub fn finish_error_result(kind: &str, message: &str) -> CallToolResult {
+    error_result_view(kind, label_within(message, 512))
+}
+
+/// Renders one closed error view from an already quoted message.
+fn error_result_view(kind: &str, message: String) -> CallToolResult {
     let view = ErrorTextView {
         kind: if reference(kind) {
             kind.to_owned()
         } else {
             "RuntimeError".into()
         },
-        message: label(message),
+        message,
     };
     let text = render_view("error", &view, budget("error").bytes).unwrap_or_else(|_| {
         "agent-run error RuntimeError: presentation_failed; operation failed.\n".into()
@@ -1313,9 +1329,14 @@ fn display_label(text: &str) -> String {
 /// Quotes a bounded friendly label. Unicode/control/bidi/ANSI formatting is
 /// visible, literal Jinja stays data, and shortening is explicitly marked.
 fn label(text: &str) -> String {
+    label_within(text, 160)
+}
+
+/// [`label`] with an explicit visible-character bound.
+fn label_within(text: &str, limit: usize) -> String {
     let mut visible = String::new();
     for (index, ch) in text.chars().enumerate() {
-        if index == 160 {
+        if index == limit {
             visible.push_str("…[shortened]");
             break;
         }

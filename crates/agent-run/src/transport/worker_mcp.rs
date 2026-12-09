@@ -241,6 +241,12 @@ impl WorkerProxy {
         };
         let arguments = match validated {
             Ok(arguments) => arguments,
+            Err(error) if tool == WorkerTool::Finish => {
+                return super::mcp_text::finish_error_result(
+                    error.public().kind,
+                    &error.public().message,
+                );
+            }
             Err(error) => {
                 return super::mcp_text::error_result(error.public().kind, &error.public().message);
             }
@@ -423,8 +429,18 @@ impl ServerHandler for WorkerProxy {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        // Refused before any broker contact: no catalog proof, intent or event.
+        if request.name == agent_run_domain::worker::WorkerTool::Finish.as_str()
+            && (native_subagent(&context.meta.0.0)
+                || request
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| native_subagent(&meta.0.0)))
+        {
+            return Ok(subagent_finish_refusal().into());
+        }
         self.register_catalog().await;
         let input = Value::Object(request.arguments.unwrap_or_default());
         if self
@@ -439,6 +455,50 @@ impl ServerHandler for WorkerProxy {
         }
         Ok(self.call(&request.name, input).await.into())
     }
+}
+
+/// Refusal shown to a native subagent thread that calls `finish`.
+pub const SUBAGENT_FINISH_REFUSAL: &str =
+    "You are a subagent: report to your parent thread; only the root agent may call finish.";
+
+/// Request `_meta` key under which Codex attaches its per-turn identity to
+/// every MCP tool call (`codex-rs/core/src/mcp_tool_call.rs`).
+const CODEX_TURN_METADATA: &str = "x-codex-turn-metadata";
+
+/// True when harness-attached request metadata places the call in a native
+/// subagent thread rather than the root thread the supervisor started.
+///
+/// Codex (verified against 0.167.1 source) copies the thread's identity into
+/// `_meta["x-codex-turn-metadata"]`: spawned, review, compact and other
+/// subagent threads carry `subagent_kind` and spawned ones `parent_thread_id`;
+/// the root thread carries neither. `_meta` is written by the harness, not the
+/// model. Missing or unrecognised metadata (other harnesses, older Codex)
+/// keeps the historical root behaviour, so a root call is never refused here.
+fn native_subagent(meta: &serde_json::Map<String, Value>) -> bool {
+    let parsed;
+    let turn = match meta.get(CODEX_TURN_METADATA) {
+        Some(Value::Object(turn)) => turn,
+        Some(Value::String(text)) if text.len() <= 64 * 1024 => {
+            match serde_json::from_str::<Value>(text) {
+                Ok(Value::Object(turn)) => {
+                    parsed = turn;
+                    &parsed
+                }
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    ["parent_thread_id", "subagent_kind"].iter().any(|key| {
+        turn.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+/// The side-effect-free tool error for a subagent `finish`.
+fn subagent_finish_refusal() -> CallToolResult {
+    super::mcp_text::finish_error_result("PreconditionFailed", SUBAGENT_FINISH_REFUSAL)
 }
 
 /// Largest private worker context file accepted (a handful of short names).
@@ -950,6 +1010,148 @@ mod tests {
             json!({"summary":"Plain.","status":"done"})
         );
         assert_eq!(calls[1].1["input"], structured);
+    }
+
+    /// Codex turn metadata identifies subagent threads by `parent_thread_id`
+    /// or `subagent_kind`; root, absent and malformed metadata stay root.
+    #[test]
+    fn native_subagent_reads_only_codex_subagent_lineage() {
+        let meta = |value: Value| value.as_object().unwrap().clone();
+        let root =
+            json!({"x-codex-turn-metadata":{"session_id":"s","thread_id":"root","turn_id":"t"}});
+        assert!(!native_subagent(&meta(root)));
+        assert!(!native_subagent(&meta(json!({}))));
+        assert!(!native_subagent(&meta(
+            json!({"x-codex-turn-metadata":"not json"})
+        )));
+        assert!(!native_subagent(&meta(
+            json!({"x-codex-turn-metadata":{"thread_id":"root","parent_thread_id":""}})
+        )));
+        assert!(native_subagent(&meta(json!({"x-codex-turn-metadata":{
+            "thread_id":"child","parent_thread_id":"root","subagent_kind":"thread_spawn"}}))));
+        assert!(native_subagent(&meta(
+            json!({"x-codex-turn-metadata":{"thread_id":"review","subagent_kind":"review"}})
+        )));
+        assert!(native_subagent(&meta(json!({"x-codex-turn-metadata":
+            "{\"thread_id\":\"child\",\"parent_thread_id\":\"root\"}"}))));
+    }
+
+    /// Two native threads share one worker MCP: the subagent's `finish` is
+    /// refused before any broker contact (no catalog proof, intent or event),
+    /// with the fixed instruction; the root thread's `finish` reaches the broker.
+    #[tokio::test]
+    async fn subagent_finish_is_refused_and_root_finish_is_forwarded() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let broker = Arc::new(Broker::default());
+        let proxy = WorkerProxy {
+            broker: broker.clone(),
+            run_id: "ag-20260928-000000-0000000001".parse().unwrap(),
+            attempt_id: "attempt".into(),
+            token: "a".repeat(64),
+            catalog_registered: Arc::new(AtomicBool::new(false)),
+            research: false,
+            explicit_finish: true,
+            watch_process: false,
+            managed: false,
+            pool_tools: Arc::default(),
+            pooled: false,
+        };
+        let (mut input_writer, input_reader) = tokio::io::duplex(64 * 1024);
+        let (output_writer, output_reader) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            proxy
+                .serve((input_reader, output_writer))
+                .await
+                .unwrap()
+                .waiting()
+                .await
+        });
+        let mut output = BufReader::new(output_reader);
+        let mut call = async |id: u64, turn: Value| -> Value {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"finish","arguments":{"summary":"Done."},
+            "_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{},
+                "callId":"call",
+                "x-codex-turn-metadata":turn
+            }}});
+            input_writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                output.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let child = call(
+            1,
+            json!({"session_id":"root","thread_id":"child","parent_thread_id":"root",
+                "subagent_kind":"thread_spawn"}),
+        )
+        .await;
+        assert_eq!(child["result"]["isError"], true, "{child}");
+        assert!(
+            child.to_string().contains(SUBAGENT_FINISH_REFUSAL),
+            "{child}"
+        );
+        assert!(broker.0.lock().unwrap().is_empty());
+        let root = call(2, json!({"session_id":"root","thread_id":"root"})).await;
+        assert!(root.get("result").is_some(), "{root}");
+        {
+            let calls = broker.0.lock().unwrap();
+            let finishes: Vec<_> = calls
+                .iter()
+                .filter(|(method, params)| {
+                    method == agent_run_domain::worker::TOOL_METHOD && params["tool"] == "finish"
+                })
+                .collect();
+            assert_eq!(finishes.len(), 1);
+            assert_eq!(
+                finishes[0].1["input"],
+                json!({"summary":"Done.","status":"done"})
+            );
+        }
+        drop(input_writer);
+        let _ = server.await;
+    }
+
+    /// Finish validation refusals keep the whole field diagnosis and example
+    /// visible instead of the generic 160-character error label.
+    #[tokio::test]
+    async fn finish_refusal_shows_field_and_example() {
+        let proxy = WorkerProxy {
+            broker: Arc::new(Broker::default()),
+            run_id: "ag-20260928-000000-0000000001".parse().unwrap(),
+            attempt_id: "attempt".into(),
+            token: "a".repeat(64),
+            catalog_registered: Arc::new(AtomicBool::new(false)),
+            research: false,
+            explicit_finish: true,
+            watch_process: false,
+            managed: false,
+            pool_tools: Arc::default(),
+            pooled: false,
+        };
+        let result = proxy
+            .call(
+                "finish",
+                json!({"status":"done","summary":"Done.","changes":"none","next":"none"}),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let value = serde_json::to_value(&result).unwrap();
+        let text = value["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("checks, unverified"), "{text}");
+        assert!(text.contains("Minimal valid example"), "{text}");
+        assert!(text.contains(r#"\"next\":\"none\"}"#), "{text}");
+        assert!(!text.contains("[shortened]"), "{text}");
     }
 
     /// Launch-selected pooled discovery stays authoritative after two proof timeouts.
