@@ -4,6 +4,12 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.38.8
+
+### Fixed
+
+- A broker restarted after `SIGKILL` no longer reports an unexplained `API socket is already in use`. The bind refusals for the API, writer, shared and operator sockets now name the processes that still hold the bind lock or listener (`API socket is already in use (held by pid N (cmd))`, `another broker is listening (held by pid N (cmd))`, Linux), so a live broker is told apart from a survivor of the terminated one. Replacement of a stale socket with no listener and no lock holder, and refusal of a live listener or live lock holder, are unchanged and now covered by real-broker `SIGKILL` and live-broker regression tests, plus a test that a forked child inheriting the lock keeps it busy until it exits while exec'd children never inherit it.
+
 ## 0.38.6
 
 ### Fixed
