@@ -1354,6 +1354,7 @@
           "status":{"enum":["created","starting","running","cancelling","succeeded","failed","timed_out","cancelled","lost"]},
           "created_at":{"type":"number"},"started_at":{"type":["number","null"]},"finished_at":{"type":["number","null"]},"elapsed_seconds":{"type":"number"},
           "last_progress_at":{"type":["number","null"]},"silence_seconds":{"type":["number","null"]},"failure_kind":{"type":["string","null"]},"failure_text":{"type":"null"},
+          "failure_source":{"enum":["provider","run","harness","worker"]},"provider_failure":{"type":"object"},
           "answer_available":{"type":"boolean"},"answer_bytes":{"type":["integer","null"]},"answer_sha256":{"type":["string","null"]},"effort":{"type":["string","null"]},
           "delivery":{"type":"object","additionalProperties":false,"properties":{
             "agent_id":{"type":"string"},"bound":{"type":"boolean"},"orchestrator_session_id":{"type":["string","null"]},"notification_id":{"type":["string","null"]},

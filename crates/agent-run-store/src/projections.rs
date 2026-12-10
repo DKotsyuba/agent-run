@@ -147,7 +147,15 @@ impl Store<'_> {
         if wait.is_some() && phase == "idle" {
             phase = "waiting".into();
         }
+        let (failure_source, provider_failure) = crate::delivery::failure_attribution(
+            &self.conn,
+            record.id.as_str(),
+            record.status.as_str(),
+            record.failure_kind.as_deref(),
+        )?;
         Ok(AgentView {
+            failure_source: failure_source.map(str::to_owned),
+            provider_failure,
             health: self.health_view(&record.id)?,
             wait: wait.map(|wait| wait.view()),
             mcp: selected_mcp(record.identity.as_ref()),

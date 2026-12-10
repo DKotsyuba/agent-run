@@ -2221,6 +2221,15 @@ async fn run_inner(
                 let u = p.pointer("/tokenUsage/total").unwrap_or(&Value::Null);
                 usage = Some(token_usage_event(u));
             }
+            "error" if event_turn == Some(turn_id.as_str()) => {
+                // A failed provider call of this turn (retried when
+                // `willRetry`); the structured code feeds provider evidence.
+                let (native, status) = crate::adapters::provider_error::codex_native(&p["error"]);
+                process
+                    .provider_evidence
+                    .api_error(status, native, crate::domain::now());
+                record_native_event(process, store, &record.id, method, p).await?;
+            }
             "turn/completed" => {
                 if event_turn != Some(turn_id.as_str()) {
                     continue;
@@ -2309,6 +2318,11 @@ async fn run_inner(
                 }
                 let native_failure = (turn.get("status").and_then(Value::as_str) == Some("failed"))
                     .then(|| crate::adapters::native_failure::codex_turn_error(&turn["error"]));
+                if native_failure.is_some() {
+                    let (native, status) =
+                        crate::adapters::provider_error::codex_native(&turn["error"]);
+                    process.provider_evidence.terminal(status, native);
+                }
                 if record.request.explicit_finish
                     && (outcome.status == Status::Succeeded
                         || (turn.get("status").and_then(Value::as_str) == Some("interrupted")

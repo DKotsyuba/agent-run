@@ -11,6 +11,10 @@ retired core lifetime/warning keys are rejected in live configuration. Historica
 requests and snapshots remain readable after the schema-28 upgrade. Collector,
 service and transport operation timeouts remain separate.
 
+`[core] provider_error_early_stop = 3` stops an attempt after that many
+identical consecutive provider server errors reported by Claude Code instead
+of waiting out its retry loop; 0 disables, at most 100.
+
 ```toml
 schema_version = 2
 [harnesses.codex]

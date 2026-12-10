@@ -355,6 +355,8 @@ fn notice() -> Notice {
         model: Some("fixture".into()),
         effort: None,
         failure_kind: None,
+        failure_source: None,
+        provider_failure: None,
     }
 }
 /// Mirrors Python `tests/test_delivery_base.py::test_untrusted_or_nonterminal_values_are_refused`

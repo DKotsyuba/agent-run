@@ -1616,6 +1616,31 @@ async fn run_inner(
         }
         // Only top-level protocol frames feed the native signal state.
         signals.observe(&v);
+        // Provider API errors of the main loop feed the attempt's provider
+        // evidence; repeated identical server errors may end it early.
+        if v["parent_tool_use_id"].is_null()
+            && let Some(early) = observe_provider_frame(process, store, record, &v).await?
+        {
+            process
+                .observing(flush_assistant(
+                    store,
+                    &record.id,
+                    &mut assistant_redactor,
+                    message_id.as_deref(),
+                    None,
+                ))
+                .await?;
+            process.input.take();
+            let mut outcome = Outcome::failure("provider_error");
+            outcome.runtime_session_id = session.clone();
+            outcome.failure_text = Some(early);
+            return Ok(EngineResult {
+                native_failure: None,
+                outcome,
+                answer: None,
+                usage: None,
+            });
+        }
         // Subagent frames name their parent tool call; task metrics exclude them.
         let parent_tool = v
             .get("parent_tool_use_id")
@@ -2033,6 +2058,104 @@ async fn run_inner(
             }
             _ => {}
         }
+    }
+}
+
+/// Records Claude Code provider API error evidence from one top-level
+/// frame: `system/api_retry` (one failed call the harness will retry), an
+/// assistant frame flagged `is_api_error_message` (the terminal failed call),
+/// and the result's `api_error_status`; any other assistant output or a
+/// message start ends a streak of identical errors. Each retry is journaled
+/// as a content-free `provider_api_retry` event. Returns the failure text
+/// when the configured number of identical consecutive server errors was
+/// reached and no explicit finish was accepted, so the caller stops the
+/// attempt instead of waiting out the harness's retry loop.
+async fn observe_provider_frame(
+    process: &mut Process,
+    store: &mut Persist,
+    record: &Record,
+    frame: &Value,
+) -> Result<Option<String>> {
+    let status = |key: &str| {
+        frame[key]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|s| (100..=599).contains(s))
+    };
+    let native = frame["error"]
+        .as_str()
+        .filter(|e| {
+            (1..=40).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .map(|e| format!("claude.{e}"));
+    match (frame["type"].as_str(), frame["subtype"].as_str()) {
+        (Some("system"), Some("api_retry")) => {
+            let status = status("error_status");
+            let streak =
+                process
+                    .provider_evidence
+                    .api_error(status, native.clone(), crate::domain::now());
+            process
+                .observing(store.event(
+                    &record.id,
+                    "provider_api_retry",
+                    &json!({
+                        "attempt": frame["attempt"].as_u64(),
+                        "max_retries": frame["max_retries"].as_u64(),
+                        "retry_delay_ms": frame["retry_delay_ms"].as_u64(),
+                        "error_status": status,
+                        "error": native,
+                        "streak": streak,
+                    }),
+                ))
+                .await?;
+            if !process
+                .provider_evidence
+                .should_stop(streak, status, native.as_deref())
+                || (record.request.explicit_finish
+                    && store.worker_finish_intent(&record.id, false)?.is_some())
+            {
+                return Ok(None);
+            }
+            process.provider_evidence.early_stopped = true;
+            process
+                .observing(store.event(
+                    &record.id,
+                    "provider_early_stop",
+                    &json!({"streak": streak, "error_status": status, "error": native}),
+                ))
+                .await?;
+            let status = status.map_or_else(|| "no HTTP status".into(), |s| format!("HTTP {s}"));
+            let native = native.as_deref().unwrap_or("unclassified");
+            Ok(Some(format!(
+                "Run stopped the attempt after {streak} identical consecutive provider errors ({status}, {native}) instead of waiting for the harness retry loop."
+            )))
+        }
+        (Some("assistant"), _) if frame["is_api_error_message"] == true => {
+            process.provider_evidence.api_error(
+                status("api_error_status"),
+                native,
+                crate::domain::now(),
+            );
+            Ok(None)
+        }
+        (Some("assistant"), _) => {
+            process.provider_evidence.progressed();
+            Ok(None)
+        }
+        (Some("stream_event"), _)
+            if frame.pointer("/event/type").and_then(Value::as_str) == Some("message_start") =>
+        {
+            process.provider_evidence.progressed();
+            Ok(None)
+        }
+        (Some("result"), _) => {
+            process
+                .provider_evidence
+                .terminal(status("api_error_status"), None);
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }
 

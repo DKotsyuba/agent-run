@@ -28,6 +28,8 @@ pub mod owner_v2;
 pub mod pool_chat;
 pub mod process_watch;
 mod provider_connection;
+/// Provider failure report and failure-source attribution.
+pub mod provider_failure;
 pub mod provider_start;
 /// Draft bounded database-only execution status proofs.
 pub mod status;

@@ -988,6 +988,7 @@ async fn execute(home: &Path, id: &AgentId, store: &mut Persist) -> Result<()> {
         .event(id, "phase", &json!({"phase":"spawning"}))
         .await?;
     let mut process = Process::spawn(&plan)?;
+    process.provider_evidence.early_stop_after = identity.config.core.provider_error_early_stop;
     // From this point EVERY path must clean up before returning, including a
     // database failure immediately after spawning the engine.
     let execution = async {
@@ -2460,6 +2461,8 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                     .await);
                 }
             };
+        process.provider_evidence.early_stop_after =
+            identity.provider_config.core.provider_error_early_stop;
         let switched = continuing.is_some();
         let execution = async {
             // The spawned engine is observed (exit, descendants, escalation)
@@ -2832,6 +2835,9 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                 Err(FailoverError::Persistence(error)) => return Err(error),
             }
         }
+        if result.outcome.status == Status::Failed {
+            record_provider_failure(store, id, &row, &identity, &process, &result).await?;
+        }
         if row.request.explicit_finish {
             // Only an observed native receipt publishes the exact result,
             // for failed runs too; a lost reply leaves the run answerless.
@@ -2893,6 +2899,46 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         commands::complete_terminal_persisted(store, id).await?;
         return Ok(());
     }
+}
+
+/// Classifies a failed attempt through the provider error map and records
+/// the diagnostic `provider_failure` event when the provider caused it. The
+/// report marks a resumed execution whose parent failed with the same class,
+/// because the resume replayed the same native context. Never changes the
+/// outcome, failover or cooldown decisions.
+async fn record_provider_failure(
+    store: &mut Persist,
+    id: &AgentId,
+    row: &crate::state::Record,
+    identity: &ProviderLaunchIdentity,
+    process: &adapters::io::Process,
+    result: &adapters::EngineResult,
+) -> Result<()> {
+    let Some(mut failure) =
+        adapters::provider_error::report(&adapters::provider_error::FailedAttempt {
+            provider: identity.authority.provider.as_str(),
+            harness: identity.authority.harness.as_str(),
+            failure_kind: result.outcome.failure_kind.as_deref(),
+            failure_text: result.outcome.failure_text.as_deref(),
+            native_failure: result.native_failure.as_ref(),
+            evidence: &process.provider_evidence,
+        })
+    else {
+        return Ok(());
+    };
+    use agent_run_domain::provider_failure::{PROVIDER_FAILURE_EVENT, ProviderFailure};
+    if let Some(parent) = &row.parent_agent_id {
+        // Best effort: an unreadable parent report only omits the note.
+        failure.repeated_after_resume = store
+            .last_event(parent, PROVIDER_FAILURE_EVENT)
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_value::<ProviderFailure>(value).ok())
+            .is_some_and(|previous| previous.class == failure.class);
+    }
+    store
+        .event(id, PROVIDER_FAILURE_EVENT, &serde_json::to_value(&failure)?)
+        .await
 }
 
 /// The explicit internal control turn a switched attempt sends to continue

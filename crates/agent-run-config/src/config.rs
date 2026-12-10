@@ -124,11 +124,24 @@ pub fn historical_config(mut document: serde_json::Value) -> serde_json::Value {
 pub struct Core {
     /// Maximum concurrent admitted executions; defaults to six.
     pub max_active_agents: usize,
+    /// Identical consecutive provider server errors (HTTP 5xx, z.ai 1234,
+    /// Claude `server_error`) after which Run stops an attempt instead of
+    /// waiting out the harness's own retry loop; 0 disables, at most 100.
+    /// Applies where the harness exposes its retries (Claude Code).
+    #[serde(skip_serializing_if = "is_default_early_stop")]
+    pub provider_error_early_stop: u32,
+}
+/// Default for [`Core::provider_error_early_stop`].
+pub const DEFAULT_PROVIDER_ERROR_EARLY_STOP: u32 = 3;
+/// Keeps serialized documents unchanged while the default applies.
+fn is_default_early_stop(value: &u32) -> bool {
+    *value == DEFAULT_PROVIDER_ERROR_EARLY_STOP
 }
 impl Default for Core {
     fn default() -> Self {
         Self {
             max_active_agents: 6,
+            provider_error_early_stop: DEFAULT_PROVIDER_ERROR_EARLY_STOP,
         }
     }
 }
@@ -675,6 +688,9 @@ impl Config {
         }
         if self.core.max_active_agents == 0 || self.core.max_active_agents > 4096 {
             return Err(invalid("max_active_agents must be 1..4096"));
+        }
+        if self.core.provider_error_early_stop > 100 {
+            return Err(invalid("provider_error_early_stop must be 0..100"));
         }
         if self.capacity.collect_interval_seconds == 0
             || self.capacity.sample_retention == 0

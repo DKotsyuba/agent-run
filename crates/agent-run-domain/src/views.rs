@@ -111,6 +111,13 @@ pub struct AgentView {
     pub failure_kind: Option<String>,
     /// Bounded explanatory failure text, when any.
     pub failure_text: Option<String>,
+    /// Who caused a failed, timed-out or lost execution: `provider`, `run`,
+    /// `harness` or `worker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_source: Option<String>,
+    /// Classified provider failure when the provider caused the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<crate::provider_failure::ProviderFailure>,
     /// Whether a sealed answer path exists.
     pub answer_available: bool,
     /// Sealed answer byte count, when available.

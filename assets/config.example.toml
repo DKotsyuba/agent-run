@@ -4,6 +4,9 @@ schema_version = 1
 
 [core]
 max_active_agents = 6
+# Stop an attempt after this many identical consecutive provider server
+# errors reported by the harness (0 disables; default 3).
+# provider_error_early_stop = 3
 # Agents run until native completion, failure or explicit cancellation.
 
 [capacity]

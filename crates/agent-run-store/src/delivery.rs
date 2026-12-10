@@ -430,6 +430,8 @@ fn claim_payload(tx: &Connection, delivery_id: &str, agent_id: Option<&str>) -> 
     if !status.terminal() || delivery_id.trim().is_empty() || delivery_id.len() > 512 {
         return Err(invalid("invalid completion lifecycle fields"));
     }
+    let (failure_source, provider_failure) =
+        failure_attribution(tx, agent_id, status.as_str(), failure_kind.as_deref())?;
     let root: AgentId = root.parse()?;
     let run: AgentId = agent_id.parse()?;
     Ok(json!({
@@ -445,8 +447,44 @@ fn claim_payload(tx: &Connection, delivery_id: &str, agent_id: Option<&str>) -> 
             "model": bounded(Some(model)),
             "effort": effort,
             "failure_kind": failure_kind,
+            "failure_source": failure_source,
+            "provider_failure": provider_failure,
         }
     }))
+}
+
+/// The failure source and the recorded, still valid provider failure of a
+/// failed, timed-out or lost execution; both absent otherwise. A stored
+/// report that no longer validates is ignored rather than failing delivery.
+pub fn failure_attribution(
+    conn: &rusqlite::Connection,
+    execution: &str,
+    status: &str,
+    failure_kind: Option<&str>,
+) -> Result<(
+    Option<&'static str>,
+    Option<agent_run_domain::provider_failure::ProviderFailure>,
+)> {
+    use agent_run_domain::provider_failure::{
+        PROVIDER_FAILURE_EVENT, ProviderFailure, failure_source,
+    };
+    if !matches!(status, "failed" | "timed_out" | "lost") {
+        return Ok((None, None));
+    }
+    let provider = conn
+        .query_row(
+            "SELECT data_json FROM events WHERE agent_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
+            [execution, PROVIDER_FAILURE_EVENT],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<ProviderFailure>(&raw).ok())
+        .filter(ProviderFailure::validate);
+    let source = failure_source(status, failure_kind, provider.is_some());
+    // A worker's own verdict keeps the provider report out of attribution.
+    let provider = provider
+        .filter(|_| source == Some(agent_run_domain::provider_failure::FailureSource::Provider));
+    Ok((source.map(|source| source.as_str()), provider))
 }
 
 impl Store<'_> {
