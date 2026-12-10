@@ -1586,7 +1586,7 @@ fn pool_chat_worker_relay_preserves_schema_content_and_authenticated_identity() 
     old_peer.finish();
 
     let definitions = list(&mut member);
-    let base = agent_run_domain::worker::finish_tools_json(false);
+    let base = agent_run_domain::worker::wait_tools_json();
     assert_eq!(definitions.as_array().unwrap()[..base.len()], base);
     assert_eq!(
         definitions.as_array().unwrap()[base.len()..],
@@ -1713,4 +1713,156 @@ fn process_watch_mcp_discovery_and_broker_refusal() {
     assert_eq!(denied["result"]["isError"], true);
     assert!(!denied.to_string().contains(&"a".repeat(64)));
     mcp.finish();
+}
+
+/// One JSON-RPC exchange on the broker's API socket.
+fn socket_call(home: &Path, id: u64, method: &str, params: Value) -> Value {
+    let mut socket = std::os::unix::net::UnixStream::connect(home.join("api.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    writeln!(
+        socket,
+        "{}",
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Native-completion wake texts queued for the run, read without the broker.
+fn wake_texts(home: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        home.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut statement = conn
+        .prepare("SELECT json_extract(payload_json,'$.text') FROM commands WHERE kind='steer' AND json_extract(payload_json,'$.native_completion')=1 ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The `wait` tool end to end through the real broker: a pid of the worker's own
+/// process tree is admitted, shown as waiting in list_agents and woken on exit;
+/// a foreign pid is refused; a timeout wakes too.
+#[test]
+fn wait_tool_wakes_on_own_pid_exit_refuses_foreign_and_times_out() {
+    let mut harness = Harness::new();
+    let id: agent_run_domain::domain::AgentId = "ag-20261018-000000-0123456788".parse().unwrap();
+    let token = "a".repeat(64);
+    // The test process stands in for the worker's root; its child is "own", an
+    // orphan of a short-lived shell is not.
+    let mut own = Command::new("sleep").arg("600").spawn().unwrap();
+    let foreign_pid: i32 = {
+        let mut shell = Command::new("sh")
+            .args(["-c", "sleep 600 >/dev/null 2>&1 & echo $!"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        shell.wait().unwrap();
+        line.trim().parse().unwrap()
+    };
+    {
+        let mut store = agent_run_store::fixture::open(&harness.home).unwrap();
+        let me = agent_run_platform::process::inspect(std::process::id() as i32).unwrap();
+        let request = json!({"runtime":"codex","model":"fixture","profile":"review","task":"fixture only","workdir":harness.home,"explicit_finish":true,"idle_ping":"observe"});
+        store.conn.execute("INSERT INTO agents(id,runtime,model,profile,task,task_summary,workdir,request_json,status,created_at,config_revision,root_agent_id,supervisor_pid,supervisor_identity,supervisor_birth_time) VALUES(?,'codex','fixture','review','fixture only','fixture only',?,?,'running',100,'fixture',?,?,?,?)",rusqlite::params![id.as_str(),harness.home.to_str().unwrap(),request.to_string(),id.as_str(),me.pid,me.token,me.birth]).unwrap();
+        store.conn.execute("INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active) VALUES('attempt',?,1,'running','{}',100,1)",[id.as_str()]).unwrap();
+        store.conn.execute("INSERT INTO process_ownership(owner_kind,owner_id,leader_json,descendants_observed,updated_at) VALUES('attempt','attempt',?,0,100)",[serde_json::to_string(&me).unwrap()]).unwrap();
+        store
+            .issue_worker_capability(&id, "attempt", &token, 100.0)
+            .unwrap();
+        store
+            .register_worker_catalog(
+                &agent_run_domain::worker::WorkerCatalogProof {
+                    run_id: id.clone(),
+                    attempt_id: "attempt".into(),
+                    token: token.clone(),
+                    version: agent_run_domain::worker::WAIT_CATALOG_VERSION,
+                    digest: agent_run_domain::worker::wait_catalog_digest(),
+                },
+                100.0,
+            )
+            .unwrap();
+        store.conn.execute("INSERT INTO events(agent_id,attempt_id,at,kind,data_json) VALUES(?,'attempt',100,'native_tool_observer_v1','{}')",[id.as_str()]).unwrap();
+        store.begin_worker_lifecycle(&id, "attempt", 100.0).unwrap();
+        store.worker_turn(&id, true, 101.0).unwrap();
+    }
+    harness.start_broker();
+    let wait = |request: u64, input: Value| {
+        socket_call(
+            &harness.home,
+            request,
+            agent_run_domain::worker::TOOL_METHOD,
+            json!({"run_id":id,"attempt_id":"attempt","token":token,"tool":"wait","input":input}),
+        )
+    };
+    // A process outside the worker's tree is refused and nothing is recorded.
+    let refused = wait(1, json!({"reason":"not mine","pid":foreign_pid}));
+    assert!(refused.get("error").is_some(), "{refused}");
+    assert!(
+        refused.to_string().contains("own process tree"),
+        "{refused}"
+    );
+    // Its own child is admitted and shown as waiting.
+    let own_pid = own.id() as i32;
+    let accepted = wait(
+        2,
+        json!({"reason":"sleeping job","pid":own_pid,"timeout_seconds":300}),
+    );
+    assert_eq!(accepted["result"]["state"], "waiting", "{accepted}");
+    assert_eq!(accepted["result"]["pid"], own_pid);
+    let listed = socket_call(
+        &harness.home,
+        3,
+        "list_agents",
+        json!({"active":true,"limit":20}),
+    );
+    let item = &listed["result"]["items"][0];
+    assert_eq!(item["phase"], "waiting", "{listed}");
+    assert_eq!(item["wait"]["reason"], "sleeping job");
+    assert_eq!(item["wait"]["pid"], own_pid);
+    assert!(wake_texts(&harness.home).is_empty());
+    // Its exit wakes the worker once.
+    own.kill().unwrap();
+    own.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let woke = loop {
+        let texts = wake_texts(&harness.home);
+        if !texts.is_empty() {
+            break texts;
+        }
+        assert!(Instant::now() < deadline, "no wake after the pid exited");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(woke.len(), 1);
+    assert!(
+        woke[0].contains(&format!("Wait ended: pid {own_pid} exited")),
+        "{woke:?}"
+    );
+    // A pid-less wait with a short timeout wakes by timeout.
+    let timed = wait(4, json!({"reason":"external event","timeout_seconds":1}));
+    assert_eq!(timed["result"]["state"], "waiting", "{timed}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let both = loop {
+        let texts = wake_texts(&harness.home);
+        if texts.len() == 2 {
+            break texts;
+        }
+        assert!(Instant::now() < deadline, "no wake after the timeout");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(both[1].contains("Wait timed out"), "{both:?}");
+    let _ = Command::new("kill").arg(foreign_pid.to_string()).status();
 }

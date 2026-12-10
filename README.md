@@ -247,8 +247,8 @@ The broker records the operator UID, time and reason. Resume quota-exhausted
 work with the same agent ID once capacity returns.
 
 New schema-2 workers receive a separate built-in MCP: `notify_orchestrator`,
-plus `health_reply` and `finish` in explicit-completion mode (research roles
-add `save_report`). Ordinary work MCPs remain profile-controlled.
+plus `health_reply`, `finish` and, for plain workers, `wait` in
+explicit-completion mode (research roles add `save_report`). Ordinary work MCPs remain profile-controlled.
 
 Agent Run 0.32.0 removed its legacy cooperative pools (`start_pool`, `pool`,
 `pool_post`, `pool_replace`, `list_pools`, the worker `pool_*` tools and the

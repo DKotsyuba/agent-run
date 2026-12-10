@@ -68,7 +68,14 @@ struct FakeQuota {
     task: JoinHandle<()>,
     requests: Arc<Mutex<Vec<Value>>>,
     deadlines: Arc<Mutex<Vec<f64>>>,
+    /// Builds the pace reply at the serving clock; absent means an older Quota
+    /// that answers `unsupported_method`. Pace requests are counted separately.
+    pace: Arc<Mutex<Option<PaceReply>>>,
+    pace_requests: Arc<Mutex<usize>>,
 }
+
+/// Synthetic pace reply builder keyed by the service evaluation clock.
+type PaceReply = Box<dyn Fn(f64) -> Value + Send>;
 
 impl FakeQuota {
     /// Serves independent snapshot reads for a synthetic account pair.
@@ -86,13 +93,28 @@ impl FakeQuota {
         let deadlines = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
         let times = deadlines.clone();
+        let pace: Arc<Mutex<Option<PaceReply>>> = Arc::default();
+        let pace_requests = Arc::new(Mutex::new(0usize));
+        let pace_reply = pace.clone();
+        let pace_seen = pace_requests.clone();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request = Vec::new();
                 if stream.read_to_end(&mut request).await.is_err() {
                     continue;
                 }
-                if let Ok(value) = serde_json::from_slice(&request) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&request) {
+                    if value["method"] == "pace_snapshot" {
+                        *pace_seen.lock().unwrap() += 1;
+                        let reply = match pace_reply.lock().unwrap().as_ref() {
+                            Some(build) => build(agent_run_domain::domain::now()),
+                            None => json!({"version":1,"error":"unsupported_method"}),
+                        };
+                        let mut bytes = serde_json::to_vec(&reply).unwrap();
+                        bytes.push(b'\n');
+                        let _ = stream.write_all(&bytes).await;
+                        continue;
+                    }
                     seen.lock().unwrap().push(value);
                 }
                 if matches!(mode, ReplyMode::Timeout) {
@@ -154,7 +176,19 @@ impl FakeQuota {
             task,
             requests,
             deadlines,
+            pace,
+            pace_requests,
         }
+    }
+
+    /// Serves the owner's pace rules; replaces any earlier builder at once.
+    fn set_pace(&self, build: impl Fn(f64) -> Value + Send + 'static) {
+        *self.pace.lock().unwrap() = Some(Box::new(build));
+    }
+
+    /// Removes the owner's rules, as if Quota predated the pace read.
+    fn clear_pace(&self) {
+        *self.pace.lock().unwrap() = None;
     }
 
     /// Stops only this fake listener and waits for its task to finish.
@@ -897,5 +931,214 @@ async fn quota_admission_v2_invalid_writer_reference_is_not_reused() {
         "acct-a"
     );
     assert_eq!(fake.requests.lock().unwrap().len(), 4);
+    fake.stop().await;
+}
+
+/// One synthetic pace reply for `acct-a` and `acct-b` on codex model `m`.
+///
+/// Accounts named in `excluded` carry Quota's owner-exclusion decision
+/// (`blocked`, `owner_excluded`, no score) until `expires`; every other
+/// account is eligible. `other_provider` adds an excluded binding of an
+/// unrelated provider, which must never affect codex.
+fn pace_response(
+    at: f64,
+    excluded: &[&str],
+    expires: Option<f64>,
+    other_provider: Option<&str>,
+) -> Value {
+    let reference = json!({"lane":"codex-weekly","source":"collector","window":"seven_day"});
+    let window = json!({
+        "lane":"codex-weekly","source":"collector","window":"seven_day","label":"7d",
+        "scope":"shared","observed_at":at - 60.0,"valid_until":at + 120.0,"reset_at":at + 3600.0,
+        "last_remaining_percent":50.0,"latched":false,"pace_state":"steady",
+        "reason_code":"on_pace","remaining_percent":50.0,"projection_status":"reliable",
+    });
+    let binding = |provider: &str, blocked: bool| {
+        json!({
+            "provider":provider,"model":"m","native_model":"native-m",
+            "governing_windows":[reference],"binding_window":reference,
+            "pace_state":"steady",
+            "eligibility": if blocked { "blocked" } else { "eligible" },
+            "reason_code": if blocked { "owner_excluded" } else { "on_pace" },
+            "base_score": if blocked { Value::Null } else { json!(1.0) },
+            "effective_multiplier":1.0,
+            "effective_score": if blocked { Value::Null } else { json!(1.0) },
+            "valid_until": at + 120.0, "reserve": null,
+            "priority_expires_at": if blocked { json!(expires) } else { Value::Null },
+            "evidence":"fresh",
+        })
+    };
+    let accounts: Vec<Value> = ["acct-a", "acct-b"]
+        .into_iter()
+        .map(|id| {
+            let mut bindings = vec![binding("codex", excluded.contains(&id))];
+            if let Some(provider) = other_provider {
+                bindings.push(binding(provider, true));
+            }
+            json!({"account":id,"windows":[window],"bindings":bindings})
+        })
+        .collect();
+    json!({"version":1,"result":{
+        "schema_version":1,"pace_policy_version":1,
+        "source_epoch":"0123456789abcdef0123456789abcdef","revision":12,
+        "config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "priority_revision":1,"evaluated_at":at,"reevaluate_at":at + 60.0,
+        "coverage":{"state":"complete","unobserved":[],"last_collection":null},
+        "accounts":accounts,
+    }})
+}
+
+/// An owner-excluded provider is refused with its own typed error, never as quota exhaustion.
+fn assert_owner_excluded(result: Result<Value, Error>) {
+    let error = result.expect_err("owner exclusion must refuse admission");
+    assert!(
+        matches!(
+            &error,
+            Error::QuotaAdmission(
+                agent_run_domain::catalog::QuotaAdmissionError::OwnerExcluded { provider, model }
+            ) if provider.as_str() == "codex" && model == "m"
+        ),
+        "{error:?}"
+    );
+    let public = error.public();
+    assert_eq!(public.kind, "owner_excluded");
+    assert!(
+        public
+            .message
+            .contains("provider codex is excluded by the owner in Agent Quota"),
+        "{}",
+        public.message
+    );
+    assert!(!public.message.contains("exhausted"));
+    assert!(!public.message.contains("reset"));
+}
+
+/// Rows in `agents`, proving a refused admission left no durable effect.
+fn agent_count(home: &Path) -> i64 {
+    agent_run_store::fixture::open(home)
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// An excluded provider is refused for auto and pinned starts and batches, even
+/// with paid credits, and is admitted again as soon as Quota lifts the rule.
+#[tokio::test]
+async fn owner_excluded_provider_is_refused_at_every_start_even_with_credits() {
+    let fake = FakeQuota::start(ReplyMode::CreditBalance {
+        raw: r#"{"has_credits":true,"unlimited":false,"balance":"42.50"}"#,
+        window_alternative: false,
+    });
+    let home = home(Some(&fake.path), 8);
+    let writer = common::writer::Harness::start(home.path());
+    let service = Service::new(home.path().to_path_buf()).with_writer(writer.broker());
+
+    // Without a rule both exhausted accounts are credit-backed and admit.
+    let before = service
+        .admit_provider(request(home.path(), "credit-before"))
+        .await
+        .unwrap();
+    assert_eq!(
+        selected(home.path(), before["agent_id"].as_str().unwrap()),
+        "acct-a"
+    );
+
+    fake.set_pace(|at| pace_response(at, &["acct-a", "acct-b"], None, None));
+    let admitted = agent_count(home.path());
+    assert_owner_excluded(
+        service
+            .admit_provider(request(home.path(), "credit-excluded"))
+            .await,
+    );
+    let mut pinned = request(home.path(), "credit-excluded-pinned");
+    pinned.account = Some("alpha".parse().unwrap());
+    assert_owner_excluded(service.admit_provider(pinned).await);
+    let batch: StartBatchRequest = serde_json::from_value(json!({"request_id":"excluded-batch",
+        "jobs":[{"provider":"codex","model":"m","profile":"review","task":"one","workdir":home.path()}]}))
+    .unwrap();
+    assert_owner_excluded(
+        service
+            .admit_batch(batch.clone())
+            .await
+            .map(|_| Value::Null),
+    );
+    assert_eq!(agent_count(home.path()), admitted);
+
+    // Removing the rule needs no restart: the next admission reads Quota afresh.
+    fake.set_pace(|at| pace_response(at, &[], None, None));
+    let after = service
+        .admit_provider(request(home.path(), "credit-after"))
+        .await
+        .unwrap();
+    assert_eq!(
+        selected(home.path(), after["agent_id"].as_str().unwrap()),
+        "acct-a"
+    );
+    assert!(service.admit_batch(batch).await.is_ok());
+    fake.stop().await;
+}
+
+/// An expired rule, an older Quota and unreadable rules never exclude; only the
+/// excluded account of a partial rule is skipped; other providers are unaffected.
+#[tokio::test]
+async fn owner_exclusion_expiry_missing_rules_partial_rules_and_other_providers() {
+    let fake = FakeQuota::start(ReplyMode::Known);
+    let home = home(Some(&fake.path), 8);
+    let writer = common::writer::Harness::start(home.path());
+    let service = Service::new(home.path().to_path_buf()).with_writer(writer.broker());
+    let chosen = |value: &Value| selected(home.path(), value["agent_id"].as_str().unwrap());
+
+    // Known quota prefers acct-b; excluding it moves the choice to acct-a.
+    let plain = service.admit_provider(request(home.path(), "plain")).await;
+    assert_eq!(chosen(&plain.unwrap()), "acct-b");
+    fake.set_pace(|at| pace_response(at, &["acct-b"], None, None));
+    let partial = service
+        .admit_provider(request(home.path(), "partial"))
+        .await
+        .unwrap();
+    assert_eq!(chosen(&partial), "acct-a");
+    let mut pinned = request(home.path(), "partial-pinned");
+    pinned.account = Some("beta".parse().unwrap());
+    assert_owner_excluded(service.admit_provider(pinned).await);
+
+    // A rule whose own expiry passed is no rule.
+    fake.set_pace(|at| pace_response(at, &["acct-a", "acct-b"], Some(at - 1.0), None));
+    let expired = service
+        .admit_provider(request(home.path(), "expired"))
+        .await
+        .unwrap();
+    assert_eq!(chosen(&expired), "acct-b");
+
+    // Another provider's exclusion never touches codex.
+    fake.set_pace(|at| pace_response(at, &[], None, Some("other-provider")));
+    let other = service
+        .admit_provider(request(home.path(), "other"))
+        .await
+        .unwrap();
+    assert_eq!(chosen(&other), "acct-b");
+
+    // Fail-safe: an older Quota or an unreadable reply is an absent rule, not a refusal.
+    fake.clear_pace();
+    let older = service
+        .admit_provider(request(home.path(), "older"))
+        .await
+        .unwrap();
+    assert_eq!(chosen(&older), "acct-b");
+    fake.set_pace(|_| json!({"version":1,"result":{"schema_version":7}}));
+    let unreadable = service
+        .admit_provider(request(home.path(), "unreadable"))
+        .await
+        .unwrap();
+    assert_eq!(chosen(&unreadable), "acct-b");
+    // Evidence from a clock in the future of this host is unverified, so unused.
+    fake.set_pace(|at| pace_response(at + 60.0, &["acct-a", "acct-b"], None, None));
+    assert!(
+        service
+            .admit_provider(request(home.path(), "future"))
+            .await
+            .is_ok()
+    );
+    assert!(*fake.pace_requests.lock().unwrap() >= 7);
     fake.stop().await;
 }

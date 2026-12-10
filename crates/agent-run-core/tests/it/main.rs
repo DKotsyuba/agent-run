@@ -57,6 +57,8 @@ mod initial_task_wiring;
 mod lifecycle_reconcile;
 #[path = "../logging.rs"]
 mod logging;
+#[path = "../memory_brief.rs"]
+mod memory_brief;
 #[path = "../native_cache_integration.rs"]
 mod native_cache_integration;
 #[path = "../native_owner.rs"]
@@ -77,6 +79,8 @@ mod persist_diagnostics;
 mod persist_recovery;
 #[path = "../provider_catalog.rs"]
 mod provider_catalog;
+#[path = "../provider_errors.rs"]
+mod provider_errors;
 #[path = "../provider_ranking.rs"]
 mod provider_ranking;
 #[path = "../quota_adapter_v1.rs"]

@@ -4,6 +4,71 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.3
+
+### Fixed
+
+- Run now cleans up the temporary files its workers leave in a workdir. Writable direct launches without an explicit `tmpdir` or `[worker_temp]` leaf no longer export the shared `<workdir>/.scratch` as `TMPDIR`; each agent gets its own leaf `<workdir>/.scratch/<agent_id>`, shared by its resumes and never by concurrent agents. Run records the leaf's identity in the agent's private directory, and the hourly filesystem retention pass removes it once every execution of the agent is terminal with released ownership and confirmed cleanup and one hour has passed since the last finish (so artifacts reported under `TMPDIR` stay readable). Removal reopens the leaf without following links, checks the recorded device, inode and owner, never crosses a mount, and leaves a substituted symlink or directory untouched; a preparing launch defers it through a lineage lock. A resume after removal recreates an empty leaf, and `.scratch` is removed only when the same agent's launch created it and it is empty. Previously these files (including harness-created `0700` directories such as `claude-<uid>`) stayed forever, could not be deleted by an orchestrator running under another UID, and made `git worktree remove` fail. Files already in a shared `.scratch` are not touched.
+- `[worker_temp]` now applies to Claude Code: listing `claude-code` in `harnesses` gives writable Claude roles the external per-agent leaf as `TMPDIR`, `TMP` and `TEMP`, added to the session with `--add-dir`. Previously Claude launches warned and fell back to the workdir.
+- The `broker_socket_names_a_surviving_lock_holder` test expects holder naming only on Linux; macOS has no `/proc` holder scan and reports the plain refusal.
+
+## 0.39.2
+
+### Added
+
+- Project memory brief for workers. When a Codex or Claude Code worker session starts or resumes, Run runs `agent-memory brief --cwd <workdir> --budget <n>` (as the supervisor's service user, cleared environment, bounded by `timeout_ms`) and appends its output to the initial input as a block delimited by `--- Project memory brief (from agent-memory) ---`. When the harness compacts the session (Claude Code `system/compact_boundary`; Codex `contextCompaction` item or `thread/compacted`), the brief is fetched again and appended to the next steering or wake turn Run sends to that session, even if its digest is unchanged; a compaction never wakes an idle worker by itself, and several boundaries before the next turn inject once. Within an attempt the same digest is not resent otherwise. The initial-turn proof hashes the exact text sent; journaled user messages keep the original steering text.
+- `[memory_brief]` configuration: `enabled` (default true), `budget_bytes` (default 1800, 128–16384), `binary` (default `/usr/local/bin/agent-memory`) and `timeout_ms` (default 2000, 100–10000). Omitted from snapshots at its defaults.
+- `memory_brief_v1` events record the trigger (`start`, `resume`, `compaction`), the outcome (`delivered`, `skipped` or `pending`), the digest, the byte count and a skip reason (`disabled`, `empty`, `timeout`, `unavailable`, `failed`, `malformed`, `duplicate`); the brief text is never stored. A missing, failing, slow or malformed tool skips the brief without failing the run.
+
+## 0.39.0
+
+Combines 0.38.7 (subagent finish refusal, finish refusal texts), 0.38.8 (socket holder diagnostics), 0.38.9 (wait tool, background-task idle health) and the provider error map below.
+
+## 0.38.9
+
+### Added
+
+- Explicit workers get a `wait` tool (private worker catalog v7, a sibling of `finish`) for a deliberate pause: a short `reason`, an optional `pid` of the worker's own process tree and an optional `timeout_seconds` (1–86400). The broker admits the pid only when it descends from the attempt's captured root process or is a supervisor-captured member of the same attempt, records the wait as attempt events, shows an idle worker as `phase=waiting` with `wait` and `health: waiting: <reason> (pid N)` in `list_agents`/`status`, watches the pid with `/proc` polling and wakes the worker through the existing native-wake queue with `Wait ended: pid N exited` or `Wait timed out after Ns`. A wait without a timeout ends after `[worker_wait] max_wait_seconds`. Any new native turn clears the wait. A native Codex subagent calling `wait` is refused exactly like `finish`. Codex workers that already have `watch_process` (catalog v6), managed and research workers keep their catalogs; earlier catalogs stay recognized.
+- `[worker_wait]` configuration: `grace_seconds` (default 120) and `max_wait_seconds` (default 7200). Both are omitted from snapshots at their defaults.
+
+### Fixed
+
+- The idle health check no longer reports `idle_without_wait_source` while a Claude Code background task is live. A root-level background `Bash` result (explicit `run_in_background` or a command moved to the background after its timeout) starts a tracked task, and the owned `task-notification` ends it. The alarm applies again only if the worker stays idle for `grace_seconds` after the task finished without continuing, or when the task outlives `max_wait_seconds`. Codex background commands keep being protected by their unmatched native tool call. A declared `wait` suppresses the alarm the same way.
+
+## 0.38.7
+
+### Fixed
+
+- Explicit finish: a native Codex subagent can no longer close the whole run. The worker MCP reads the caller identity Codex attaches to every MCP tool call (`_meta["x-codex-turn-metadata"]`); a `finish` from a thread carrying `parent_thread_id` or `subagent_kind` is refused before any broker contact with `You are a subagent: report to your parent thread; only the root agent may call finish.` Nothing is recorded and the lifecycle phase stays unchanged, so the root thread's own `finish` is still accepted. Calls without that metadata (Claude Code, OpenCode, older Codex) keep the previous behaviour.
+- Explicit finish refusals name the exact missing or mistyped field (`checks`, `unverified`, a check `result`, an unknown field, …) without echoing values, and append a minimal valid example: `{"status":"done","summary":"One sentence.","changes":"none","checks":[],"unverified":[],"next":"none"}`. Empty lists remain valid for every list field. Finish errors are no longer shortened to 160 characters.
+
+## 0.38.8
+
+### Fixed
+
+- A broker restarted after `SIGKILL` no longer reports an unexplained `API socket is already in use`. The bind refusals for the API, writer, shared and operator sockets now name the processes that still hold the bind lock or listener (`API socket is already in use (held by pid N (cmd))`, `another broker is listening (held by pid N (cmd))`, Linux), so a live broker is told apart from a survivor of the terminated one. Replacement of a stale socket with no listener and no lock holder, and refusal of a live listener or live lock holder, are unchanged and now covered by real-broker `SIGKILL` and live-broker regression tests, plus a test that a forked child inheriting the lock keeps it busy until it exits while exec'd children never inherit it.
+
+## 0.39.0
+
+### Added
+
+- Provider error map. A data-driven map (`assets/provider_errors.json`) classifies provider failures from the HTTP status, provider error code (z.ai codes such as `1234`, `1302`, `1308`), harness-native error identifiers (Codex `codexErrorInfo`, Claude Code assistant `error`) and the failure text into `rate_limited`, `quota_exhausted`, `provider_server_error`, `overloaded`, `auth_expired`, `logged_out`, `context_too_long`, `content_rejected`, `network_timeout` or `unknown_provider_error`, each with persistence (`transient`/`persistent`) and a recommended action. A failed attempt's report is recorded as the `provider_failure` event.
+- Completion notices, `answer` and `list_agents` state who failed (`failure_source`: `provider`, `run`, `harness` or `worker`) and, for provider failures, show the report, for example `Provider failure: glm (z.ai) provider_server_error HTTP 500 code 1234, 11 attempts 11:33–12:09 UTC (transient); Run itself is healthy.` with its recommendation. A resumed run that fails again with the same class notes that resuming replays the same native context. Existing fields are unchanged.
+- Early stop on repeated provider server errors. Claude Code `system/api_retry` frames are recorded as `provider_api_retry` events; after `core.provider_error_early_stop` identical consecutive server errors (default 3, 0 disables) Run ends the attempt with `failure_kind` `provider_error` instead of waiting out the harness's retry loop. Rate limits and overload never stop early.
+- Codex `error` notifications and failed turns feed the same provider evidence (attempt count and time window).
+
+## 0.38.6
+
+### Fixed
+
+- Admission honours the owner's provider exclusion from Agent Quota. `start`, `start_batch`, `resume`, Pool starts and automatic account failover now refuse an excluded provider synchronously with the new typed error `owner_excluded` (`provider <id> is excluded by the owner in Agent Quota; choose another provider`), distinct from `quota_exhausted` and `no_eligible_account`. Paid Codex credits never override the exclusion, and running agents are not cancelled. The rule is read from Quota's pace snapshot at every admission, so removing or expiring it admits again without a Run restart. When Quota or its pace read is unavailable, older, or the evidence is expired, nothing is excluded and admission proceeds as for unknown quota. The `credit_backed` mark in the delegation guide also omits excluded providers.
+
+## 0.38.5
+
+### Added
+
+- Storage: online eviction of rebuildable caches from cold run homes (6 h after the run ends, no live holder). A per-home maintenance fence (migration 048) keeps resume safe; resume waits up to 10 s and then gets a typed refusal. Native history, transcripts and answers are never evicted. `storage status` reports maintaining and evicted homes; offline `storage recover` releases stuck maintenance.
+
 ## 0.38.4
 
 ### Fixed

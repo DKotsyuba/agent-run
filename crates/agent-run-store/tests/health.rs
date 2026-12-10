@@ -725,3 +725,206 @@ fn historical_pool_rows_no_longer_shape_health() {
     assert!(view.get("pool").is_none());
     assert_ne!(view["reason"], "pool_progress_stalled");
 }
+
+/// Seed one harness background-task fact for the running attempt.
+fn background_event(store: &Store<'_>, run: &AgentId, at: f64, task: &str, state: &str) {
+    store.conn.execute("INSERT INTO events(agent_id,attempt_id,at,kind,data_json) VALUES(?,'attempt',?,'native_background_task_v1',?)",
+        rusqlite::params![run.as_str(), at, json!({"version":1,"task":task,"state":state}).to_string()]).unwrap();
+}
+
+/// Declare a wait as the broker would after pid admission.
+fn declare(
+    store: &mut Store<'_>,
+    run: &AgentId,
+    reason: &str,
+    timeout: Option<u64>,
+    at: f64,
+) -> Result<Value, Error> {
+    store.declare_worker_wait(&agent_run_store::ops::DeclareWorkerWait {
+        execution: run.clone(),
+        attempt: "attempt".into(),
+        token: TOKEN.into(),
+        request: agent_run_domain::worker::WaitRequest {
+            reason: reason.into(),
+            pid: None,
+            timeout_seconds: timeout,
+        },
+        identity: None,
+        max_wait_seconds: 7200,
+        at,
+    })
+}
+
+/// A live Claude background task is a valid wait source; the alarm returns only
+/// after the task finished and the worker stayed idle past the grace period.
+#[test]
+fn live_background_task_suppresses_alarm_until_finished_and_grace() {
+    let (_home, mut store, run) = running(PingPolicy::Observe);
+    background_event(&store, &run, 150.0, "b1", "started");
+    stalled(&mut store, &run);
+    let view = store.health_view(&run).unwrap().unwrap();
+    assert_eq!(view["reason"], Value::Null, "{view}");
+    // The task finishes; the grace period gives the notification time to wake the agent.
+    background_event(&store, &run, 470.0, "b1", "finished");
+    control(&mut store, &run, 461.0);
+    assert!(store.health_tick(&run, 520.0).unwrap());
+    assert_eq!(
+        store.health_view(&run).unwrap().unwrap()["reason"],
+        Value::Null
+    );
+    control(&mut store, &run, 521.0);
+    assert!(store.health_tick(&run, 590.0).unwrap());
+    assert_eq!(
+        store.health_view(&run).unwrap().unwrap()["reason"],
+        "idle_without_wait_source"
+    );
+}
+
+/// A task that outlives the maximum wait stops suppressing the alarm.
+#[test]
+fn background_task_beyond_max_wait_no_longer_protects() {
+    let (_home, mut store, run) = running(PingPolicy::Observe);
+    background_event(&store, &run, 150.0, "slow", "started");
+    for at in [160.0, 220.0, 280.0, 340.0, 400.0] {
+        let facts = store
+            .prepare_health_with(
+                &run,
+                agent_run_store::health::WaitPolicy {
+                    grace: 120.0,
+                    max_wait: 200.0,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(store.health_tick_prepared(&run, at, &facts).unwrap());
+        control(&mut store, &run, at + 1.0);
+    }
+    let facts = store
+        .prepare_health_with(
+            &run,
+            agent_run_store::health::WaitPolicy {
+                grace: 120.0,
+                max_wait: 200.0,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(store.health_tick_prepared(&run, 460.0, &facts).unwrap());
+    assert_eq!(
+        store.health_view(&run).unwrap().unwrap()["reason"],
+        "idle_without_wait_source"
+    );
+}
+
+/// A declared wait is visible, suppresses the alarm and ends with a new turn.
+#[test]
+fn declared_wait_suppresses_alarm_and_clears_on_new_turn() {
+    let (_home, mut store, run) = running(PingPolicy::Observe);
+    let receipt = declare(&mut store, &run, "cargo check", Some(3600), 110.0).unwrap();
+    assert_eq!(receipt["state"], "waiting");
+    // An identical repeat in the same turn is the same wait.
+    let again = declare(&mut store, &run, "cargo check", Some(3600), 111.0).unwrap();
+    assert_eq!(again["wait_id"], receipt["wait_id"]);
+    assert_eq!(again["duplicate"], true);
+    stalled(&mut store, &run);
+    let view = store.health_view(&run).unwrap().unwrap();
+    assert_eq!(view["reason"], Value::Null, "{view}");
+    assert_eq!(view["waiting_for"], "declared_wait");
+    assert_eq!(view["wait"]["reason"], "cargo check");
+    assert_eq!(store.active_wait(&run).unwrap().unwrap().pid, None);
+    // Any later native turn clears it.
+    store.worker_turn(&run, false, 470.0).unwrap();
+    assert!(store.active_wait(&run).unwrap().is_none());
+    assert_eq!(
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='worker_wait_v1' AND json_extract(data_json,'$.outcome')='new_turn'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+
+/// Settling an elapsed wait queues exactly one native wake, and only while the wait is current.
+#[test]
+fn timed_out_wait_wakes_once_and_stale_settlements_are_ignored() {
+    use agent_run_store::worker_wait::{WaitOutcome, WaitSettlement};
+    let (_home, mut store, run) = running(PingPolicy::Observe);
+    let receipt = declare(&mut store, &run, "tests", Some(30), 110.0).unwrap();
+    let id = receipt["wait_id"].as_str().unwrap().to_owned();
+    let due = store.waits_due().unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].wait.deadline, 140.0);
+    let item = |wait_id: &str| WaitSettlement {
+        execution: run.clone(),
+        attempt: "attempt".into(),
+        wait_id: wait_id.into(),
+        outcome: WaitOutcome::Timeout,
+    };
+    assert_eq!(
+        store
+            .settle_worker_waits(&[item("wait_other")], 141.0)
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.settle_worker_waits(&[item(&id)], 141.0).unwrap(), 1);
+    assert_eq!(store.settle_worker_waits(&[item(&id)], 142.0).unwrap(), 0);
+    let (kind, payload): (String, String) = store
+        .conn
+        .query_row(
+            "SELECT kind,payload_json FROM commands WHERE agent_id=? AND json_extract(payload_json,'$.native_completion')=1",
+            [run.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kind, "steer");
+    let text = serde_json::from_str::<Value>(&payload).unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        text.contains("Wait timed out after 31s") && text.contains("tests"),
+        "{text}"
+    );
+    assert!(store.active_wait(&run).unwrap().is_none());
+    assert!(store.waits_due().unwrap().is_empty());
+}
+
+/// A wait is refused without the live capability, after finish intent and for malformed pid/identity pairs.
+#[test]
+fn wait_declaration_is_fenced() {
+    let (_home, mut store, run) = running(PingPolicy::Observe);
+    let bad_token = store.declare_worker_wait(&agent_run_store::ops::DeclareWorkerWait {
+        execution: run.clone(),
+        attempt: "attempt".into(),
+        token: "b".repeat(64),
+        request: agent_run_domain::worker::WaitRequest {
+            reason: "x".into(),
+            pid: None,
+            timeout_seconds: None,
+        },
+        identity: None,
+        max_wait_seconds: 7200,
+        at: 110.0,
+    });
+    assert!(bad_token.is_err());
+    let pid_without_identity =
+        store.declare_worker_wait(&agent_run_store::ops::DeclareWorkerWait {
+            execution: run.clone(),
+            attempt: "attempt".into(),
+            token: TOKEN.into(),
+            request: agent_run_domain::worker::WaitRequest {
+                reason: "x".into(),
+                pid: Some(4242),
+                timeout_seconds: None,
+            },
+            identity: None,
+            max_wait_seconds: 7200,
+            at: 110.0,
+        });
+    assert!(pid_without_identity.is_err());
+    assert!(store.active_wait(&run).unwrap().is_none());
+}

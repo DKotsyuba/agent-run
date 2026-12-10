@@ -11,7 +11,7 @@ use tokio::{
 const SNAPSHOT: &str =
     include_str!("../../../agent-run-core/tests/fixtures/quota-client-v1/snapshot-v2.json");
 
-/// One owned fake Quota socket; it only answers snapshot reads.
+/// One owned fake Quota socket; it answers snapshot reads and refuses pace reads as unsupported.
 struct FakeQuota {
     _directory: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -42,7 +42,14 @@ impl FakeQuota {
                 if stream.read_to_end(&mut request).await.is_err() {
                     continue;
                 }
-                if let Ok(value) = serde_json::from_slice(&request) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&request) {
+                    // An older Quota without the owner-rule pace read; never logged as a snapshot.
+                    if value["method"] == "pace_snapshot" {
+                        let _ = stream
+                            .write_all(b"{\"version\":1,\"error\":\"unsupported_method\"}\n")
+                            .await;
+                        continue;
+                    }
                     request_log.lock().unwrap().push(value);
                 }
                 let at = agent_run_core::domain::now();

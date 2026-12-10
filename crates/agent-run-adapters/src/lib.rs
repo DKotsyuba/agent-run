@@ -11,6 +11,8 @@ pub mod io;
 pub mod managed_role;
 pub mod materialize;
 pub mod mcp_catalog;
+/// Bounded `agent-memory brief` invocation and per-attempt delivery state.
+pub mod memory_brief;
 pub mod native_failure;
 /// Protected bounded handoff into the sole existing native owner loop.
 pub mod native_owner;
@@ -20,6 +22,8 @@ pub mod native_owner_v2;
 pub mod opencode;
 pub mod plugins;
 pub mod provider;
+/// Data-driven provider error map and per-attempt provider error evidence.
+pub mod provider_error;
 pub mod redact;
 /// Keeps private Agent Run launch variables out of agent tool processes.
 pub mod worker_scope;

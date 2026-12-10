@@ -886,6 +886,8 @@ fn notice() -> Notice {
         model: None,
         effort: None,
         failure_kind: None,
+        failure_source: None,
+        provider_failure: None,
     }
 }
 
@@ -1104,6 +1106,8 @@ async fn notice_projection_tolerates_rows_without_metadata() {
         model: None,
         effort: None,
         failure_kind: None,
+        failure_source: None,
+        provider_failure: None,
     };
     assert!(
         bare.render()

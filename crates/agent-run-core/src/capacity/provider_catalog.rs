@@ -277,7 +277,11 @@ pub fn delegation_guide_with_clock(
             }
             for model in provider["models"].as_array_mut().into_iter().flatten() {
                 let name = model["model"].as_str().unwrap_or_default();
-                let output = quota_adapter::candidates_at(
+                let available = match pace {
+                    pace_adapter::PaceRead::Available(pace) => Some(pace.as_ref()),
+                    _ => None,
+                };
+                let output = quota_adapter::admission_candidates_at(
                     store,
                     &catalog,
                     &id,
@@ -285,6 +289,7 @@ pub fn delegation_guide_with_clock(
                     None,
                     &BTreeSet::new(),
                     Some(snapshot),
+                    available,
                     at,
                 );
                 if output.is_ok_and(|output| !output.credit_backed.is_empty()) {

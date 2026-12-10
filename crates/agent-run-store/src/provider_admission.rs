@@ -1082,7 +1082,7 @@ impl Store<'_> {
                 if let Some(raw) = parent_identity {
                     let identity: Value = serde_json::from_str(&raw)
                         .map_err(|_| invalid("resume parent identity is malformed"))?;
-                    crate::runtime_storage::refuse_prepared_resume_home(&tx, &identity)?;
+                    crate::runtime_storage::refuse_fenced_resume_home(&tx, &identity)?;
                 }
                 Some(lineage)
             }

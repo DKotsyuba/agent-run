@@ -232,6 +232,10 @@ struct AgentTextView {
     failure_kind: String,
     /// Display-safe failure explanation.
     failure_text: String,
+    /// Who caused the failure (`provider`, `run`, `harness`, `worker`).
+    failure_source: String,
+    /// Display lines of a classified provider failure.
+    provider_lines: Vec<String>,
     /// Binding status; missing is unknown rather than false.
     bound: Option<bool>,
     /// Durable state or explicit unknown.
@@ -372,6 +376,12 @@ struct AnswerTextView {
     kind: Option<String>,
     /// Optional media type.
     media_type: Option<String>,
+    /// Failure classification of a failed execution.
+    failure_kind: Option<String>,
+    /// Who caused the failure (`provider`, `run`, `harness`, `worker`).
+    failure_source: Option<String>,
+    /// Display lines of a classified provider failure.
+    provider_lines: Vec<String>,
 }
 
 /// Exact trusted guide/document text through the same bounded embedded template.
@@ -1006,6 +1016,9 @@ pub fn failure_result(
         return result;
     }
     let public = error.public();
+    if tool == "finish" {
+        return finish_error_result(public.kind, &public.message);
+    }
     let mut result = error_result(public.kind, &public.message);
     if let Some((sequence, status)) = error.sequence_mismatch() {
         result.structured_content = Some(json!({
@@ -1037,13 +1050,26 @@ pub fn public_success_result_with_request(
 /// No raw context, renderer source or error chain reaches the caller.
 #[must_use]
 pub fn error_result(kind: &str, message: &str) -> CallToolResult {
+    error_result_view(kind, label(message))
+}
+
+/// Worker `finish` refusal: the whole bounded public message (at most 512
+/// characters) stays visible, so a field-specific diagnosis and its minimal
+/// valid example are not shortened away. Controls are still escaped.
+#[must_use]
+pub fn finish_error_result(kind: &str, message: &str) -> CallToolResult {
+    error_result_view(kind, label_within(message, 512))
+}
+
+/// Renders one closed error view from an already quoted message.
+fn error_result_view(kind: &str, message: String) -> CallToolResult {
     let view = ErrorTextView {
         kind: if reference(kind) {
             kind.to_owned()
         } else {
             "RuntimeError".into()
         },
-        message: label(message),
+        message,
     };
     let text = render_view("error", &view, budget("error").bytes).unwrap_or_else(|_| {
         "agent-run error RuntimeError: presentation_failed; operation failed.\n".into()
@@ -1313,9 +1339,14 @@ fn display_label(text: &str) -> String {
 /// Quotes a bounded friendly label. Unicode/control/bidi/ANSI formatting is
 /// visible, literal Jinja stays data, and shortening is explicitly marked.
 fn label(text: &str) -> String {
+    label_within(text, 160)
+}
+
+/// [`label`] with an explicit visible-character bound.
+fn label_within(text: &str, limit: usize) -> String {
     let mut visible = String::new();
     for (index, ch) in text.chars().enumerate() {
-        if index == 160 {
+        if index == limit {
             visible.push_str("…[shortened]");
             break;
         }
@@ -1483,7 +1514,7 @@ fn agent_fields(view: &Value) -> Value {
         "name": view["name"].as_str().map(display_label).unwrap_or_default(),
         "usage": usage_line(&view["usage"]),
         "usage_lineage": lineage_line(&view["usage_cumulative"]),
-        "health": health_line(&view["health"]),
+        "health": wait_line(view).or_else(|| health_line(&view["health"])),
         "tool_counts": view["tool_counts"]["calls"].as_u64().map(|calls| {
             let mut line = format!("{calls} native calls");
             if let Some(failed) = view["tool_counts"]["failed"].as_u64() {
@@ -1499,6 +1530,8 @@ fn agent_fields(view: &Value) -> Value {
         "task": view["task_summary"].as_str().filter(|s| !s.is_empty()).map(label).unwrap_or_default(),
         "failure_kind": text("failure_kind"),
         "failure_text": view["failure_text"].as_str().filter(|s| !s.is_empty()).map(label).unwrap_or_default(),
+        "failure_source": text("failure_source"),
+        "provider_lines": provider_lines(&view["provider_failure"]),
         "bound": view["delivery"]["bound"].as_bool(),
         "delivery_state": view["delivery"]["state"].as_str().unwrap_or("unknown"),
         "delivery_error": view["delivery"]["last_error"]
@@ -1510,6 +1543,22 @@ fn agent_fields(view: &Value) -> Value {
             .is_some_and(|cleanup| !cleanup["confirmed"].as_bool().unwrap_or(false)),
         "process_state": view["process_state"].as_str().map(exact_display).unwrap_or_default(),
     })
+}
+
+/// Display lines of a valid provider failure report; empty when absent or
+/// invalid, so a malformed stored report never reaches the text.
+fn provider_lines(value: &Value) -> Vec<String> {
+    serde_json::from_value::<agent_run_domain::provider_failure::ProviderFailure>(value.clone())
+        .ok()
+        .filter(agent_run_domain::provider_failure::ProviderFailure::validate)
+        .map(|failure| {
+            failure
+                .lines()
+                .iter()
+                .map(|line| display_label(line))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Start/resume context: the durable id plus the just-committed snapshot.
@@ -1549,6 +1598,20 @@ fn token_count(count: u64) -> String {
     }
 }
 
+/// The worker's own declared wait, shown as `waiting: <reason> (pid N)`. A real
+/// health attention (lost control channel, blocker) still takes precedence.
+fn wait_line(view: &Value) -> Option<String> {
+    let wait = view["wait"].as_object()?;
+    if view["health"]["state"] == "needs_attention" {
+        return None;
+    }
+    let reason = display_label(wait.get("reason")?.as_str()?);
+    Some(match wait.get("pid").and_then(Value::as_i64) {
+        Some(pid) => format!("waiting: {reason} (pid {pid})"),
+        None => format!("waiting: {reason}"),
+    })
+}
+
 /// Translate health observations into agent-facing state and recovery guidance.
 fn health_line(health: &Value) -> Option<String> {
     let state = health["state"].as_str()?;
@@ -1574,6 +1637,9 @@ fn health_line(health: &Value) -> Option<String> {
             | "native_observation_unavailable",
         ) => "worker activity could not be verified — check the transcript",
         _ => match state {
+            "waiting" if health["waiting_for"] == "background_task" => {
+                "waiting for a background task — check the transcript for progress"
+            }
             "waiting" => "waiting for a native tool — check the transcript for progress",
             "checking" => "checking worker activity — check the transcript for progress",
             "observing" => "monitoring worker activity",
@@ -1657,6 +1723,9 @@ fn answer_context(value: &Value) -> Value {
         "relative_path": value["relative_path"].as_str().map(exact_display),
         "size_bytes": value["size_bytes"].as_u64(),
         "kind": value["kind"].as_str(), "media_type": value["media_type"].as_str(),
+        "failure_kind": value["failure_kind"].as_str().map(exact_display),
+        "failure_source": value["failure_source"].as_str().map(exact_display),
+        "provider_lines": provider_lines(&value["provider_failure"]),
     })
 }
 
@@ -2093,6 +2162,48 @@ mod tests {
         assert!(!page.contains("private-execution"), "{page}");
     }
 
+    /// A provider failure in `list_agents` and `answer` names the source,
+    /// the classified failure and the recommendation; a malformed stored
+    /// report is dropped rather than rendered.
+    #[test]
+    fn provider_failures_are_explicit_in_list_and_answer() {
+        let failure = json!({
+            "class":"provider_server_error","persistence":"transient","provider":"glm",
+            "provider_label":"z.ai","harness":"claude-code","http_status":500,
+            "provider_code":"1234","attempts":11,"first_at":1_796_729_600.0,
+            "last_at":1_796_731_745.0,"action":"fresh_start_with_summary",
+            "advice":"Start fresh with a summary or use another provider."
+        });
+        let mut agent = agent_view();
+        agent["status"] = json!("failed");
+        agent["failure_kind"] = json!("engine_error");
+        agent["failure_source"] = json!("provider");
+        agent["provider_failure"] = failure.clone();
+        let page = text(
+            "list_agents",
+            &json!({"items":[agent],"total":1,"offset":0,"limit":20,"complete":true}),
+        );
+        assert!(page.contains("\n  failure source: provider\n"), "{page}");
+        assert!(page.contains("\n  Provider failure: glm (z.ai) provider_server_error HTTP 500 code 1234, 11 attempts 11:33–12:09 UTC (transient); Run itself is healthy.\n"), "{page}");
+        assert!(
+            page.contains("\n  Recommended: Start fresh with a summary"),
+            "{page}"
+        );
+        let answer = json!({
+            "agent_id":"ag-1","sequence":1,"status":"failed","available":false,
+            "inline_complete":false,"content":null,"path":null,"relative_path":null,
+            "size_bytes":null,"sha256":null,"kind":null,"media_type":null,"proof_version":null,
+            "failure_kind":"engine_error","failure_source":"provider","provider_failure":failure,
+        });
+        let page = text("answer", &answer);
+        assert!(page.contains("- Failure: engine_error\n- Failure source: provider\n- Provider failure: glm (z.ai)"), "{page}");
+        let mut malformed = answer;
+        malformed["provider_failure"]["advice"] = json!("a\nb");
+        let page = text("answer", &malformed);
+        assert!(!page.contains("Provider failure"), "{page}");
+        assert!(page.contains("- Failure source: provider"), "{page}");
+    }
+
     /// Minimal agent view proving sparse optional metadata remains renderable.
     fn agent_view() -> Value {
         json!({
@@ -2377,6 +2488,31 @@ mod tests {
             page.contains("next offset: 2 — more matching rows remain"),
             "{page}"
         );
+    }
+
+    /// A declared wait is shown as `waiting: <reason> (pid N)`; a health
+    /// attention outranks it.
+    #[test]
+    fn list_agents_shows_declared_wait() {
+        let mut agent = agent_view();
+        agent["phase"] = json!("waiting");
+        agent["wait"] =
+            json!({"id":"wait_1","reason":"cargo check","pid":4242,"since":1.0,"until":2.0});
+        let page = text(
+            "list_agents",
+            &json!({"items":[agent.clone()],"total":1,"offset":0,"limit":20,"complete":true}),
+        );
+        assert!(page.contains("running (waiting)"), "{page}");
+        assert!(
+            page.contains("health: waiting: cargo check (pid 4242)"),
+            "{page}"
+        );
+        agent["health"] = json!({"state":"needs_attention","reason":"control_unresponsive"});
+        let page = text(
+            "list_agents",
+            &json!({"items":[agent],"total":1,"offset":0,"limit":20,"complete":true}),
+        );
+        assert!(page.contains("worker control is unavailable"), "{page}");
     }
 
     /// A health diagnosis survives closed projection and is visible without

@@ -897,6 +897,7 @@ async fn worker_tool_call(
     use agent_run_domain::worker::WorkerTool;
     match tool {
         WorkerTool::WatchProcess => crate::process_watches::register(service, call).await,
+        WorkerTool::Wait => crate::worker_wait::declare(service, call).await,
         WorkerTool::HealthReply => {
             let input: agent_run_domain::health::PingReply = serde_json::from_value(call.input)
                 .map_err(|_| invalid("invalid health reply arguments"))?;

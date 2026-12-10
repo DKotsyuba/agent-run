@@ -1261,3 +1261,90 @@ fn delivery_projection_has_bounded_unrelated_event_work() {
         .progress_handler(0, None::<fn() -> bool>)
         .unwrap();
 }
+
+/// A broker-side continuation waits for its home fence and refuses after ten seconds
+/// while the same fence remains held. The fixture never launches an engine.
+#[cfg(feature = "test-fixtures")]
+#[tokio::test]
+async fn cold_home_resume_waits_and_times_out_with_typed_refusal() {
+    use agent_run_core::runtime_storage;
+    use agent_run_store::{
+        ops::MaintainRuntimeHome,
+        runtime_storage::{LayoutState, MAINTENANCE_REFUSAL},
+    };
+    let home = common::Home::new();
+    let runtime = home.path.join("runtimes/mock/runs/cold");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let digest = agent_run_platform::snapshot_tree::finalize_runtime_snapshots(
+        &runtime,
+        "fixture",
+        &[],
+        &[],
+    )
+    .unwrap();
+    let request = home.request();
+    let mut launch = identity(&home, &request);
+    launch["runtime_home"] = json!(runtime);
+    launch["snapshot_sha256"] = json!(digest);
+    let id = admit(&home, request, launch);
+    let mut store = home.store();
+    store.runtime_session(&id, "fixture-session").unwrap();
+    store
+        .finish(&id, &Outcome::failure("fixture"), None, None)
+        .unwrap();
+    store
+        .conn
+        .execute("UPDATE agents SET finished_at=1 WHERE id=?", [id.as_str()])
+        .unwrap();
+    runtime_storage::anchor(&mut store, &home.path, &runtime, &digest, None).unwrap();
+    drop(store);
+    std::fs::write(home.path.join("fixture-supervisor-spawn-error"), "").unwrap();
+    let writer = common::writer::Harness::start(&home.path);
+    let broker = writer.broker();
+    let lane = broker.lane("retention");
+    let mut fence = MaintainRuntimeHome {
+        runtime_home: runtime.to_string_lossy().into_owned(),
+        token: "ev_0123456789abcdef0123456789abcdef".into(),
+        finish_token: None,
+        anchor_json: None,
+    };
+    assert!(
+        lane.local(fence.clone(), Duration::from_secs(3))
+            .await
+            .unwrap()
+    );
+    let service = Service::new(home.path.clone()).with_writer(broker);
+    let started = tokio::time::Instant::now();
+    let blocked = service
+        .resume(&id, "continue".into(), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(blocked, Error::Unsupported(message) if message == MAINTENANCE_REFUSAL));
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(
+        home.store()
+            .runtime_storage_layout(&fence.runtime_home)
+            .unwrap()
+            .unwrap()
+            .state,
+        LayoutState::Maintaining
+    );
+    let resume = service.resume(&id, "continue".into(), None, None, None);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            home.store()
+                .conn
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE parent_agent_id=?)",
+                    [id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
+        fence.finish_token = Some(fence.token.clone());
+        assert!(lane.local(fence, Duration::from_secs(3)).await.unwrap());
+    };
+    let (result, ()) = tokio::join!(resume, release);
+    assert_eq!(result.unwrap()["created"], true);
+}

@@ -988,6 +988,7 @@ async fn execute(home: &Path, id: &AgentId, store: &mut Persist) -> Result<()> {
         .event(id, "phase", &json!({"phase":"spawning"}))
         .await?;
     let mut process = Process::spawn(&plan)?;
+    process.provider_evidence.early_stop_after = identity.config.core.provider_error_early_stop;
     // From this point EVERY path must clean up before returning, including a
     // database failure immediately after spawning the engine.
     let execution = async {
@@ -2026,6 +2027,14 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                     .and_then(|index| planned.launch.args.get_mut(index + 1))
                     .ok_or_else(|| invalid("Claude launch has no worker prompt"))?;
                 prompt.insert_str(0, &format!("{brief}\n"));
+                // An external worker temp leaf lies outside the workdir; add it
+                // as a working directory so file tools may use it, not only Bash.
+                if let Some(path) = &facts.worker_temp {
+                    planned
+                        .launch
+                        .args
+                        .extend(["--add-dir".into(), path.to_string_lossy().into_owned()]);
+                }
             }
             HarnessId::OpenCode => {}
         }
@@ -2440,6 +2449,17 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             store.provider_spawn_failed(id, &attempt_id).await?;
             return Err(error);
         }
+        // The initial memory brief is fetched before the engine exists, so its
+        // bounded child is reaped before the engine's spawn boundary.
+        let memory_brief = if identity.authority.harness == HarnessId::OpenCode {
+            adapters::memory_brief::State::default()
+        } else {
+            let config = (*identity.provider_config.memory_brief).clone();
+            let workdir = row.request.workdir.clone();
+            tokio::task::spawn_blocking(move || crate::memory_brief::prepare(&config, &workdir))
+                .await
+                .unwrap_or_default()
+        };
         let mut process =
             match planned.launch_process(kind, &runtime_home, harness, config_owner_uid) {
                 Ok(process) => process,
@@ -2460,6 +2480,9 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                     .await);
                 }
             };
+        process.provider_evidence.early_stop_after =
+            identity.provider_config.core.provider_error_early_stop;
+        process.memory_brief = memory_brief;
         let switched = continuing.is_some();
         let execution = async {
             // The spawned engine is observed (exit, descendants, escalation)
@@ -2832,6 +2855,9 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                 Err(FailoverError::Persistence(error)) => return Err(error),
             }
         }
+        if result.outcome.status == Status::Failed {
+            record_provider_failure(store, id, &row, &identity, &process, &result).await?;
+        }
         if row.request.explicit_finish {
             // Only an observed native receipt publishes the exact result,
             // for failed runs too; a lost reply leaves the run answerless.
@@ -2893,6 +2919,46 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         commands::complete_terminal_persisted(store, id).await?;
         return Ok(());
     }
+}
+
+/// Classifies a failed attempt through the provider error map and records
+/// the diagnostic `provider_failure` event when the provider caused it. The
+/// report marks a resumed execution whose parent failed with the same class,
+/// because the resume replayed the same native context. Never changes the
+/// outcome, failover or cooldown decisions.
+async fn record_provider_failure(
+    store: &mut Persist,
+    id: &AgentId,
+    row: &crate::state::Record,
+    identity: &ProviderLaunchIdentity,
+    process: &adapters::io::Process,
+    result: &adapters::EngineResult,
+) -> Result<()> {
+    let Some(mut failure) =
+        adapters::provider_error::report(&adapters::provider_error::FailedAttempt {
+            provider: identity.authority.provider.as_str(),
+            harness: identity.authority.harness.as_str(),
+            failure_kind: result.outcome.failure_kind.as_deref(),
+            failure_text: result.outcome.failure_text.as_deref(),
+            native_failure: result.native_failure.as_ref(),
+            evidence: &process.provider_evidence,
+        })
+    else {
+        return Ok(());
+    };
+    use agent_run_domain::provider_failure::{PROVIDER_FAILURE_EVENT, ProviderFailure};
+    if let Some(parent) = &row.parent_agent_id {
+        // Best effort: an unreadable parent report only omits the note.
+        failure.repeated_after_resume = store
+            .last_event(parent, PROVIDER_FAILURE_EVENT)
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_value::<ProviderFailure>(value).ok())
+            .is_some_and(|previous| previous.class == failure.class);
+    }
+    store
+        .event(id, PROVIDER_FAILURE_EVENT, &serde_json::to_value(&failure)?)
+        .await
 }
 
 /// The explicit internal control turn a switched attempt sends to continue
@@ -2992,6 +3058,7 @@ async fn failover(
         let snapshot = decisions
             .read(identity.provider_config.capacity.quota.as_ref())
             .await;
+        let pace = decisions.read_pace();
         let ranked_home = home.to_path_buf();
         let ranked_catalog = frozen.clone();
         let ranked_provider = authority.provider.clone();
@@ -3003,7 +3070,7 @@ async fn failover(
                 crate::service::READ_ALLOWANCE,
             )?;
             Ok::<_, Error>(
-                crate::capacity::quota_adapter::candidates_at(
+                crate::capacity::quota_adapter::admission_candidates_at(
                     &local,
                     &ranked_catalog,
                     &ranked_provider,
@@ -3011,6 +3078,7 @@ async fn failover(
                     None,
                     &ranked_hard,
                     snapshot.as_deref(),
+                    pace.as_deref(),
                     domain::now(),
                 )?
                 .candidates,
@@ -3018,7 +3086,12 @@ async fn failover(
         })
         .await
         .map_err(|_| "no_eligible_account".to_owned())?
-        .map_err(|_| "no_eligible_account".to_owned())?;
+        .map_err(|error| match error {
+            Error::QuotaAdmission(
+                agent_run_domain::catalog::QuotaAdmissionError::OwnerExcluded { .. },
+            ) => "owner_excluded".to_owned(),
+            _ => "no_eligible_account".to_owned(),
+        })?;
         let catalog = serde_json::to_value(&frozen).map_err(|error| error.to_string())?;
         let allocation = store
             .allocate_next_attempt(ops::AllocateNextAttempt {

@@ -48,6 +48,13 @@ pub struct Notice {
     pub effort: Option<String>,
     /// Bounded classifier only; raw runtime failure prose is excluded.
     pub failure_kind: Option<String>,
+    /// Who caused the failure: `provider`, `run`, `harness` or `worker`;
+    /// absent in historical payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_source: Option<String>,
+    /// Classified provider failure when the provider caused the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<Box<agent_run_domain::provider_failure::ProviderFailure>>,
 }
 
 /// Backward-compatible public name for the completion notice.
@@ -267,6 +274,8 @@ impl Notice {
             model: None,
             effort: None,
             failure_kind: None,
+            failure_source: None,
+            provider_failure: None,
         }
     }
 
@@ -289,7 +298,17 @@ impl Notice {
             || self.notification_id.trim().is_empty()
             || self.notification_id.len() > 512
             || (matches!(self.status, Status::Succeeded | Status::Cancelled)
-                && self.failure_kind.is_some())
+                && (self.failure_kind.is_some()
+                    || self.failure_source.is_some()
+                    || self.provider_failure.is_some()))
+            || self
+                .failure_source
+                .as_deref()
+                .is_some_and(|source| !matches!(source, "provider" | "run" | "harness" | "worker"))
+            || self
+                .provider_failure
+                .as_ref()
+                .is_some_and(|failure| !failure.validate())
         {
             return Err(invalid("invalid completion lifecycle fields"));
         }
@@ -314,11 +333,23 @@ impl Notice {
     /// the status, and its excerpt is the result's summary.
     fn render_with_result(&self, answer: Option<&VerifiedAnswer>) -> Result<String> {
         self.validate()?;
-        let failure = guidance(self.status, self.failure_kind.as_deref())?
-            .map(|(kind, reason, advice)| {
-                format!("\n- Failure: {kind} — {reason}\n- Advice: {advice}")
+        let mut failure = guidance(self.status, self.failure_kind.as_deref())?
+            .map(|(kind, reason, advice)| match &self.provider_failure {
+                // The provider's specific recommendation replaces the
+                // generic advice of the failure kind.
+                Some(_) => format!("\n- Failure: {kind} — {reason}"),
+                None => format!("\n- Failure: {kind} — {reason}\n- Advice: {advice}"),
             })
             .unwrap_or_default();
+        if let Some(source) = &self.failure_source {
+            failure.push_str(&format!("\n- Failure source: {source}"));
+        }
+        if let Some(provider) = &self.provider_failure {
+            for line in provider.lines() {
+                failure.push_str("\n- ");
+                failure.push_str(&line);
+            }
+        }
         let agent = self
             .name
             .as_deref()
@@ -842,6 +873,114 @@ mod tests {
             assert!(text.contains(&format!("Failure: {kind} — ")), "{text}");
             assert!(!text.contains("without a recognized"), "{text}");
         }
+    }
+
+    /// The z.ai incident report as the supervisor records it.
+    fn zai_failure() -> agent_run_domain::provider_failure::ProviderFailure {
+        serde_json::from_value(serde_json::json!({
+            "class":"provider_server_error","persistence":"transient","provider":"glm",
+            "provider_label":"z.ai","harness":"claude","http_status":500,"provider_code":"1234",
+            "native_error":"claude.server_error","attempts":11,
+            "first_at":1_796_729_600.0,"last_at":1_796_731_745.0,"early_stopped":false,
+            "repeated_after_resume":true,"action":"fresh_start_with_summary",
+            "advice":"Start fresh with a summary of the work so far or use another provider."
+        }))
+        .unwrap()
+    }
+
+    /// A provider failure is explicit in the notice: source, class, status,
+    /// code, attempts, window, recommendation and the resume note; the
+    /// generic advice of the failure kind gives way to it.
+    #[test]
+    fn provider_failure_renders_explicitly() {
+        let mut notice = super::Notice::legacy(
+            "n",
+            "ag-20260925-000000-0000000001".parse().unwrap(),
+            crate::domain::Status::Failed,
+        );
+        notice.failure_kind = Some("engine_error".into());
+        notice.failure_source = Some("provider".into());
+        notice.provider_failure = Some(Box::new(zai_failure()));
+        let text = notice.render().unwrap();
+        assert!(text.contains("\n- Failure: engine_error — "), "{text}");
+        assert!(!text.contains("- Advice:"), "{text}");
+        assert!(text.contains("\n- Failure source: provider\n"), "{text}");
+        assert!(text.contains("\n- Provider failure: glm (z.ai) provider_server_error HTTP 500 code 1234, 11 attempts 11:33–12:09 UTC (transient); Run itself is healthy.\n"), "{text}");
+        assert!(
+            text.contains("\n- Recommended: Start fresh with a summary"),
+            "{text}"
+        );
+        assert!(
+            text.contains("resuming replays the same native context"),
+            "{text}"
+        );
+        // A harness failure keeps its generic advice and names its source.
+        notice.provider_failure = None;
+        notice.failure_source = Some("harness".into());
+        let text = notice.render().unwrap();
+        assert!(text.contains("- Advice:") && text.contains("- Failure source: harness"));
+        // Attribution on a success, an unknown source or an invalid report is refused.
+        notice.failure_source = Some("moon".into());
+        assert!(notice.render().is_err());
+        notice.failure_source = Some("provider".into());
+        let mut invalid = zai_failure();
+        invalid.advice = "a\nb".into();
+        notice.provider_failure = Some(Box::new(invalid));
+        assert!(notice.render().is_err());
+        notice.provider_failure = None;
+        notice.status = crate::domain::Status::Succeeded;
+        notice.failure_kind = None;
+        assert!(notice.render().is_err());
+    }
+
+    /// Claiming a failed run's notice attaches its recorded provider failure
+    /// and attribution; a worker verdict keeps the provider report out.
+    #[tokio::test]
+    async fn claimed_notice_carries_the_recorded_provider_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let store = agent_run_store::fixture::initialize(home.path()).unwrap();
+        std::fs::write(home.path().join("config.toml"), "schema_version = 2\n").unwrap();
+        let request = serde_json::json!({"runtime":"mock","model":"fixture","profile":"review","task":"task","workdir":home.path()});
+        let ids = [
+            ("ag-20260925-000000-0000000001", "engine_error"),
+            ("ag-20260925-000000-0000000002", "worker_failed"),
+        ];
+        store.conn.execute(
+            "INSERT INTO orchestrator_sessions(id,transport,external_session_id,created_at,last_seen_at) \
+             VALUES('session','fixture','external',?1,?1)", [now()],
+        ).unwrap();
+        for (index, (id, kind)) in ids.iter().enumerate() {
+            store.conn.execute(
+                "INSERT INTO agents(id,runtime,model,profile,task,task_summary,workdir,request_json,status,failure_kind,created_at,config_revision,root_agent_id) \
+                 VALUES(?1,'mock','fixture','review','task','task','/tmp',?3,'failed',?4,?2,'fixture',?1)",
+                params![id, now(), request.to_string(), kind],
+            ).unwrap();
+            store.conn.execute(
+                "INSERT INTO events(agent_id,at,kind,data_json) VALUES(?1,?2,'provider_failure',?3)",
+                params![id, now(), serde_json::to_string(&zai_failure()).unwrap()],
+            ).unwrap();
+            store.conn.execute(
+                "INSERT INTO deliveries(id,agent_id,orchestrator_session_id,state,next_attempt_at) \
+                 VALUES(?1,?2,'session','pending',?3)",
+                params![format!("notice-{index}"), id, index as f64],
+            ).unwrap();
+        }
+        let writer = crate::writer_test_harness::Harness::start(home.path());
+        let _socket = writer.serve_unix(home.path());
+        let mut seen = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let claimed = claim(home.path(), "test-owner").await.unwrap().unwrap();
+            let Payload::Completion(notice) = claimed.payload else {
+                panic!("expected completion")
+            };
+            seen.insert(notice.agent_id.to_string(), notice);
+        }
+        let provider = &seen[ids[0].0];
+        assert_eq!(provider.failure_source.as_deref(), Some("provider"));
+        assert_eq!(provider.provider_failure.as_deref(), Some(&zai_failure()));
+        let worker = &seen[ids[1].0];
+        assert_eq!(worker.failure_source.as_deref(), Some("worker"));
+        assert!(worker.provider_failure.is_none());
     }
 
     /// A resumed notice exposes stable identity without moving its delivery lease.

@@ -11,6 +11,17 @@ retired core lifetime/warning keys are rejected in live configuration. Historica
 requests and snapshots remain readable after the schema-28 upgrade. Collector,
 service and transport operation timeouts remain separate.
 
+`[core] provider_error_early_stop = 3` stops an attempt after that many
+identical consecutive provider server errors reported by Claude Code instead
+of waiting out its retry loop; 0 disables, at most 100.
+
+`[memory_brief]` (`enabled = true`, `budget_bytes = 1800`,
+`binary = "/usr/local/bin/agent-memory"`, `timeout_ms = 2000`) appends the
+`agent-memory brief` output to a worker's initial input at start and resume,
+and to its next steering or wake turn after a native compaction. A failed,
+slow or empty brief is skipped and never fails the run; each decision is a
+content-free `memory_brief_v1` event.
+
 ```toml
 schema_version = 2
 [harnesses.codex]
@@ -34,13 +45,22 @@ account = "acct-codex-native"
 ```
 
 Set `[worker_temp]` with `root = "/absolute/path/to/worker-temp"` and
-`harnesses = ["codex"]` to use an external per-agent temporary directory.
+`harnesses = ["codex", "claude-code"]` to use an external per-agent temporary
+directory.
 Provision the physical root with worker write access. Use
 `trusted_owners` for additional trusted local accounts. Listing a group in
 `trusted_groups` asserts that every principal able to use it is trusted,
 including services with supplementary group credentials. Run gives shell-capable read-only Codex roles write access to
-their leaf, exports `TMPDIR`, `TMP` and `TEMP`, and keeps the leaf for resumes
+their leaf, adds the leaf to writable Claude Code roles with `--add-dir`,
+exports `TMPDIR`, `TMP` and `TEMP`, and keeps the leaf for resumes
 until history retention. A caller's explicit `tmpdir` takes precedence.
+
+Without `[worker_temp]` (or for a harness not listed in it), writable direct
+launches use a per-agent leaf `<workdir>/.scratch/<agent_id>`. Run removes
+that leaf in its hourly retention pass once every execution of the agent is
+terminal with confirmed cleanup and one hour has passed since the last
+finish, and removes an empty `.scratch` it created. Copy reported artifacts
+from the leaf within that hour. A resume recreates an empty leaf.
 See `docs/provider-config-v2.md` for permissions and fallback behavior.
 
 For a Claude custom Messages provider with `limits_source = "none"`,

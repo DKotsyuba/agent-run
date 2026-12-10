@@ -18,6 +18,11 @@ pub const CONTROL_INTERVAL: f64 = 60.0;
 pub const IDLE_GRACE: f64 = 300.0;
 /// A probe's bounded observation allowance; never an execution lifetime limit.
 pub const REPLY_GRACE: f64 = 120.0;
+/// Default seconds a worker may stay idle after its background task finished
+/// before the idle alarm applies again.
+pub const BACKGROUND_GRACE: f64 = 120.0;
+/// Default longest a live background task or declared wait suppresses the alarm.
+pub const BACKGROUND_MAX_WAIT: f64 = 7200.0;
 /// Indexed event kind carrying the latest closed, typed state of one attempt.
 const STATE: &str = "worker_ping_state_v1";
 
@@ -27,6 +32,24 @@ fn retained_probe<T>(lookup: Result<T>, terminal: bool) -> Result<Option<T>> {
     match lookup {
         Err(Error::Sql(rusqlite::Error::QueryReturnedNoRows)) if terminal => Ok(None),
         result => result.map(Some),
+    }
+}
+
+/// Allowances for harness background tasks, supplied by configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WaitPolicy {
+    /// Idle seconds tolerated after a background task finished.
+    pub grace: f64,
+    /// Longest a live background task suppresses the idle alarm.
+    pub max_wait: f64,
+}
+
+impl Default for WaitPolicy {
+    fn default() -> Self {
+        Self {
+            grace: BACKGROUND_GRACE,
+            max_wait: BACKGROUND_MAX_WAIT,
+        }
     }
 }
 
@@ -83,6 +106,8 @@ pub struct HealthFacts {
     phase: String,
     /// Absent while running or when concurrent journal progress made the read unstable.
     activity: Option<Activity>,
+    /// Background-task allowances frozen when the read was prepared.
+    wait: WaitPolicy,
 }
 
 /// Bounded, consistent activity evidence, prepared outside the writer/executor.
@@ -105,6 +130,9 @@ struct Activity {
     ping_id: String,
     /// At most eight display-safe tool/cursor references.
     sources: Vec<Value>,
+    /// Latest finish of a harness background task of this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background_finished_at: Option<f64>,
     /// Retired legacy Run pool wait evidence. Historical snapshots may carry
     /// it and still decode; this binary never produces or reads it.
     #[serde(default, rename = "pool", skip_serializing)]
@@ -174,13 +202,23 @@ impl Store<'_> {
     /// or concurrently changing work still permits a cheap service probe, but
     /// cannot authorize inference from inconsistent evidence.
     pub fn prepare_health(&self, run: &AgentId) -> Result<Option<HealthFacts>> {
-        let Some(mut facts) = self.prepare_health_control(run)? else {
+        self.prepare_health_with(run, WaitPolicy::default())
+    }
+
+    /// [`Self::prepare_health`] under configured background-task allowances.
+    pub fn prepare_health_with(
+        &self,
+        run: &AgentId,
+        policy: WaitPolicy,
+    ) -> Result<Option<HealthFacts>> {
+        let Some(mut facts) = self.prepare_health_control_with(run, policy)? else {
             return Ok(None);
         };
         if facts.phase == "idle" {
             let watermark = self.health_message_watermark(run)?;
             // ponytail: reader-bounded attempt scan; add a projection if read timeouts become common.
-            let (progress, pending, sources) = self.health_activity(run, &facts.attempt)?;
+            let (progress, pending, sources, background_finished_at) =
+                self.health_activity(run, &facts.attempt, policy)?;
             let turn_progress = self.health_progress_in_current_turn(run, &facts.attempt)?;
             let ready = self.health_observation_ready(run, &facts.attempt)?;
             if self.health_message_watermark(run)? == watermark {
@@ -195,6 +233,7 @@ impl Store<'_> {
                         format!("{}:{progress}", facts.attempt).as_bytes(),
                     ),
                     sources,
+                    background_finished_at,
                     _retired_pool: None,
                 });
             }
@@ -205,6 +244,15 @@ impl Store<'_> {
     /// Cheap fallback when a bounded activity read cannot complete. A responsive
     /// control channel never turns missing activity evidence into paid inference.
     pub fn prepare_health_control(&self, run: &AgentId) -> Result<Option<HealthFacts>> {
+        self.prepare_health_control_with(run, WaitPolicy::default())
+    }
+
+    /// [`Self::prepare_health_control`] under configured allowances.
+    pub fn prepare_health_control_with(
+        &self,
+        run: &AgentId,
+        policy: WaitPolicy,
+    ) -> Result<Option<HealthFacts>> {
         let Some((attempt, phase, _, turn_count)) = self.health_attempt(run)? else {
             return Ok(None);
         };
@@ -216,6 +264,7 @@ impl Store<'_> {
             turn_count,
             phase,
             activity: None,
+            wait: policy,
         }))
     }
 
@@ -266,9 +315,21 @@ impl Store<'_> {
             _ => None,
         };
         let progress = activity.map_or(state.progress, |a| a.progress);
-        let pending = activity.map_or(u64::MAX, |a| a.pending).max(u64::from(
-            crate::process_watches::fresh_watch(&self.conn, &attempt, at)?,
-        ));
+        // A declared wait or live background task is rechecked at commit time:
+        // the prepared read may predate it.
+        let background = self.background_tasks(run, &attempt, at, facts.wait.max_wait)?;
+        let declared = self.active_wait_of(run, &attempt)?.is_some();
+        let pending = activity
+            .map_or(u64::MAX, |a| a.pending)
+            .max(u64::from(crate::process_watches::fresh_watch(
+                &self.conn, &attempt, at,
+            )?))
+            .max(u64::from(declared))
+            .max(background.live.len() as u64);
+        // A finished background task starts its own continuation grace.
+        let settling = background
+            .finished_at
+            .is_some_and(|finished| at - finished < facts.wait.grace);
         if let Some(activity) = activity {
             state.activity = Some(activity.clone());
             if state.reason.as_deref() == Some("activity_observation_unavailable") {
@@ -331,7 +392,11 @@ impl Store<'_> {
             } else if let Some(reply) = &probe.reply {
                 if reply.state == ReplyState::Blocked {
                     state.reason = Some("worker_blocked".into());
-                } else if phase == "idle" && pending == 0 && at - probe.at >= REPLY_GRACE {
+                } else if phase == "idle"
+                    && pending == 0
+                    && !settling
+                    && at - probe.at >= REPLY_GRACE
+                {
                     state.reason = Some("idle_without_wait_source_after_ping".into());
                 }
             } else if at - probe.at >= REPLY_GRACE {
@@ -344,7 +409,7 @@ impl Store<'_> {
                     .into(),
                 );
             }
-        } else if phase == "idle" && at - transition >= IDLE_GRACE && pending == 0 {
+        } else if phase == "idle" && at - transition >= IDLE_GRACE && pending == 0 && !settling {
             if !activity.is_some_and(|a| a.ready) {
                 state.reason = Some("native_observation_unavailable".into());
             } else if state.policy == PingPolicy::Recover
@@ -500,6 +565,7 @@ impl Store<'_> {
         let expected: Value = serde_json::from_str(&expected)?;
         Ok(phase == "idle"
             && !crate::process_watches::fresh_watch(&self.conn, &attempt, at)?
+            && self.active_wait_of(run, &attempt)?.is_none()
             && payload["message_watermark"] == watermark
             && state.policy == PingPolicy::Recover
             && self.health_small_observation_ready(run, &attempt)?
@@ -537,11 +603,23 @@ impl Store<'_> {
         let idle = self
             .worker_lifecycle_view(run)?
             .is_some_and(|v| v["phase"] == "idle");
+        let wait = self.active_wait_of(run, &attempt)?;
         let pending = state.activity.as_ref().map_or(0, |a| a.pending);
         let sources = state
             .activity
             .as_ref()
             .map_or_else(Vec::new, |a| a.sources.clone());
+        let waiting_for = if !idle {
+            None
+        } else if wait.is_some() {
+            Some("declared_wait")
+        } else if sources.iter().any(|s| s["kind"] == "background_task") {
+            Some("background_task")
+        } else if pending > 0 {
+            Some("native_tool")
+        } else {
+            None
+        };
         let observed_at = state.activity.as_ref().map(|a| a.observed_at);
         let more = pending.saturating_sub(sources.len() as u64);
         let terminal = row.status.terminal();
@@ -567,7 +645,7 @@ impl Store<'_> {
             None => None,
         };
         Ok(Some(
-            json!({"policy":state.policy,"state":if terminal{"terminal"}else if state.reason.is_some(){"needs_attention"}else if model.is_some(){"checking"}else if idle&&pending>0{"waiting"}else{"observing"},"reason":state.reason,"waiting_for":if idle&&pending>0{Some("native_tool")}else{None},"activity_observed_at":observed_at,"pending_native_tools":pending,"waiting_sources":sources,"waiting_sources_more":more,"control":control,"model":model}),
+            json!({"policy":state.policy,"state":if terminal{"terminal"}else if state.reason.is_some(){"needs_attention"}else if model.is_some(){"checking"}else if waiting_for.is_some(){"waiting"}else{"observing"},"reason":state.reason,"waiting_for":waiting_for,"wait":wait.as_ref().map(|w|w.view()),"activity_observed_at":observed_at,"pending_native_tools":pending,"waiting_sources":sources,"waiting_sources_more":more,"control":control,"model":model}),
         ))
     }
 
@@ -619,7 +697,12 @@ impl Store<'_> {
 
     /// Read actual native task activity; service/model health traffic cannot reset
     /// the recovery budget. Unmatched owned calls protect long native jobs.
-    fn health_activity(&self, run: &AgentId, attempt: &str) -> Result<(i64, u64, Vec<Value>)> {
+    fn health_activity(
+        &self,
+        run: &AgentId,
+        attempt: &str,
+        policy: WaitPolicy,
+    ) -> Result<(i64, u64, Vec<Value>, Option<f64>)> {
         let progress=self.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM messages WHERE agent_id=? AND attempt_id=? AND role IN ('tool_call','tool_result') AND name NOT GLOB '*health_reply'",params![run.as_str(),attempt],|r|r.get(0))?;
         let mut statement=self.conn.prepare("SELECT MIN(seq),MIN(name) FROM messages WHERE agent_id=? AND attempt_id=? AND role IN ('tool_call','tool_result') AND (name IS NULL OR name NOT GLOB '*health_reply') AND raw_ref IS NOT NULL GROUP BY raw_ref HAVING SUM(role='tool_call')>0 AND SUM(role='tool_result')=0 ORDER BY MIN(seq)")?;
         let mut rows = statement.query(params![run.as_str(), attempt])?;
@@ -648,7 +731,20 @@ impl Store<'_> {
                 sources.push(json!({"kind":"process_watch","watch_id":watch?}));
             }
         }
-        Ok((progress, pending, sources))
+        // Harness background tasks and an explicit wait are valid wait sources.
+        let now = agent_run_domain::domain::now();
+        if let Some(wait) = self.active_wait_of(run, attempt)? {
+            pending += 1;
+            sources.push(json!({"kind":"declared_wait","wait_id":wait.id,"pid":wait.pid,"until":wait.deadline}));
+        }
+        let background = self.background_tasks(run, attempt, now, policy.max_wait)?;
+        for (task, since) in &background.live {
+            pending += 1;
+            if sources.len() < 8 {
+                sources.push(json!({"kind":"background_task","task":task,"since":since}));
+            }
+        }
+        Ok((progress, pending, sources, background.finished_at))
     }
 
     /// Indexed latest message id fences all prepared work without rescanning its content.
@@ -677,7 +773,7 @@ impl Store<'_> {
     /// Only a health-capable explicit catalog (current or v4) can answer challenges.
     fn health_catalog_ready(&self, attempt: &str) -> Result<bool> {
         let [previous, current] = agent_run_domain::worker::HEALTH_CATALOG_VERSIONS;
-        Ok(self.conn.query_row("SELECT pool_catalog_version IN (?,?,?) AND length(pool_catalog_digest)=64 FROM worker_capabilities WHERE attempt_id=?",params![previous,current,agent_run_domain::worker::WATCH_CATALOG_VERSION,attempt],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false))
+        Ok(self.conn.query_row("SELECT pool_catalog_version IN (?,?,?,?) AND length(pool_catalog_digest)=64 FROM worker_capabilities WHERE attempt_id=?",params![previous,current,agent_run_domain::worker::WATCH_CATALOG_VERSION,agent_run_domain::worker::WAIT_CATALOG_VERSION,attempt],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false))
     }
 
     /// The latest real running boundary precedes these tool facts. Critical

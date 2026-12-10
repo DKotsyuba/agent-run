@@ -29,7 +29,7 @@ subscription usage or credit rates; see [OpenAI Fast mode documentation](https:/
 ```toml
 [worker_temp]
 root = "/absolute/path/to/worker-temp"
-harnesses = ["codex"]
+harnesses = ["codex"] # or ["codex", "claude-code"]
 # trusted_owners = ["agent-claude", "pluto"] # Local account names
 # trusted_groups = ["projects", 1005] # Group names or numeric GIDs
 ```
@@ -54,8 +54,12 @@ found. Unsafe filename characters become underscores. Run checks the recorded
 device and inode again before native handoff. Trusted owners can still rename
 entries between that check and when the native sandbox resolves the path.
 
-The setting applies to Codex roles with shell access. A read-only role's native
-sandbox grants writes only to the external leaf. Run sets `TMPDIR`, `TMP` and
+The setting applies to Codex roles with shell access and to Claude Code roles
+with shell access (writable roles). A read-only Codex role's native sandbox
+grants writes only to the external leaf. Claude Code receives the leaf as an
+added directory (`--add-dir`), so its file tools can use it as well as its
+shell. Listing `claude-code` in `harnesses` moves Claude workers' temporary
+files out of the workdir. Run sets `TMPDIR`, `TMP` and
 `TEMP` to the leaf and lists it in the launch brief. An explicit launch `tmpdir`
 takes precedence and keeps its usual validation. Omit `[worker_temp]` to keep
 the existing behavior. When an enabled harness or role cannot grant the
@@ -863,6 +867,39 @@ backs off from 5 s to 5 min while Stats is unreachable or busy. Stats must
 list the broker's UID in `task_writer_uids`. The same switch enables the
 UserPromptSubmit reminder that names at most three unrated agents, once each.
 Omitting the section keeps historical configuration snapshot digests.
+
+## Background waits
+
+The optional `[worker_wait]` section tunes how the idle health check treats a
+live harness background task and the `wait` worker tool
+([idle health](idle-ping.md)):
+
+```toml
+[worker_wait]
+grace_seconds = 120      # idle time tolerated after a background task finished
+max_wait_seconds = 7200  # longest a task or declared wait suppresses the alarm
+```
+
+Both default to the values shown; `grace_seconds` is 1–86400 and
+`max_wait_seconds` 1–604800. A default section is omitted from snapshots, so
+historical configuration digests are unchanged.
+
+## Project memory brief
+
+The optional `[memory_brief]` section controls the compact project memory
+brief Run gives each Codex and Claude Code worker at start, at resume and
+after a native context compaction ([memory brief](memory-brief.md)):
+
+```toml
+[memory_brief]
+enabled = true                           # false turns the brief off
+budget_bytes = 1800                      # --budget passed to the tool, 128–16384
+binary = "/usr/local/bin/agent-memory"   # absolute path
+timeout_ms = 2000                        # bound of one invocation, 100–10000
+```
+
+All values default to those shown. A default section is omitted from
+snapshots, so historical configuration digests are unchanged.
 
 ## Process observation
 

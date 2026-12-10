@@ -70,6 +70,10 @@ pub struct AgentView {
     /// Content-free current-attempt ping diagnostics; absent on historical/off runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Value>,
+    /// The worker's declared `wait` (reason, optional pid, since/until); absent
+    /// unless a wait is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Value>,
     /// Admitted MCP selections from the sealed role; omitted on historical/empty roles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<McpSelectionView>,
@@ -107,6 +111,13 @@ pub struct AgentView {
     pub failure_kind: Option<String>,
     /// Bounded explanatory failure text, when any.
     pub failure_text: Option<String>,
+    /// Who caused a failed, timed-out or lost execution: `provider`, `run`,
+    /// `harness` or `worker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_source: Option<String>,
+    /// Classified provider failure when the provider caused the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<crate::provider_failure::ProviderFailure>,
     /// Whether a sealed answer path exists.
     pub answer_available: bool,
     /// Sealed answer byte count, when available.
