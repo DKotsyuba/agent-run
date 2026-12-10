@@ -15,6 +15,13 @@ service and transport operation timeouts remain separate.
 identical consecutive provider server errors reported by Claude Code instead
 of waiting out its retry loop; 0 disables, at most 100.
 
+`[memory_brief]` (`enabled = true`, `budget_bytes = 1800`,
+`binary = "/usr/local/bin/agent-memory"`, `timeout_ms = 2000`) appends the
+`agent-memory brief` output to a worker's initial input at start and resume,
+and to its next steering or wake turn after a native compaction. A failed,
+slow or empty brief is skipped and never fails the run; each decision is a
+content-free `memory_brief_v1` event.
+
 ```toml
 schema_version = 2
 [harnesses.codex]

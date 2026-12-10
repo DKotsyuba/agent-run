@@ -57,6 +57,8 @@ mod initial_task_wiring;
 mod lifecycle_reconcile;
 #[path = "../logging.rs"]
 mod logging;
+#[path = "../memory_brief.rs"]
+mod memory_brief;
 #[path = "../native_cache_integration.rs"]
 mod native_cache_integration;
 #[path = "../native_owner.rs"]

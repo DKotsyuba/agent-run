@@ -4,6 +4,14 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.2
+
+### Added
+
+- Project memory brief for workers. When a Codex or Claude Code worker session starts or resumes, Run runs `agent-memory brief --cwd <workdir> --budget <n>` (as the supervisor's service user, cleared environment, bounded by `timeout_ms`) and appends its output to the initial input as a block delimited by `--- Project memory brief (from agent-memory) ---`. When the harness compacts the session (Claude Code `system/compact_boundary`; Codex `contextCompaction` item or `thread/compacted`), the brief is fetched again and appended to the next steering or wake turn Run sends to that session, even if its digest is unchanged; a compaction never wakes an idle worker by itself, and several boundaries before the next turn inject once. Within an attempt the same digest is not resent otherwise. The initial-turn proof hashes the exact text sent; journaled user messages keep the original steering text.
+- `[memory_brief]` configuration: `enabled` (default true), `budget_bytes` (default 1800, 128–16384), `binary` (default `/usr/local/bin/agent-memory`) and `timeout_ms` (default 2000, 100–10000). Omitted from snapshots at its defaults.
+- `memory_brief_v1` events record the trigger (`start`, `resume`, `compaction`), the outcome (`delivered`, `skipped` or `pending`), the digest, the byte count and a skip reason (`disabled`, `empty`, `timeout`, `unavailable`, `failed`, `malformed`, `duplicate`); the brief text is never stored. A missing, failing, slow or malformed tool skips the brief without failing the run.
+
 ## 0.39.0
 
 Combines 0.38.7 (subagent finish refusal, finish refusal texts), 0.38.8 (socket holder diagnostics), 0.38.9 (wait tool, background-task idle health) and the provider error map below.

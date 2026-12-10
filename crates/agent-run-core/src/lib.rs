@@ -40,6 +40,8 @@ pub mod logging;
 mod managed_live_probe;
 mod managed_qualification;
 pub mod managed_services;
+/// Project memory brief delivery through owned native input.
+mod memory_brief;
 /// Single-instance storage of Codex's unindexed native metadata caches.
 pub mod native_cache;
 /// Protected native owner admission, without a separate input or delivery subsystem.

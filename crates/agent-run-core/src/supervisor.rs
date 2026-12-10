@@ -2441,6 +2441,17 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             store.provider_spawn_failed(id, &attempt_id).await?;
             return Err(error);
         }
+        // The initial memory brief is fetched before the engine exists, so its
+        // bounded child is reaped before the engine's spawn boundary.
+        let memory_brief = if identity.authority.harness == HarnessId::OpenCode {
+            adapters::memory_brief::State::default()
+        } else {
+            let config = (*identity.provider_config.memory_brief).clone();
+            let workdir = row.request.workdir.clone();
+            tokio::task::spawn_blocking(move || crate::memory_brief::prepare(&config, &workdir))
+                .await
+                .unwrap_or_default()
+        };
         let mut process =
             match planned.launch_process(kind, &runtime_home, harness, config_owner_uid) {
                 Ok(process) => process,
@@ -2463,6 +2474,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             };
         process.provider_evidence.early_stop_after =
             identity.provider_config.core.provider_error_early_stop;
+        process.memory_brief = memory_brief;
         let switched = continuing.is_some();
         let execution = async {
             // The spawned engine is observed (exit, descendants, escalation)

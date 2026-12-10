@@ -948,7 +948,31 @@ async fn run_inner(
         {
             let id = uuid::Uuid::new_v4().to_string();
             frame["uuid"] = json!(id);
-            if let Some(digest) = initial_text_sha256(&frame, record, logical_record)
+            // The admitted text is validated before the brief is appended; the
+            // proof then hashes the exact single text block sent.
+            let admitted = initial_text_sha256(&frame, record, logical_record);
+            let brief = if frame
+                .pointer("/message/content/0/text")
+                .is_some_and(Value::is_string)
+            {
+                crate::memory_brief::take(
+                    process,
+                    store,
+                    record,
+                    crate::memory_brief::initial_trigger(record),
+                )
+                .await
+            } else {
+                None
+            };
+            let admitted = match (brief, frame.pointer_mut("/message/content/0/text")) {
+                (Some(block), Some(Value::String(text))) => {
+                    *text = crate::memory_brief::append(text, &block);
+                    admitted.map(|_| crate::fs::sha256(text.as_bytes()))
+                }
+                _ => admitted,
+            };
+            if let Some(digest) = admitted
                 && first_task_attempt(store, logical_record)?
             {
                 process
@@ -1240,7 +1264,11 @@ async fn run_inner(
                     if let Some(text) = commands::steer_text(&payload) {
                         let id = uuid::Uuid::new_v4().to_string();
                         let open = process.input.is_some();
-                        let accepted = send_user_text(process, text, &id, deadline).await;
+                        // A pending post-compaction brief rides on this turn;
+                        // the journaled user text stays the steering text.
+                        let sent =
+                            crate::memory_brief::with_pending(process, store, record, text).await;
+                        let accepted = send_user_text(process, &sent, &id, deadline).await;
                         if accepted {
                             native_idle = false;
                             inputs.sent(id, true);
@@ -1594,6 +1622,14 @@ async fn run_inner(
             process
                 .observing(store.worker_turn(&record.id, false, crate::domain::now()))
                 .await?;
+        }
+        // A main-session compaction boundary: the brief is lost from context
+        // and is offered again with the next turn Run sends.
+        if frame_type == Some("system")
+            && subtype == Some("compact_boundary")
+            && v.get("parent_tool_use_id").is_none_or(Value::is_null)
+        {
+            crate::memory_brief::compaction(process, store, &record.id).await;
         }
         // An owned task-notification ends its background task (idle-health wait source).
         if let Some((task, status)) = crate::background_tasks::finished(&v) {

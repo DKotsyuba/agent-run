@@ -11,6 +11,8 @@ pub mod io;
 pub mod managed_role;
 pub mod materialize;
 pub mod mcp_catalog;
+/// Bounded `agent-memory brief` invocation and per-attempt delivery state.
+pub mod memory_brief;
 pub mod native_failure;
 /// Protected bounded handoff into the sole existing native owner loop.
 pub mod native_owner;

@@ -880,6 +880,23 @@ Both default to the values shown; `grace_seconds` is 1–86400 and
 `max_wait_seconds` 1–604800. A default section is omitted from snapshots, so
 historical configuration digests are unchanged.
 
+## Project memory brief
+
+The optional `[memory_brief]` section controls the compact project memory
+brief Run gives each Codex and Claude Code worker at start, at resume and
+after a native context compaction ([memory brief](memory-brief.md)):
+
+```toml
+[memory_brief]
+enabled = true                           # false turns the brief off
+budget_bytes = 1800                      # --budget passed to the tool, 128–16384
+binary = "/usr/local/bin/agent-memory"   # absolute path
+timeout_ms = 2000                        # bound of one invocation, 100–10000
+```
+
+All values default to those shown. A default section is omitted from
+snapshots, so historical configuration digests are unchanged.
+
 ## Process observation
 
 The optional credential-free section has three independent switches. Their
