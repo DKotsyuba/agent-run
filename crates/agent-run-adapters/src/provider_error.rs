@@ -4,11 +4,11 @@
 //! status, provider error code, harness-native error identifiers, the Run
 //! failure kind and the redacted failure text — into one closed provider
 //! failure class with its persistence and recommended action. The result is
-//! a diagnostic [`ProviderFailure`] for the orchestrator; it never drives
+//! a diagnostic `ProviderFailure` for the orchestrator; it never drives
 //! quota failover, which stays on [`crate::native_failure`]'s authoritative
 //! signals.
 //!
-//! [`ProviderEvidence`] is filled by the harness drivers while an attempt
+//! `ProviderEvidence` is filled by the harness drivers while an attempt
 //! runs (Claude Code `system/api_retry` and API-error assistant frames, Codex
 //! failed turns) and read by the supervisor after the attempt ends.
 
