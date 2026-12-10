@@ -571,6 +571,105 @@ async fn restart_recovers_after_real_broker_replacement() {
     assert_eq!((agents, notices), (0, 1));
 }
 
+/// Spawns a real `api serve` broker over `home` with piped diagnostics.
+fn spawn_broker(home: &Path) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-run"))
+        .arg("--home")
+        .arg(home)
+        .args(["api", "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// Waits (longer than a cold broker start) until the broker accepts connections.
+async fn wait_for_broker(path: &Path, broker: &mut tokio::process::Child) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if UnixStream::connect(path).await.is_ok() {
+            return;
+        }
+        assert!(
+            broker.try_wait().unwrap().is_none(),
+            "broker exited during startup"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "broker did not bind"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A broker killed by SIGKILL leaves a stale socket file; its replacement,
+/// started at once, reclaims it and serves. Repeated to cover the restart race.
+#[tokio::test]
+async fn sigkilled_broker_is_replaced_immediately() {
+    let temp = tempfile::tempdir().unwrap();
+    cli::init(temp.path()).unwrap();
+    let path = temp.path().join("api.sock");
+    let mut broker = spawn_broker(temp.path());
+    for _ in 0..3 {
+        wait_for_broker(&path, &mut broker).await;
+        broker.start_kill().unwrap();
+        broker.wait().await.unwrap();
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "SIGKILL leaves the stale socket inode"
+        );
+        broker = spawn_broker(temp.path());
+    }
+    wait_for_broker(&path, &mut broker).await;
+    let ping = request(
+        &path,
+        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
+    )
+    .await;
+    assert_eq!(ping["result"]["ok"], true, "response={ping}");
+}
+
+/// A second broker over a live broker's home is refused, names the live holder,
+/// and never unlinks or disturbs the live socket.
+#[tokio::test]
+async fn live_broker_is_refused_and_named() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    cli::init(temp.path()).unwrap();
+    let path = temp.path().join("api.sock");
+    let mut first = spawn_broker(temp.path());
+    wait_for_broker(&path, &mut first).await;
+    let original = std::fs::symlink_metadata(&path).unwrap();
+    let second = tokio::time::timeout(
+        Duration::from_secs(20),
+        spawn_broker(temp.path()).wait_with_output(),
+    )
+    .await
+    .expect("the refused broker exits")
+    .unwrap();
+    assert!(!second.status.success());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("already in use"), "{stderr}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        stderr.contains(&format!("pid {} (", first.id().unwrap())),
+        "{stderr}"
+    );
+    let current = std::fs::symlink_metadata(&path).unwrap();
+    assert_eq!(
+        (current.dev(), current.ino()),
+        (original.dev(), original.ino())
+    );
+    let ping = request(
+        &path,
+        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}),
+    )
+    .await;
+    assert_eq!(ping["result"]["ok"], true, "response={ping}");
+}
+
 /// Waits for the real test listener to publish without using a global socket.
 async fn wait_for_socket(path: &std::path::Path) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

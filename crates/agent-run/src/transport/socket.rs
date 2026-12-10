@@ -6,7 +6,10 @@ use fs2::FileExt;
 use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -1709,6 +1712,30 @@ where
     }
 }
 
+/// Refuses a held bind lock, naming the processes that still hold it.
+///
+/// After the predecessor-settle wait the holder is either a live broker or a
+/// survivor of a terminated one (a child that inherited the description); the
+/// pid and command let an operator tell them apart.
+fn lock_busy(what: &str, lock: &File) -> Error {
+    let holders = lock
+        .metadata()
+        .map(|meta| super::holders::file_holders(meta.dev(), meta.ino(), Some(lock.as_raw_fd())))
+        .unwrap_or_default();
+    crate::error::invalid(format!(
+        "{what} is already in use{}",
+        super::holders::describe(&holders)
+    ))
+}
+
+/// Refuses a live listener, naming the processes that hold the socket.
+fn listener_busy(message: &str, path: &Path) -> Error {
+    crate::error::invalid(format!(
+        "{message}{}",
+        super::holders::describe(&super::holders::socket_holders(path))
+    ))
+}
+
 /// Binds one private same-user broker socket under its exclusive startup lock.
 ///
 /// The adjacent `.<name>.lock` file fences stale-socket probing and binding for
@@ -1745,7 +1772,7 @@ pub(crate) async fn bind_private(socket_path: &Path) -> Result<(UnixListener, So
     }
     std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
     if !lock_startup(&lock).await {
-        return Err(crate::error::invalid("API socket is already in use"));
+        return Err(lock_busy("API socket", &lock));
     }
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if !meta.file_type().is_socket() || meta.uid() != uid {
@@ -1754,7 +1781,7 @@ pub(crate) async fn bind_private(socket_path: &Path) -> Result<(UnixListener, So
             ));
         }
         match probe_listener(|| UnixStream::connect(&path)).await {
-            Ok(_) => return Err(crate::error::invalid("another broker is listening")),
+            Ok(_) => return Err(listener_busy("another broker is listening", &path)),
             Err(e)
                 if [Some(libc::ECONNREFUSED), Some(libc::ENOENT)].contains(&e.raw_os_error()) =>
             {
@@ -1825,7 +1852,7 @@ async fn bind_shared_with_startup(
         SharedStartup::Broker => lock_startup(&lock).await,
     };
     if !locked {
-        return Err(crate::error::invalid("shared socket is already in use"));
+        return Err(lock_busy("shared socket", &lock));
     }
     if let Ok(previous) = std::fs::symlink_metadata(path) {
         if !previous.file_type().is_socket() {
@@ -1842,7 +1869,7 @@ async fn bind_shared_with_startup(
             SharedStartup::Broker => probe_listener(|| UnixStream::connect(path)).await,
         };
         match connection {
-            Ok(_) => return Err(crate::error::invalid("another worker is listening")),
+            Ok(_) => return Err(listener_busy("another worker is listening", path)),
             Err(error)
                 if [Some(libc::ECONNREFUSED), Some(libc::ENOENT)]
                     .contains(&error.raw_os_error()) =>
@@ -2009,7 +2036,7 @@ pub(super) async fn bind_operator(path: &Path, gid: u32) -> Result<(UnixListener
         ));
     }
     if !lock_startup(&lock).await {
-        return Err(crate::error::invalid("operator socket is already in use"));
+        return Err(lock_busy("operator socket", &lock));
     }
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -2038,9 +2065,7 @@ pub(super) async fn bind_operator(path: &Path, gid: u32) -> Result<(UnixListener
                     std::fs::remove_file(path)?;
                 }
                 Ok(_) => {
-                    return Err(crate::error::invalid(
-                        "another operator broker is listening",
-                    ));
+                    return Err(listener_busy("another operator broker is listening", path));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -3597,7 +3622,7 @@ mod tests {
         });
         let result = bind_private(&path).await;
         assert!(
-            matches!(result, Err(crate::Error::Validation(message)) if message == "another broker is listening")
+            matches!(result, Err(crate::Error::Validation(message)) if message.starts_with("another broker is listening"))
         );
         let current = std::fs::symlink_metadata(&path).unwrap();
         assert_eq!(
@@ -3622,6 +3647,70 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// A child that inherited the lock (forked, not yet exec'd) keeps the
+    /// socket busy after its broker is gone: the refusal names the survivor and
+    /// the next start succeeds once it exits.
+    #[tokio::test]
+    async fn broker_socket_names_a_surviving_lock_holder() {
+        use super::{UnixListener, bind_private};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("api.sock");
+        let (listener, guard): (UnixListener, _) = bind_private(&path).await.unwrap();
+        // SAFETY: the child only calls async-signal-safe pause/_exit after fork.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: freshly forked child; pause and _exit are async-signal-safe.
+            unsafe {
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        assert!(child > 0, "fork failed");
+        drop(listener);
+        drop(guard);
+        let result = bind_private(&path).await;
+        let message = match result {
+            Err(crate::Error::Validation(message)) => message,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("a surviving holder must keep the lock"),
+        };
+        assert!(
+            message.starts_with("API socket is already in use (held by ")
+                && message.contains(&format!("pid {child} (")),
+            "{message}"
+        );
+        // SAFETY: child is the test-owned process forked above.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        let (_listener, _guard) = bind_private(&path).await.unwrap();
+    }
+
+    /// An exec'd child never inherits the lock or the listener, so a long-lived
+    /// worker cannot make a restarted broker report its socket as in use.
+    #[tokio::test]
+    async fn broker_socket_is_not_inherited_by_exec_children() {
+        use super::{UnixStream, bind_private};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("api.sock");
+        let (listener, guard) = bind_private(&path).await.unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        drop(listener);
+        drop(guard);
+        let started = std::time::Instant::now();
+        let (listener, _guard) = bind_private(&path).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _client = UnixStream::connect(&path).await.unwrap();
+        listener.accept().await.unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     /// The account launcher refuses its own held bind lock without settling.
     #[tokio::test]
     async fn account_socket_keeps_immediate_lock_refusal() {
@@ -3633,7 +3722,7 @@ mod tests {
             .await
             .expect("account launcher does not wait for a locked socket");
         assert!(
-            matches!(result, Err(crate::Error::Validation(message)) if message == "shared socket is already in use")
+            matches!(result, Err(crate::Error::Validation(message)) if message.starts_with("shared socket is already in use"))
         );
     }
 

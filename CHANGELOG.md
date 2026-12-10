@@ -22,6 +22,12 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 - Explicit finish: a native Codex subagent can no longer close the whole run. The worker MCP reads the caller identity Codex attaches to every MCP tool call (`_meta["x-codex-turn-metadata"]`); a `finish` from a thread carrying `parent_thread_id` or `subagent_kind` is refused before any broker contact with `You are a subagent: report to your parent thread; only the root agent may call finish.` Nothing is recorded and the lifecycle phase stays unchanged, so the root thread's own `finish` is still accepted. Calls without that metadata (Claude Code, OpenCode, older Codex) keep the previous behaviour.
 - Explicit finish refusals name the exact missing or mistyped field (`checks`, `unverified`, a check `result`, an unknown field, …) without echoing values, and append a minimal valid example: `{"status":"done","summary":"One sentence.","changes":"none","checks":[],"unverified":[],"next":"none"}`. Empty lists remain valid for every list field. Finish errors are no longer shortened to 160 characters.
 
+## 0.38.8
+
+### Fixed
+
+- A broker restarted after `SIGKILL` no longer reports an unexplained `API socket is already in use`. The bind refusals for the API, writer, shared and operator sockets now name the processes that still hold the bind lock or listener (`API socket is already in use (held by pid N (cmd))`, `another broker is listening (held by pid N (cmd))`, Linux), so a live broker is told apart from a survivor of the terminated one. Replacement of a stale socket with no listener and no lock holder, and refusal of a live listener or live lock holder, are unchanged and now covered by real-broker `SIGKILL` and live-broker regression tests, plus a test that a forked child inheriting the lock keeps it busy until it exits while exec'd children never inherit it.
+
 ## 0.38.6
 
 ### Fixed

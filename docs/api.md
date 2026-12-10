@@ -78,6 +78,10 @@ paths, then run `systemctl --user enable --now agent-run.service`.
 - If a live server already owns the socket, a second `api serve` refuses
   to start (native ownership lock plus a connect probe). A stale socket file
   left by a crash is replaced automatically.
+  A refusal names the holding process on Linux, for example
+  `API socket is already in use (held by pid 1234 (agent-run))`. A holder that is
+  not a broker is a survivor of a terminated one that inherited the lock before
+  `exec`; end it and start again.
 - `SIGTERM`/`SIGINT` shut the server down and remove the socket file.
 - Startup takes a couple of seconds (service construction); wait for the
   socket file to appear before connecting.
