@@ -281,3 +281,7 @@ exits non-zero, so an existing launcher keeps a clear message.
 
 Development and release procedures are in [CONTRIBUTING.md](CONTRIBUTING.md)
 and [docs/releasing.md](docs/releasing.md).
+
+## Agent skill
+
+[`skills/agent-run/SKILL.md`](skills/agent-run/SKILL.md) tells a coding agent what this service is, what it enables and where its boundary lies.
