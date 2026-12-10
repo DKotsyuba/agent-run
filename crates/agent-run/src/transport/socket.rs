@@ -3648,8 +3648,8 @@ mod tests {
     }
 
     /// A child that inherited the lock (forked, not yet exec'd) keeps the
-    /// socket busy after its broker is gone: the refusal names the survivor and
-    /// the next start succeeds once it exits.
+    /// socket busy after its broker is gone: the refusal names the survivor on
+    /// Linux (plain refusal elsewhere) and the next start succeeds once it exits.
     #[tokio::test]
     async fn broker_socket_names_a_surviving_lock_holder() {
         use super::{UnixListener, bind_private};
@@ -3675,11 +3675,17 @@ mod tests {
             Err(other) => panic!("unexpected error: {other}"),
             Ok(_) => panic!("a surviving holder must keep the lock"),
         };
-        assert!(
-            message.starts_with("API socket is already in use (held by ")
-                && message.contains(&format!("pid {child} (")),
-            "{message}"
-        );
+        // Holder discovery scans `/proc` and exists only on Linux; elsewhere
+        // the refusal is the plain message without a holder list.
+        if cfg!(target_os = "linux") {
+            assert!(
+                message.starts_with("API socket is already in use (held by ")
+                    && message.contains(&format!("pid {child} (")),
+                "{message}"
+            );
+        } else {
+            assert_eq!(message, "API socket is already in use");
+        }
         // SAFETY: child is the test-owned process forked above.
         unsafe {
             libc::kill(child, libc::SIGKILL);

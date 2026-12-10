@@ -33,7 +33,7 @@ test('retired verdict operations stay absent with stable reserved numeric slots'
 
 test('Bridge remains pinned and live configuration cannot re-enable a queue executable',()=>{
   const manifest=fs.readFileSync(path.join(root,'Cargo.toml'),'utf8');
-  assert.match(manifest,/bridge-sdk\s*=.*rev\s*=\s*"86570857b80a3ea9cf383af19afa8bfccd2f6d99"/);
+  assert.match(manifest,/bridge-sdk\s*=.*rev\s*=\s*"58851e06f64c9fe8e720b68ea4f1131cb847ce44"/);
   const config=fs.readFileSync(path.join(root,'crates/agent-run-config/src/config.rs'),'utf8');
   assert.doesNotMatch(config,/pub\s+codex_queue_bin\s*:/);
 });
