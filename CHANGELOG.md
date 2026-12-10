@@ -4,6 +4,14 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.3
+
+### Fixed
+
+- Run now cleans up the temporary files its workers leave in a workdir. Writable direct launches without an explicit `tmpdir` or `[worker_temp]` leaf no longer export the shared `<workdir>/.scratch` as `TMPDIR`; each agent gets its own leaf `<workdir>/.scratch/<agent_id>`, shared by its resumes and never by concurrent agents. Run records the leaf's identity in the agent's private directory, and the hourly filesystem retention pass removes it once every execution of the agent is terminal with released ownership and confirmed cleanup and one hour has passed since the last finish (so artifacts reported under `TMPDIR` stay readable). Removal reopens the leaf without following links, checks the recorded device, inode and owner, never crosses a mount, and leaves a substituted symlink or directory untouched; a preparing launch defers it through a lineage lock. A resume after removal recreates an empty leaf, and `.scratch` is removed only when the same agent's launch created it and it is empty. Previously these files (including harness-created `0700` directories such as `claude-<uid>`) stayed forever, could not be deleted by an orchestrator running under another UID, and made `git worktree remove` fail. Files already in a shared `.scratch` are not touched.
+- `[worker_temp]` now applies to Claude Code: listing `claude-code` in `harnesses` gives writable Claude roles the external per-agent leaf as `TMPDIR`, `TMP` and `TEMP`, added to the session with `--add-dir`. Previously Claude launches warned and fell back to the workdir.
+- The `broker_socket_names_a_surviving_lock_holder` test expects holder naming only on Linux; macOS has no `/proc` holder scan and reports the plain refusal.
+
 ## 0.39.2
 
 ### Added

@@ -1143,7 +1143,8 @@ impl Dir {
 
     /// Creates the workspace scratch directory with group access, subject to umask.
     /// Refuses links and never changes an existing entry's permissions.
-    pub fn scratch_directory(&self, path: &Path) -> Result<()> {
+    /// Returns whether this call's `mkdirat` created the directory.
+    pub fn scratch_directory(&self, path: &Path) -> Result<bool> {
         let (parent, name) = self.parent(path, false)?;
         // SAFETY: the pinned directory and C name stay live for mkdirat.
         let status = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o770) };
@@ -1152,7 +1153,7 @@ impl Dir {
             return Err(std::io::Error::last_os_error().into());
         }
         self.subdir(path)?;
-        Ok(())
+        Ok(status == 0)
     }
 
     /// Best-effort append of the scratch ignore rule to an existing Git exclude.

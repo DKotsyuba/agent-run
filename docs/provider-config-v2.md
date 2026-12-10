@@ -29,7 +29,7 @@ subscription usage or credit rates; see [OpenAI Fast mode documentation](https:/
 ```toml
 [worker_temp]
 root = "/absolute/path/to/worker-temp"
-harnesses = ["codex"]
+harnesses = ["codex"] # or ["codex", "claude-code"]
 # trusted_owners = ["agent-claude", "pluto"] # Local account names
 # trusted_groups = ["projects", 1005] # Group names or numeric GIDs
 ```
@@ -54,8 +54,12 @@ found. Unsafe filename characters become underscores. Run checks the recorded
 device and inode again before native handoff. Trusted owners can still rename
 entries between that check and when the native sandbox resolves the path.
 
-The setting applies to Codex roles with shell access. A read-only role's native
-sandbox grants writes only to the external leaf. Run sets `TMPDIR`, `TMP` and
+The setting applies to Codex roles with shell access and to Claude Code roles
+with shell access (writable roles). A read-only Codex role's native sandbox
+grants writes only to the external leaf. Claude Code receives the leaf as an
+added directory (`--add-dir`), so its file tools can use it as well as its
+shell. Listing `claude-code` in `harnesses` moves Claude workers' temporary
+files out of the workdir. Run sets `TMPDIR`, `TMP` and
 `TEMP` to the leaf and lists it in the launch brief. An explicit launch `tmpdir`
 takes precedence and keeps its usual validation. Omit `[worker_temp]` to keep
 the existing behavior. When an enabled harness or role cannot grant the

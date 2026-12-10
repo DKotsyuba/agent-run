@@ -131,14 +131,15 @@ impl AccessPlan {
             codex,
             projects,
             worker_temp_root: worker_temp
-                .filter(|_| codex && shell)
+                .filter(|_| worker_temp_harness(harness) && shell)
                 .map(|temp| temp.root.clone()),
             worker_temp_trusted: worker_temp
                 .map_or_else(Vec::new, |temp| temp.trusted_owners.clone()),
             worker_temp_groups: worker_temp
                 .map_or_else(Vec::new, |temp| temp.trusted_groups.clone()),
             worker_temp_changed: false,
-            worker_temp_unsupported: worker_temp.is_some() && !(codex && shell),
+            worker_temp_unsupported: worker_temp.is_some()
+                && !(worker_temp_harness(harness) && shell),
         })
     }
 
@@ -220,7 +221,8 @@ impl AccessPlan {
         self.prepare_for_agent(system_run, None)
     }
 
-    /// Prepares the actual temp location and records external leaves for retention.
+    /// Prepares the actual temp location and records external or per-agent
+    /// workdir scratch leaves for retention.
     pub(crate) fn prepare_for_agent(
         &self,
         system_run: Option<(&Path, &AgentId)>,
@@ -272,13 +274,31 @@ impl AccessPlan {
             // Direct launches share the caller's UID and its rename authority.
             let scratch = self.workdir.join(".scratch");
             if facts.tmpdir.as_ref() == Some(&scratch) || self.scratch_available(&scratch) {
-                if let Err(error) = self.create_scratch(&scratch) {
-                    if facts.tmpdir.as_ref() == Some(&scratch) {
-                        facts.tmpdir = None;
+                match self.create_scratch(&scratch) {
+                    Err(error) => {
+                        if facts.tmpdir.as_ref() == Some(&scratch) {
+                            facts.tmpdir = None;
+                        }
+                        facts.warnings.push(error);
                     }
-                    facts.warnings.push(error);
-                } else {
-                    self.ignore_scratch();
+                    Ok(created) => {
+                        self.ignore_scratch();
+                        if facts.tmpdir.as_ref() == Some(&scratch)
+                            && let Some((agent_dir, id)) = agent
+                        {
+                            match crate::workdir_scratch::prepare(
+                                &self.workdir,
+                                created,
+                                agent_dir,
+                                id,
+                            ) {
+                                Ok(leaf) => facts.tmpdir = Some(leaf),
+                                Err(_) => facts.warnings.push(
+                                    "Per-agent scratch directory is unavailable; using the shared .scratch, which Run does not clean up.".into(),
+                                ),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -462,20 +482,21 @@ impl AccessPlan {
     }
 
     /// Create a real group-writable directory under the worktree. An existing
-    /// directory's mode and ownership are left alone.
-    fn create_scratch(&self, scratch: &Path) -> std::result::Result<(), String> {
+    /// directory's mode and ownership are left alone. Returns whether this
+    /// call created it.
+    fn create_scratch(&self, scratch: &Path) -> std::result::Result<bool, String> {
         let failure =
             || format!("Could not prepare {scratch:?}; repair .scratch or supply tmpdir.");
         let parent =
             agent_run_platform::fs::Dir::open_searchable(&self.workdir).map_err(|_| failure())?;
         // mkdir is relative to the pinned workspace and never follows the final entry.
-        parent
+        let created = parent
             .scratch_directory(Path::new(".scratch"))
             .map_err(|_| failure())?;
         if !self.scratch_available(scratch) {
             return Err(failure());
         }
-        Ok(())
+        Ok(created)
     }
 
     /// Add a local exclude when the worktree owns its metadata. A linked
@@ -918,6 +939,12 @@ fn create_run_temp(base: &Path, parent: &Dir, id: &AgentId) -> Result<PathBuf> {
     Ok(expected)
 }
 
+/// Harnesses whose launch can grant an external `[worker_temp]` leaf: Codex
+/// adds it to its sandbox roots, Claude Code receives it as an added directory.
+fn worker_temp_harness(harness: HarnessId) -> bool {
+    matches!(harness, HarnessId::Codex | HarnessId::ClaudeCode)
+}
+
 /// Admission and launch use the same protection and creation-permission checks.
 fn open_run_temp_base(path: &Path) -> Result<Dir> {
     let dir = Dir::open_protected(path).map_err(|_| invalid(TEMP_REFUSAL))?;
@@ -1269,6 +1296,68 @@ mod tests {
             .unwrap()
             .install_environment(&check, &mut environment, &TEMP_NAMES);
         assert_eq!(environment["TMPDIR"], custom.to_str().unwrap());
+    }
+
+    /// A direct launch with an agent exports its own leaf below `.scratch`;
+    /// concurrent agents in one workdir never share it, and an explicit
+    /// `tmpdir` still wins.
+    #[test]
+    fn direct_launch_exports_a_per_agent_scratch_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("work")).unwrap();
+        let mut check = plan(&root.path().join("work"));
+        let agents = root.path().canonicalize().unwrap().join("agents");
+        let (first, second) = (AgentId::new(), AgentId::new());
+        let agent = |id: &AgentId| {
+            let dir = agents.join(id.as_str());
+            agent_run_platform::fs::private_dir(&dir).unwrap();
+            dir
+        };
+        let (one, two) = (agent(&first), agent(&second));
+        let facts = check.prepare_for_agent(None, Some((&one, &first))).unwrap();
+        let leaf = check.workdir.join(".scratch").join(first.as_str());
+        assert_eq!(facts.tmpdir.as_ref(), Some(&leaf));
+        assert!(leaf.is_dir());
+        let mut environment = BTreeMap::new();
+        let entries = facts.install_environment(&check, &mut environment, &[]);
+        for name in TEMP_NAMES {
+            assert_eq!(environment[name], leaf.to_str().unwrap());
+        }
+        assert!(
+            check
+                .brief(&facts, true, &entries, HarnessId::ClaudeCode)
+                .contains(&format!("TMPDIR: {leaf:?}"))
+        );
+        let other = check
+            .prepare_for_agent(None, Some((&two, &second)))
+            .unwrap();
+        assert_ne!(other.tmpdir, facts.tmpdir);
+        // A conflicting unrecorded leaf falls back to the shared directory with a warning.
+        let third = AgentId::new();
+        fs::create_dir(check.workdir.join(".scratch").join(third.as_str())).unwrap();
+        let fallback = check
+            .prepare_for_agent(None, Some((&agent(&third), &third)))
+            .unwrap();
+        assert_eq!(fallback.tmpdir, Some(check.workdir.join(".scratch")));
+        assert!(
+            fallback
+                .warnings
+                .iter()
+                .any(|w| w.contains("Per-agent scratch"))
+        );
+        let custom = check.workdir.join("custom");
+        fs::create_dir(&custom).unwrap();
+        check.tmpdir = Some(custom.clone());
+        let explicit = check.prepare_for_agent(None, Some((&one, &first))).unwrap();
+        assert_eq!(explicit.tmpdir, Some(custom));
+    }
+
+    /// External worker temp is granted to Codex and Claude Code, not OpenCode.
+    #[test]
+    fn worker_temp_supports_codex_and_claude() {
+        assert!(worker_temp_harness(HarnessId::Codex));
+        assert!(worker_temp_harness(HarnessId::ClaudeCode));
+        assert!(!worker_temp_harness(HarnessId::OpenCode));
     }
 
     /// Read-only Codex workers receive the external leaf and all three temp variables.

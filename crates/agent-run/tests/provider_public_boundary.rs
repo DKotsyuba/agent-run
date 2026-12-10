@@ -1560,9 +1560,11 @@ async fn launch_scope_reaches_the_worker_environment_and_brief() {
             .unwrap()
     };
     let observed = observation();
+    // Each agent gets its own Run-created leaf below the workspace scratch.
     let scratch = workdir.join(".scratch");
+    let leaf = scratch.join(&result.agent_id);
     for key in ["tmpdir", "tmp", "temp"] {
-        assert_eq!(observed[key], json!(scratch));
+        assert_eq!(observed[key], json!(leaf));
     }
     assert!(
         observed["brief"]
@@ -1577,7 +1579,7 @@ async fn launch_scope_reaches_the_worker_environment_and_brief() {
             .contains("Git commit: no")
     );
 
-    std::fs::remove_dir(&scratch).unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
     std::os::unix::fs::symlink(&broker.home, &scratch).unwrap();
     request.request_id = Some("launch-facts-warning".into());
     let result = client.start(&request).await.unwrap();

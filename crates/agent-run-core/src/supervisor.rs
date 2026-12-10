@@ -2027,6 +2027,14 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                     .and_then(|index| planned.launch.args.get_mut(index + 1))
                     .ok_or_else(|| invalid("Claude launch has no worker prompt"))?;
                 prompt.insert_str(0, &format!("{brief}\n"));
+                // An external worker temp leaf lies outside the workdir; add it
+                // as a working directory so file tools may use it, not only Bash.
+                if let Some(path) = &facts.worker_temp {
+                    planned
+                        .launch
+                        .args
+                        .extend(["--add-dir".into(), path.to_string_lossy().into_owned()]);
+                }
             }
             HarnessId::OpenCode => {}
         }
