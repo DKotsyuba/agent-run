@@ -227,6 +227,10 @@ const PENDING_FILES: &[(i64, &str)] = &[
         47,
         include_str!("../../../sql/migrations/047_task_records.sql"),
     ),
+    (
+        48,
+        include_str!("../../../sql/migrations/048_runtime_storage_maintenance.sql"),
+    ),
 ];
 
 /// Every migration file, ordered by the version it produces.

@@ -7,12 +7,14 @@ mod attempt_binding;
 mod attempt_transport;
 /// Private authenticated attempt receipt and protocol transport.
 pub mod attempt_wire;
+mod background_tasks;
 /// Read-only lookup of permanently admitted batch receipts.
 pub mod batch_receipt;
 /// In-process producer lanes of the resident broker.
 pub mod broker_writer;
 pub mod capacity;
 pub mod codex;
+mod cold_home;
 /// Durable command result handling shared by supervisor and engine runners.
 pub mod commands;
 pub mod continuity;
@@ -38,6 +40,8 @@ pub mod logging;
 mod managed_live_probe;
 mod managed_qualification;
 pub mod managed_services;
+/// Project memory brief delivery through owned native input.
+mod memory_brief;
 /// Single-instance storage of Codex's unindexed native metadata caches.
 pub mod native_cache;
 /// Protected native owner admission, without a separate input or delivery subsystem.
@@ -50,6 +54,7 @@ pub mod opencode;
 /// Persistence facade of processes other than the resident broker.
 pub mod persist;
 mod pool_chat;
+mod workdir_scratch;
 mod worker_temp;
 /// Bounded wait for a terminated predecessor broker's kernel locks at startup.
 pub mod predecessor {
@@ -79,6 +84,7 @@ pub mod supervisor;
 /// Frozen routes and launch boundary for the optional system broker.
 pub mod system_launch;
 pub mod worker_finish;
+pub mod worker_wait;
 /// The single resident writer service and its submission handle.
 pub mod writer;
 /// Connection and frame-assembly admission of the private writer socket.

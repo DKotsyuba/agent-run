@@ -4099,6 +4099,82 @@ async fn quota_signals_cross_the_boundary_typed_and_attempt_bound() {
     assert_eq!(store.get(&quoted).unwrap().status, Status::Succeeded);
 }
 
+/// Provider API errors cross the supervisor as a classified
+/// `provider_failure` report: repeated identical server errors stop the
+/// attempt early, a single z.ai 1234 failure keeps its code, and `answer`
+/// and `list_agents` attribute both failures to the provider.
+#[tokio::test]
+async fn provider_errors_are_reported_as_provider_failures() {
+    let (_temp, home) = home();
+    let service = fixture_service(home.clone()).await;
+    let mut ids = Vec::new();
+    for (task, request_id) in [
+        ("fixture:provider-500", "provider-err-1"),
+        ("fixture:provider-zai", "provider-err-2"),
+    ] {
+        let mut request = request(&home);
+        request.task = task.into();
+        request.request_id = Some(request_id.into());
+        let revision = agent_run_store::fixture::open(&home)
+            .unwrap()
+            .quota_capacity_revision()
+            .unwrap();
+        let admitted = service
+            .admit_provider_trusted(request, candidates(revision))
+            .await
+            .unwrap();
+        let id: AgentId = serde_json::from_value(admitted["agent_id"].clone()).unwrap();
+        run_to_end(&home, &id).await;
+        ids.push(id);
+    }
+    let store = agent_run_store::fixture::open(&home).unwrap();
+    let report = |id: &AgentId| store.last_event(id, "provider_failure").unwrap().unwrap();
+    let early = report(&ids[0]);
+    assert_eq!(early["class"], "provider_server_error");
+    assert_eq!(early["provider"], "glm-user");
+    assert_eq!(early["provider_label"], "z.ai");
+    assert_eq!(early["harness"], "claude-code");
+    assert_eq!(early["http_status"], 500);
+    assert_eq!(early["attempts"], 3);
+    assert_eq!(early["early_stopped"], true);
+    let row = store.get(&ids[0]).unwrap();
+    assert_eq!(row.status, Status::Failed);
+    assert_eq!(row.failure_kind.as_deref(), Some("provider_error"));
+    let zai = report(&ids[1]);
+    assert_eq!(zai["provider_code"], "1234");
+    assert_eq!(zai["attempts"], 2);
+    assert_eq!(zai["early_stopped"], false);
+    assert_eq!(zai["action"], "fresh_start_with_summary");
+    for id in &ids {
+        let answer = service.answer(id).unwrap();
+        assert_eq!(answer["failure_source"], "provider", "{answer}");
+        assert_eq!(answer["provider_failure"]["class"], "provider_server_error");
+    }
+    let page = service.list_public(Default::default()).await.unwrap();
+    for item in page["items"].as_array().unwrap() {
+        assert_eq!(item["failure_source"], "provider", "{item}");
+        assert_eq!(item["provider_failure"]["provider_label"], "z.ai");
+    }
+    assert_eq!(zai["repeated_after_resume"], false);
+    // Resuming replays the same context and fails the same way: the child's
+    // report says so.
+    let child = service
+        .admit_provider_resume(
+            &store.get(&ids[1]).unwrap(),
+            "fixture:provider-zai".into(),
+            Some("provider-err-resume".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let child: AgentId = serde_json::from_value(child["agent_id"].clone()).unwrap();
+    run_to_end(&home, &child).await;
+    let resumed = report(&child);
+    assert_eq!(resumed["class"], "provider_server_error");
+    assert_eq!(resumed["repeated_after_resume"], true);
+}
+
 /// A rejection that a later protocol state supersedes is not the terminal
 /// cause: an `allowed` event, or an assistant `authentication_failed` error
 /// after the rejection, ends the failed turn without a quota disposition.

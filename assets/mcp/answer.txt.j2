@@ -1,6 +1,15 @@
 agent-run answer for {{ agent_id }}
 
 - Status: {{ status }}
+{% if failure_kind %}
+- Failure: {{ failure_kind }}
+{% endif %}
+{% if failure_source %}
+- Failure source: {{ failure_source }}
+{% endif %}
+{% for line in provider_lines %}
+- {{ line }}
+{% endfor %}
 {% if sequence is not none %}
 - Execution sequence: {{ sequence }}
 {% endif %}

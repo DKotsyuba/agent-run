@@ -65,14 +65,27 @@ impl Service {
     /// is revalidated in the writer. All model effects require frozen recover
     /// admission. The broker owns this awaited sweep; no detached model jobs.
     pub async fn health_tick(&self) -> Result<usize> {
+        if let Err(error) = self.wait_tick().await {
+            eprintln!("worker wait sweep unavailable: {}", error.public().kind);
+        }
         let at = crate::domain::now();
         let due = self.read(move |store| store.health_due(at, 100)).await?;
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let policy = self.current_provider_config().map_or_else(
+            |_| agent_run_store::health::WaitPolicy::default(),
+            |(config, _)| agent_run_store::health::WaitPolicy {
+                grace: config.worker_wait.grace_seconds as f64,
+                max_wait: config.worker_wait.max_wait_seconds as f64,
+            },
+        );
         let lane = self.lane("health")?;
         let mut checked = 0;
         for execution in due {
             let selected = execution.clone();
             let facts = match self
-                .read(move |store| store.prepare_health(&selected))
+                .read(move |store| store.prepare_health_with(&selected, policy))
                 .await
             {
                 Ok(facts) => facts,
@@ -80,7 +93,7 @@ impl Service {
                     eprintln!("health activity read unavailable: {}", error.public().kind);
                     let selected = execution.clone();
                     match self
-                        .read(move |store| store.prepare_health_control(&selected))
+                        .read(move |store| store.prepare_health_control_with(&selected, policy))
                         .await
                     {
                         Ok(facts) => facts,

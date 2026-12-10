@@ -457,13 +457,13 @@ CREATE TABLE runtime_storage_layouts (
     layout_json TEXT NOT NULL
         CHECK (json_valid(layout_json) AND length(CAST(layout_json AS BLOB)) <= 65536),
     layout_sha256 TEXT NOT NULL CHECK (length(layout_sha256) = 64),
-    state TEXT NOT NULL CHECK (state IN ('prepared','committed')),
+    state TEXT NOT NULL CHECK (state IN ('prepared','committed','maintaining')),
     operation_token TEXT NOT NULL CHECK (length(operation_token) BETWEEN 16 AND 64),
     owner_agent_id TEXT,
     updated_at REAL NOT NULL
 );
 CREATE INDEX idx_runtime_storage_layouts_pending
-    ON runtime_storage_layouts(updated_at) WHERE state='prepared';
+    ON runtime_storage_layouts(updated_at) WHERE state IN ('prepared','maintaining');
 
 CREATE INDEX idx_events_attempt ON events(attempt_id) WHERE attempt_id IS NOT NULL;
 CREATE INDEX idx_messages_attempt ON messages(attempt_id) WHERE attempt_id IS NOT NULL;
@@ -1397,4 +1397,4 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM task_record_queue q WHERE q.execution_id=t.agent_id);
 END;
 
-PRAGMA user_version = 47;
+PRAGMA user_version = 48;

@@ -26,6 +26,65 @@ const MAX_ITEM: usize = 2048;
 
 /// Generic serde refusal; never echoes the rejected value.
 const INVALID_ARGUMENTS: &str = "unknown, missing, or incorrectly typed finish argument";
+/// The smallest valid structured finish, appended to every finish refusal so
+/// a worker can correct its call instead of stalling.
+pub const FINISH_EXAMPLE: &str = r#"{"status":"done","summary":"One sentence.","changes":"none","checks":[],"unverified":[],"next":"none"}"#;
+/// Top-level finish fields, in schema order.
+const FINISH_FIELDS: &str = "summary, status, changes, commits, checks, unverified, next, \
+baseline_failures, blocked_on, questions, artifacts, report";
+
+/// Appends the minimal valid example to one finish refusal.
+fn with_example(problem: &str) -> Error {
+    Error::Validation(format!(
+        "{problem}. Minimal valid example: {FINISH_EXAMPLE}"
+    ))
+}
+
+/// True when `value` decodes as `T`; the serde error (which may quote the
+/// value) is discarded.
+fn fits<T: serde::de::DeserializeOwned>(value: &Value) -> bool {
+    T::deserialize(value).is_ok()
+}
+
+/// Names the first argument that strict decoding refuses, by field and
+/// expected shape only: argument values (and unknown key names) are never
+/// echoed. Returns `None` when no single field explains the refusal.
+fn diagnose(arguments: &Value) -> Option<String> {
+    let Value::Object(fields) = arguments else {
+        return Some("finish arguments must be one JSON object".into());
+    };
+    if !fields.contains_key("summary") {
+        return Some("finish is missing summary".into());
+    }
+    for (key, value) in fields {
+        let shape_ok = match key.as_str() {
+            "summary" => value.is_string(),
+            "status" => fits::<FinishStatus>(value),
+            "changes" => fits::<Option<FinishChanges>>(value),
+            "checks" => fits::<Option<Vec<FinishCheck>>>(value),
+            "commits" | "unverified" | "baseline_failures" | "questions" | "artifacts" => {
+                fits::<Option<Vec<String>>>(value)
+            }
+            "next" | "blocked_on" | "report" => fits::<Option<String>>(value),
+            _ => {
+                return Some(format!(
+                    "unknown finish field; allowed fields: {FINISH_FIELDS}"
+                ));
+            }
+        };
+        if shape_ok {
+            continue;
+        }
+        return Some(match key.as_str() {
+            "status" => "status must be \"done\", \"partial\", \"blocked\" or \"failed\"".into(),
+            "changes" => "changes must be \"none\", \"read_only\" or a list of {\"path\":\"...\",\"kind\":\"added|modified|deleted\"}".into(),
+            "checks" => "checks must be a list (use [] when none) of {\"command\":\"...\",\"result\":\"passed|failed|not_run\"} with optional note and evidence strings".into(),
+            "summary" | "next" | "blocked_on" | "report" => format!("{key} must be a string"),
+            _ => format!("{key} must be a list of strings (use [] when none)"),
+        });
+    }
+    None
+}
 
 /// Kind of one changed file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,11 +229,17 @@ impl FinishRequest {
         let explicit_status = arguments
             .get("status")
             .is_some_and(|value| !value.is_null());
-        let input: Self = serde_json::from_value(arguments)
-            .map_err(|_| Error::Validation(INVALID_ARGUMENTS.into()))?;
+        let input: Self = match serde_json::from_value(arguments.clone()) {
+            Ok(input) => input,
+            Err(_) => {
+                return Err(with_example(
+                    diagnose(&arguments).as_deref().unwrap_or(INVALID_ARGUMENTS),
+                ));
+            }
+        };
         if input.is_structured() && !explicit_status {
-            return Err(Error::Validation(
-                "structured finish requires status: done, partial, blocked or failed".into(),
+            return Err(with_example(
+                "structured finish requires status: done, partial, blocked or failed",
             ));
         }
         input.validate()?;
@@ -251,8 +316,8 @@ impl FinishRequest {
             missing.push("blocked_on");
         }
         if !missing.is_empty() {
-            return Err(Error::Validation(format!(
-                "structured finish is missing {}; use changes \"none\" or \"read_only\" and empty lists when nothing applies",
+            return Err(with_example(&format!(
+                "structured finish is missing required field(s): {}. Use [] for empty checks or unverified, and \"none\" for changes or next when nothing applies",
                 missing.join(", ")
             )));
         }
@@ -635,6 +700,86 @@ mod tests {
         assert_eq!(FinishStatus::Done.failure_kind(), None);
     }
 
+    /// Every finish refusal names the exact field and shows a minimal valid
+    /// example that itself decodes; empty lists mean "none" and are accepted.
+    #[test]
+    fn finish_refusals_name_the_field_and_show_a_valid_example() {
+        let example: Value = serde_json::from_str(FINISH_EXAMPLE).unwrap();
+        let input = FinishRequest::decode(example).unwrap();
+        assert_eq!(input.checks.as_deref(), Some(&[][..]));
+        assert_eq!(input.unverified.as_deref(), Some(&[][..]));
+        let mut empty = structured();
+        for list in [
+            "checks",
+            "unverified",
+            "baseline_failures",
+            "questions",
+            "artifacts",
+            "commits",
+        ] {
+            empty[list] = json!([]);
+        }
+        empty["changes"] = json!([]);
+        FinishRequest::decode(empty).unwrap();
+
+        for (field, expected) in [
+            ("checks", "missing required field(s): checks."),
+            ("unverified", "missing required field(s): unverified."),
+        ] {
+            let mut missing = structured();
+            missing.as_object_mut().unwrap().remove(field);
+            let error = FinishRequest::decode(missing.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains(FINISH_EXAMPLE), "{error}");
+            missing[field] = Value::Null;
+            let error = FinishRequest::decode(missing).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        let mut both = structured();
+        both.as_object_mut().unwrap().remove("checks");
+        both.as_object_mut().unwrap().remove("unverified");
+        let error = FinishRequest::decode(both).unwrap_err().to_string();
+        assert!(error.contains("field(s): checks, unverified."), "{error}");
+
+        for (field, value, expected) in [
+            ("checks", json!(["cargo test"]), "checks must be a list"),
+            (
+                "checks",
+                json!([{"command":"cargo test","result":"skipped"}]),
+                "passed|failed|not_run",
+            ),
+            ("checks", json!("none"), "use [] when none"),
+            (
+                "unverified",
+                json!("SECRET-none"),
+                "unverified must be a list of strings",
+            ),
+            ("status", json!("SECRET-ok"), "status must be"),
+            ("changes", json!("SECRET-nothing"), "changes must be"),
+            ("next", json!(["SECRET"]), "next must be a string"),
+            (
+                "SECRET-field",
+                json!(1),
+                "unknown finish field; allowed fields: summary",
+            ),
+        ] {
+            let mut wrong = structured();
+            wrong[field] = value;
+            let error = FinishRequest::decode(wrong).unwrap_err();
+            let public = error.public().message;
+            assert!(public.contains(expected), "{public}");
+            assert!(public.contains(FINISH_EXAMPLE), "{public}");
+            assert!(!public.contains("SECRET"), "{public}");
+            assert!(public.chars().count() < 512, "{public}");
+        }
+        let error = FinishRequest::decode(json!({"status":"done"})).unwrap_err();
+        assert!(error.to_string().contains("missing summary"), "{error}");
+        let error = FinishRequest::decode(json!("x")).unwrap_err();
+        assert!(error.to_string().contains("one JSON object"), "{error}");
+    }
+
     /// Structured fields require an explicit status and the core sections.
     #[test]
     fn structured_finish_requires_status_and_core_fields() {
@@ -676,13 +821,12 @@ mod tests {
         assert!(refuse(json!({"changes":"none"})).contains("cannot be combined"));
         assert!(refuse(json!({"commits":["xyz"]})).contains("hexadecimal"));
         assert!(refuse(json!({"changes":[{"path":"a\nb","kind":"added"}]})).contains("one line"));
-        assert!(
-            refuse(json!({"checks":[{"command":"x","result":"skipped-SECRET"}]}))
-                == INVALID_ARGUMENTS
-        );
+        let typed = refuse(json!({"checks":[{"command":"x","result":"skipped-SECRET"}]}));
+        assert!(typed.contains("checks must be a list"), "{typed}");
+        assert!(!typed.contains("SECRET"), "{typed}");
         assert!(refuse(json!({"unverified":vec!["u"; 101]})).contains("at most 100"));
         assert!(refuse(json!({"report":"r".repeat(65400)})).contains("total at most 65536"));
-        assert!(refuse(json!({"extra":1})) == INVALID_ARGUMENTS);
+        assert!(refuse(json!({"extra":1})).contains("unknown finish field"));
         assert!(refuse(json!({"next":"   "})).contains("next"));
     }
 

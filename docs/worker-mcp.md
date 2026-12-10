@@ -98,6 +98,52 @@ authenticates the attempt and checks its frozen report-directory contract.
 Ordinary and historical workers keep their existing catalog.
 
 
+## Declared waits
+
+A plain explicit-completion worker (not managed, research or `watch_process`)
+also receives `wait` in private catalog v7; v4, v5 and v6 registrations stay
+recognized. It is the pause counterpart of `finish`:
+
+```json
+{"reason":"cargo check in the sandbox","pid":4821,"timeout_seconds":900}
+```
+
+`reason` is one line of at most 200 bytes. `pid` (greater than one) must belong
+to the worker's own process tree: it descends from the attempt's captured root
+process or is a supervisor-captured member of the same attempt, and has the same
+user. Any other pid is refused with the same fixed message and nothing is
+recorded. Pids are read in the broker's PID namespace; a worker inside a private
+PID namespace sees different numbers, so its pid is refused (or fails the
+ancestry check) and it should use `timeout_seconds` instead. `timeout_seconds` is 1–86400; without it `[worker_wait]
+max_wait_seconds` (default 7200) bounds the wait. The call is root-only: a native
+Codex subagent is refused like `finish`, before any broker contact.
+
+The broker records `worker_wait_v1` events (no schema change). While the
+worker is idle, `list_agents`, `status` and the socket API show `phase=waiting`,
+a `wait` object (`reason`, `pid`, `since`, `until`) and `health: waiting:
+<reason> (pid N)`. The health check treats the wait as a wait source and sends no
+`idle_without_wait_source` notice. The broker polls the pid's exact kernel
+incarnation about once a second without signalling it and, when it is gone (or the
+deadline passes), queues one native wake through the owned-input path: `Wait
+ended: pid N exited (its exit status is not observable here)` or `Wait timed out
+after Ns`. An exit status of a process that is not Run's child cannot be
+observed, so none is reported. Any new native turn, finish or cancellation clears
+the wait. A wait is never an approval, never finishes the run and never extends
+an execution lifetime.
+
+### Background tasks as a wait source
+
+The idle health check (`idle_without_wait_source`, see [idle health](idle-ping.md))
+also treats a live harness background task as a wait source. For Claude Code, a
+root-level `Bash` result that moved a command to the background
+(`run_in_background`, or a command that exceeded its timeout) records the task
+id from the result; the owned `task-notification` carrying that id ends it. Only
+the id and a closed status are retained, never the command or output path. A
+task stops counting after `[worker_wait] max_wait_seconds` (default 7200), and
+after it finished the worker must continue within `grace_seconds` (default 120)
+before the alarm applies again. Codex background commands stay protected by their
+unmatched native tool call until the process completes.
+
 ## Process watches
 
 Explicit-finish Codex workers admitted with process observation enabled use

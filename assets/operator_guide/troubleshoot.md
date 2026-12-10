@@ -52,6 +52,11 @@ Known kinds include `auth_failed`, `permission_rejected`,
 Match on `failure_kind` first, then read `failure_text` for the specific
 detail — don't parse `failure_text` to decide behavior.
 
+## Provider failures
+
+`failure_source: provider` plus `provider_failure` means the provider
+failed, not Run; follow its `Recommended` action.
+
 ## Quota: honest-unknown, not always-fresh
 
 Agent Quota collects independently of model runs and presents quota windows

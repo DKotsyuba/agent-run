@@ -1,3 +1,5 @@
+/// Names the processes that keep a bind lock or socket busy.
+pub(crate) mod holders;
 pub mod mcp;
 /// Cache hints shared by both MCP `tools/list` handlers.
 pub mod mcp_cache;

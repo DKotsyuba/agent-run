@@ -38,7 +38,18 @@ bounded, paths and commands are single lines, check `evidence` must be a
 relative path without `..` or an absolute path under the workdir (checked
 lexically, never opened), and all text shares the 64 KiB budget. The same
 launch-secret screen as a plain summary applies to every field and to the
-rendering. Refusals echo no values.
+rendering. Refusals echo no values; each names the missing or mistyped field
+and appends the minimal valid example
+`{"status":"done","summary":"One sentence.","changes":"none","checks":[],"unverified":[],"next":"none"}`.
+Empty lists are valid wherever nothing applies.
+
+Only the root agent may finish. Codex attaches the calling thread's identity
+to every MCP tool call (`_meta["x-codex-turn-metadata"]`); a `finish` from a
+native subagent thread (one carrying `parent_thread_id` or `subagent_kind`)
+is refused by the worker MCP before any broker write, with "You are a
+subagent: report to your parent thread; only the root agent may call
+finish." The run keeps running and the root's own `finish` is still
+accepted. Harnesses that attach no such identity keep the previous behaviour.
 
 The broker stores the canonical JSON as the finish intent; its SHA-256 is the
 receipt digest. At sealing, `answer.json` receives exactly those bytes and
@@ -85,8 +96,10 @@ A synchronous MCP call needs a producer that actually emits an asynchronous
 native completion; this runtime does not fabricate completion events. Unknown
 or foreign events cannot create a turn or certify task success.
 
-The public view retains `status=running` while exposing `phase=idle` or
-`phase=closing`, the internal `turn_count` and observed `idle_seconds`. Public
+A worker that declared `wait` is shown as `phase=waiting` (an idle worker with
+a recorded reason) until its next turn; see [worker MCP](worker-mcp.md#declared-waits).
+The public view retains `status=running` while exposing `phase=idle`,
+`phase=waiting` or `phase=closing`, the internal `turn_count` and observed `idle_seconds`. Public
 admission `sequence` advances only for an explicit resume, not internal wakes.
 A real native exit without an accepted callback is non-success. No elapsed
 silence alone terminates an idle worker.

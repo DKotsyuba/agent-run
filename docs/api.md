@@ -7,7 +7,7 @@ three expose the same operator tool surface through one shared dispatcher
 under the same name with the same parameters.
 
 Workers use a [separate fixed MCP surface](worker-mcp.md): `notify_orchestrator`,
-plus `health_reply` and `finish` in explicit-completion mode. Private worker
+plus `health_reply`, `finish` and `wait` in explicit-completion mode. Private worker
 broker routes are not in operator discovery and require the current
 run/attempt capability on every call.
 
@@ -78,6 +78,10 @@ paths, then run `systemctl --user enable --now agent-run.service`.
 - If a live server already owns the socket, a second `api serve` refuses
   to start (native ownership lock plus a connect probe). A stale socket file
   left by a crash is replaced automatically.
+  A refusal names the holding process on Linux, for example
+  `API socket is already in use (held by pid 1234 (agent-run))`. A holder that is
+  not a broker is a survivor of a terminated one that inherited the lock before
+  `exec`; end it and start again.
 - `SIGTERM`/`SIGINT` shut the server down and remove the socket file.
 - Startup takes a couple of seconds (service construction); wait for the
   socket file to appear before connecting.
@@ -860,7 +864,7 @@ Notes for the loop:
 | -32600 | not a JSON-RPC 2.0 request; batch array; bad `id` |
 | -32601 | unknown method |
 | -32602 | invalid params (message carries the validation detail); a more specific class such as `PathEscapeError` is kept in `error.data.code` |
-| -32000 | domain error; `error.data.code` holds the agent-run error class (e.g. `AgentNotFound`, `selection_busy`, `no_eligible_account`, `quota_exhausted`), plus context fields |
+| -32000 | domain error; `error.data.code` holds the agent-run error class (e.g. `AgentNotFound`, `selection_busy`, `no_eligible_account`, `quota_exhausted`, `owner_excluded`), plus context fields |
 | -32603 | internal error (bounded message, details in server log) |
 
 Treat `-32602`/`-32000` as actionable (fix the request / the referenced

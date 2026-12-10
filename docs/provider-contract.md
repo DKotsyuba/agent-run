@@ -130,6 +130,14 @@ collection jobs require a separate migration.
   public machine code, never `CapacityExhausted`; repeats an
   authoritative structured provider exhaustion fact only). None may
   masquerade as another.
+* `owner_excluded` is the owner's "do not use" rule from Agent Quota: every
+  admission path (start, batch, resume, Pool, automatic failover) reads it from
+  Quota's pace snapshot, removes the excluded bindings before ranking so paid
+  credits cannot revive them, and refuses with `owner_excluded` when nothing
+  else remains. It is not exhaustion and waiting does not help; the owner
+  removing the rule or its expiry admits again without a restart. Missing,
+  expired or unreadable rule evidence excludes nothing (the same fail-open
+  handling as unknown quota). Running agents are never cancelled by it.
 * Pinned requests select exactly the requested account and disable failover;
   auto requests select among the ordered candidates. The intent persists with
   the request for replay: the original auto/pinned intent is stored separately

@@ -538,3 +538,88 @@ fn agents(store: &Store) -> i64 {
         .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))
         .unwrap()
 }
+
+/// Admission and cold maintenance exclude each other under the same writer fence.
+#[test]
+fn maintaining_layout_blocks_legacy_resume_and_pins_history() {
+    use agent_run_store::{ops::MaintainRuntimeHome, runtime_storage::MAINTENANCE_REFUSAL};
+    let home = home();
+    let runtime_home = home.path.join("runtime").to_string_lossy().to_string();
+    let identity = json!({"runtime_home": runtime_home});
+    let mut store = home.store();
+    let (parent, _) = store
+        .admit(&home.request(), &home.config, &identity, None)
+        .unwrap();
+    let mut fence = MaintainRuntimeHome {
+        runtime_home: runtime_home.clone(),
+        token: "ev_0123456789abcdef0123456789abcdef".into(),
+        finish_token: None,
+        anchor_json: Some(layout(&runtime_home, json!({}))),
+    };
+    assert!(!store.maintain_runtime_home(&fence).unwrap());
+    store.runtime_session(&parent, "fixture-session").unwrap();
+    store
+        .finish(&parent, &Outcome::failure("fixture"), None, None)
+        .unwrap();
+    assert!(
+        !store.maintain_runtime_home(&fence).unwrap(),
+        "hot homes retain caches"
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='lost',finished_at=1 WHERE id=?",
+            [parent.as_str()],
+        )
+        .unwrap();
+    assert!(
+        !store.maintain_runtime_home(&fence).unwrap(),
+        "lost holds indefinitely"
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='failed' WHERE id=?",
+            [parent.as_str()],
+        )
+        .unwrap();
+    assert!(store.maintain_runtime_home(&fence).unwrap());
+    let parent = store.get(&parent).unwrap();
+    let record = store
+        .runtime_storage_layout(&runtime_home)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, LayoutState::Maintaining);
+    let blocked = store
+        .admit(&home.request(), &home.config, &identity, Some(&parent))
+        .unwrap_err();
+    assert!(matches!(blocked, Error::Unsupported(message) if message == MAINTENANCE_REFUSAL));
+    assert!(
+        store
+            .storage_protection_snapshot()
+            .unwrap()
+            .protected_paths()
+            .any(|path| path == std::path::Path::new(&runtime_home))
+    );
+    fence.finish_token = Some("wrong-token".into());
+    assert!(!store.maintain_runtime_home(&fence).unwrap());
+    fence.finish_token = Some(fence.token.clone());
+    assert!(store.maintain_runtime_home(&fence).unwrap());
+    let committed = store
+        .runtime_storage_layout(&runtime_home)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.state, LayoutState::Committed);
+    assert_eq!(committed.layout_sha256, record.layout_sha256);
+    assert!(
+        store
+            .admit(&home.request(), &home.config, &identity, Some(&parent))
+            .unwrap()
+            .1
+    );
+    fence.finish_token = None;
+    assert!(
+        !store.maintain_runtime_home(&fence).unwrap(),
+        "the admitted child now holds the home"
+    );
+}

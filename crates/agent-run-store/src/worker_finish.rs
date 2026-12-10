@@ -10,6 +10,31 @@ use agent_run_domain::{
 use agent_run_platform::fs::sha256;
 use rusqlite::{OptionalExtension, params};
 
+/// Queue one native wake under the caller's transaction, deduplicated by
+/// `digest` within the exact attempt. The caller has verified the attempt is
+/// running and not finished. Returns true for a new or replayed enqueue.
+pub(crate) fn queue_native_wake(
+    conn: &rusqlite::Connection,
+    run: &AgentId,
+    attempt: &str,
+    digest: &str,
+    text: &str,
+    at: f64,
+) -> Result<bool> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_native_wakes WHERE attempt_id=? AND receipt_sha256=?)",
+        params![attempt, digest],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    conn.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at) VALUES(?,'steer',?,'pending',?)",
+        params![run.as_str(),serde_json::json!({"text":text,"native_completion":true}).to_string(),at])?;
+    let command = conn.last_insert_rowid();
+    conn.execute("INSERT INTO worker_native_wakes(attempt_id,receipt_sha256,command_id,created_at) VALUES(?,?,?,?)",params![attempt,digest,command,at])?;
+    Ok(true)
+}
+
 impl Store<'_> {
     /// Queue one owned native completion through existing steering. The caller
     /// has already verified the native thread, turn, started item and redacted
@@ -41,15 +66,9 @@ impl Store<'_> {
         let Some(attempt) = attempt else {
             return Ok(false);
         };
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_native_wakes WHERE attempt_id=? AND receipt_sha256=?)",params![attempt,digest],|r|r.get::<_,bool>(0))? {
-            tx.commit()?;return Ok(true);
-        }
-        tx.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at) VALUES(?,'steer',?,'pending',?)",
-            params![run.as_str(),serde_json::json!({"text":text,"native_completion":true}).to_string(),at])?;
-        let command = tx.last_insert_rowid();
-        tx.execute("INSERT INTO worker_native_wakes(attempt_id,receipt_sha256,command_id,created_at) VALUES(?,?,?,?)",params![attempt,digest,command,at])?;
+        let queued = queue_native_wake(&tx, run, &attempt, digest, text, at)?;
         tx.commit()?;
-        Ok(true)
+        Ok(queued)
     }
     /// Persist one authenticated callback atomically. The immutable admission
     /// must enable explicit completion and the exact attempt must remain owned.
@@ -254,6 +273,9 @@ impl Store<'_> {
                 SELECT ?,attempt_id,?,'worker_turn_phase_v1',? FROM worker_lifecycle l \
                 JOIN attempts t ON t.id=l.attempt_id WHERE t.agent_id=? AND t.ownership_active=1 AND t.finished_at IS NULL",
                 params![run.as_str(),at,serde_json::json!({"phase":phase}).to_string(),run.as_str()])?;
+            if !idle {
+                crate::worker_wait::clear_on_new_turn(&tx, run.as_str(), at)?;
+            }
         }
         tx.commit()?;
         Ok(changed != 0)

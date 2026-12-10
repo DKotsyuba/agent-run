@@ -600,6 +600,13 @@ pub struct ProviderConfig {
     /// Task-record export to Agent Stats; omission leaves the exporter off.
     #[serde(default, skip_serializing_if = "StatsExport::is_disabled")]
     pub stats: Box<StatsExport>,
+    /// Idle-alarm allowances for background work and declared waits.
+    #[serde(default, skip_serializing_if = "WorkerWait::is_default")]
+    pub worker_wait: Box<WorkerWait>,
+    /// Project memory brief delivered to workers at start, resume and after
+    /// native compaction. Omitted while every value is the default.
+    #[serde(default, skip_serializing_if = "MemoryBrief::is_default")]
+    pub memory_brief: Box<MemoryBrief>,
     /// Existing service lifecycle controls.
     #[serde(default)]
     pub core: Core,
@@ -651,6 +658,99 @@ impl ProcessObservation {
     /// Whether omission would preserve all policy values.
     pub fn is_disabled(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// `[worker_wait]`: how long the idle health check tolerates a live harness
+/// background task or a declared `wait`. Omission keeps the defaults and the
+/// historical snapshot digests.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerWait {
+    /// Seconds a worker may stay idle after its background task finished
+    /// before the idle alarm applies again. Default 120.
+    pub grace_seconds: u64,
+    /// Longest a live background task or declared wait suppresses the idle
+    /// alarm, and the timeout of a `wait` that names none. Default 7200.
+    pub max_wait_seconds: u64,
+}
+
+impl Default for WorkerWait {
+    fn default() -> Self {
+        Self {
+            grace_seconds: 120,
+            max_wait_seconds: 7200,
+        }
+    }
+}
+
+impl WorkerWait {
+    /// Whether omission would preserve both values.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reject zero and day-exceeding values before they can disable the alarm.
+    fn validate(&self) -> Result<()> {
+        if !(1..=86_400).contains(&self.grace_seconds)
+            || !(1..=604_800).contains(&self.max_wait_seconds)
+        {
+            return Err(invalid(
+                "[worker_wait] grace_seconds must be 1..86400 and max_wait_seconds 1..604800",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Default `agent-memory` executable for `[memory_brief] binary`.
+pub const DEFAULT_MEMORY_BRIEF_BINARY: &str = "/usr/local/bin/agent-memory";
+
+/// `[memory_brief]`: a compact project memory brief (`agent-memory brief`)
+/// that Run gives a worker when its session starts or resumes and again after
+/// the harness compacts its context. Omission keeps the defaults and the
+/// historical snapshot digests.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryBrief {
+    /// Delivers the brief; `false` turns the feature off. Default true.
+    pub enabled: bool,
+    /// Byte budget passed as `--budget`; 128..=16384, default 1800.
+    pub budget_bytes: u32,
+    /// Absolute path of the `agent-memory` executable.
+    pub binary: PathBuf,
+    /// Bound of one brief invocation in milliseconds; 100..=10000, default 2000.
+    pub timeout_ms: u64,
+}
+
+impl Default for MemoryBrief {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            budget_bytes: 1800,
+            binary: PathBuf::from(DEFAULT_MEMORY_BRIEF_BINARY),
+            timeout_ms: 2000,
+        }
+    }
+}
+
+impl MemoryBrief {
+    /// Whether omission would preserve every value.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reject a relative executable and unbounded budgets or timeouts.
+    fn validate(&self) -> Result<()> {
+        if !self.binary.is_absolute()
+            || !(128..=16_384).contains(&self.budget_bytes)
+            || !(100..=10_000).contains(&self.timeout_ms)
+        {
+            return Err(invalid(
+                "[memory_brief] binary must be absolute, budget_bytes 128..16384 and timeout_ms 100..10000",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -748,6 +848,8 @@ impl ProviderConfig {
     /// A file with neither harnesses nor providers is the explicitly empty
     /// catalog a fresh `init` writes: valid, with nothing to start or collect.
     pub fn validate(&mut self, home: &Path) -> Result<()> {
+        self.worker_wait.validate()?;
+        self.memory_brief.validate()?;
         if self.stats.socket.as_ref().is_some_and(|socket| {
             !socket.is_absolute()
                 || socket
@@ -1632,6 +1734,130 @@ mod stats_export_tests {
             "[stats]\nsocket='relative.sock'\n",
         ] {
             assert!(ProviderConfig::parse(&format!("{base}{bad}"), home.path()).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_wait_tests {
+    use super::*;
+
+    /// `[worker_wait]` defaults to 120 s grace and a 2 h maximum, omits itself
+    /// when default so snapshot digests stay stable, and rejects zero.
+    #[test]
+    fn worker_wait_section_is_optional_bounded_and_omitted_by_default() {
+        let home = tempfile::tempdir().unwrap();
+        let config = ProviderConfig::parse("schema_version=2\n", home.path()).unwrap();
+        assert_eq!(config.worker_wait.grace_seconds, 120);
+        assert_eq!(config.worker_wait.max_wait_seconds, 7200);
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("worker_wait")
+                .is_none()
+        );
+        let tuned = ProviderConfig::parse(
+            "schema_version=2\n[worker_wait]\ngrace_seconds=30\nmax_wait_seconds=600\n",
+            home.path(),
+        )
+        .unwrap();
+        assert_eq!(tuned.worker_wait.grace_seconds, 30);
+        assert_eq!(tuned.worker_wait.max_wait_seconds, 600);
+        assert!(
+            serde_json::to_value(&tuned)
+                .unwrap()
+                .get("worker_wait")
+                .is_some()
+        );
+        for bad in [
+            "[worker_wait]\ngrace_seconds=0\n",
+            "[worker_wait]\nmax_wait_seconds=0\n",
+            "[worker_wait]\nmax_wait_seconds=604801\n",
+            "[worker_wait]\nunknown=1\n",
+        ] {
+            assert!(
+                ProviderConfig::parse(&format!("schema_version=2\n{bad}"), home.path()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_error_early_stop_tests {
+    use super::*;
+
+    /// `core.provider_error_early_stop` defaults to 3, accepts 0..=100 and
+    /// stays out of serialized documents while it is the default.
+    #[test]
+    fn early_stop_threshold_defaults_bounds_and_serialization() {
+        let home = tempfile::tempdir().unwrap();
+        let config = ProviderConfig::parse("schema_version=2\n", home.path()).unwrap();
+        assert_eq!(config.core.provider_error_early_stop, 3);
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(
+            serialized["core"]
+                .get("provider_error_early_stop")
+                .is_none()
+        );
+        for (value, ok) in [(0, true), (7, true), (100, true), (101, false)] {
+            let text = format!("schema_version=2\n[core]\nprovider_error_early_stop={value}\n");
+            let parsed = ProviderConfig::parse(&text, home.path());
+            assert_eq!(parsed.is_ok(), ok, "{value}");
+            if let Ok(parsed) = parsed {
+                assert_eq!(parsed.core.provider_error_early_stop, value);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_brief_tests {
+    use super::*;
+
+    /// `[memory_brief]` is on by default with an 1800-byte budget, the
+    /// installed binary and a 2 s bound; it stays out of snapshots at the
+    /// defaults and rejects unbounded or relative values.
+    #[test]
+    fn memory_brief_section_defaults_bounds_and_omission() {
+        let home = tempfile::tempdir().unwrap();
+        let config = ProviderConfig::parse("schema_version=2\n", home.path()).unwrap();
+        assert_eq!(*config.memory_brief, MemoryBrief::default());
+        assert!(config.memory_brief.enabled);
+        assert_eq!(config.memory_brief.budget_bytes, 1800);
+        assert_eq!(config.memory_brief.timeout_ms, 2000);
+        assert_eq!(
+            config.memory_brief.binary,
+            PathBuf::from("/usr/local/bin/agent-memory")
+        );
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("memory_brief")
+                .is_none()
+        );
+        let tuned = ProviderConfig::parse(
+            "schema_version=2\n[memory_brief]\nenabled=false\nbudget_bytes=900\nbinary=\"/opt/brief\"\ntimeout_ms=500\n",
+            home.path(),
+        )
+        .unwrap();
+        assert!(!tuned.memory_brief.enabled);
+        assert_eq!(tuned.memory_brief.budget_bytes, 900);
+        assert_eq!(tuned.memory_brief.timeout_ms, 500);
+        assert_eq!(
+            serde_json::to_value(&tuned).unwrap()["memory_brief"]["enabled"],
+            false
+        );
+        for bad in [
+            "[memory_brief]\nbudget_bytes=0\n",
+            "[memory_brief]\nbudget_bytes=16385\n",
+            "[memory_brief]\ntimeout_ms=0\n",
+            "[memory_brief]\ntimeout_ms=10001\n",
+            "[memory_brief]\nbinary=\"agent-memory\"\n",
+            "[memory_brief]\nunknown=1\n",
+        ] {
+            let text = format!("schema_version=2\n{bad}");
+            assert!(ProviderConfig::parse(&text, home.path()).is_err(), "{bad}");
         }
     }
 }

@@ -478,6 +478,24 @@ async fn sweep_inner<B: crate::runtime_storage::LayoutBackend>(
         &mut pass,
         &mut seen,
     );
+    let mut eviction_roots: Vec<_> = harness_homes.iter().map(|base| base.join("runs")).collect();
+    if let Some(runtimes) = config.get("runtimes").and_then(toml::Value::as_table) {
+        eviction_roots.extend(runtimes.values().filter_map(|runtime| {
+            runtime
+                .get("home")
+                .and_then(toml::Value::as_str)
+                .map(|base| Path::new(base).join("runs"))
+        }));
+    }
+    let protected: Vec<_> = proof.protected_paths().collect();
+    let (evicted, eviction_backlog) =
+        crate::cold_home::sweep(store, home, now, &eviction_roots, &protected)
+            .await
+            .unwrap_or_else(|error| {
+                crate::cold_home::log_failure(&home.to_string_lossy(), &error);
+                (0, false)
+            });
+    pass.removed += evicted;
     for base in harness_homes {
         if let Ok(dir) = fs::Dir::open_searchable(&base) {
             sweep_runtime_runs(
@@ -512,7 +530,7 @@ async fn sweep_inner<B: crate::runtime_storage::LayoutBackend>(
         );
     }
     let more = pass.finish()?;
-    Ok(pass.removed + usize::from((more || collected.1) && pass.removed == 0))
+    Ok(pass.removed + usize::from((more || collected.1 || eviction_backlog) && pass.removed == 0))
 }
 
 /// True when one canonical run id's encoded creation is older than the cutoff.
@@ -675,9 +693,13 @@ fn run_directories(
             pass.unlinks -= removed;
             pass.removed += removed;
         }
-        if !older_than(created, now, STORAGE_SECONDS)
-            && !count_retired(store, boundary, id, created)
-        {
+        let expired = older_than(created, now, STORAGE_SECONDS)
+            || count_retired(store, boundary, id, created);
+        if !expired {
+            // A finished lineage releases its workdir scratch long before its history expires.
+            if let Some(agent) = open_owned(&agents, id) {
+                collect_workdir_scratch(&agent, id, now, false, store, pass);
+            }
             continue;
         }
         if proof.retains(id, &home.join("agents").join(id)) {
@@ -687,7 +709,9 @@ fn run_directories(
             warn_run_retention(id, "root_open_or_owner");
             continue;
         };
-        if collect_worker_temp(&agent, id, proof, store, pass) {
+        if collect_worker_temp(&agent, id, proof, store, pass)
+            && collect_workdir_scratch(&agent, id, now, true, store, pass)
+        {
             remove_root(&agents, id, false, pass, shared, None);
         }
     }
@@ -905,6 +929,108 @@ fn collect_worker_temp(
         }
     }
     if agent.remove(Path::new(crate::worker_temp::RECORD)).is_err() {
+        return false;
+    }
+    pass.removed += 1;
+    true
+}
+
+/// Removes the per-agent scratch leaf Run created in a workdir.
+///
+/// Returns true when no record remains (absent, removed, or nothing of ours
+/// left at the recorded name) and false on deferral. Before history expiry the
+/// leaf goes only once the whole lineage is terminal with confirmed cleanup
+/// and [`crate::workdir_scratch::GRACE_SECONDS`] have passed since its last
+/// finish; a launch preparing the leaf holds the lineage lock and defers it.
+/// At expiry (`retired`) a refused leaf is abandoned so the agent tree can go.
+/// Only the recorded identity is drained, without crossing mounts or
+/// following links; the emptied `.scratch` is removed only when this lineage
+/// created it.
+fn collect_workdir_scratch(
+    agent: &fs::Dir,
+    id: &str,
+    now: f64,
+    retired: bool,
+    store: &Store,
+    pass: &mut Pass,
+) -> bool {
+    use crate::workdir_scratch as scratch;
+    let record = match scratch::recorded(agent) {
+        Ok(Some(record)) => record,
+        Ok(None) => return true,
+        Err(_) => {
+            warn_run_retention(id, "workdir_scratch_record");
+            return retired;
+        }
+    };
+    let Ok(agent_id) = id.parse::<AgentId>() else {
+        return false;
+    };
+    let Ok(Some(_lock)) = scratch::lock(agent, false) else {
+        return false;
+    };
+    if !retired {
+        match scratch::lineage_idle_since(&store.conn, id) {
+            Ok(Some(finished)) if now - finished >= scratch::GRACE_SECONDS => {}
+            _ => return false,
+        }
+    }
+    if pass.roots == 0 || pass.unlinks == 0 {
+        return false;
+    }
+    match record.open_for_retention(&agent_id) {
+        Ok(Some(target)) => {
+            pass.roots -= 1;
+            let name = Path::new(id);
+            let device = target.entry.device;
+            match drain(
+                &target.leaf,
+                false,
+                0,
+                pass,
+                false,
+                DrainBoundary::WorkerTemp(device),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(reason) => {
+                    warn_run_retention(id, reason);
+                    return retired && agent.remove(Path::new(scratch::RECORD)).is_ok();
+                }
+            }
+            if !target.scratch.entry(Some(name)).is_ok_and(|current| {
+                record.matches(&current)
+                    && (current.device, current.inode) == (device, target.entry.inode)
+            }) || target.scratch.remove_directory(name).is_err()
+            {
+                return false;
+            }
+            pass.removed += 1;
+            pass.forget_tree(device, target.entry.inode);
+            let parent = Path::new(scratch::SCRATCH);
+            if target
+                .scratch
+                .entry(None)
+                .is_ok_and(|entry| record.created(&entry))
+                && target.root.entry(Some(parent)).is_ok_and(|entry| {
+                    target.scratch.entry(None).is_ok_and(|opened| {
+                        (opened.device, opened.inode) == (entry.device, entry.inode)
+                    })
+                })
+                && target.root.remove_directory(parent).is_ok()
+            {
+                pass.removed += 1;
+            }
+        }
+        Ok(None) => {}
+        Err(_) => {
+            warn_run_retention(id, "workdir_scratch_identity_or_access");
+            if !retired {
+                return false;
+            }
+        }
+    }
+    if agent.remove(Path::new(scratch::RECORD)).is_err() {
         return false;
     }
     pass.removed += 1;
@@ -1733,6 +1859,158 @@ mod tests {
         ));
         assert!(destination.is_symlink());
         assert!(original.join("keep").is_file());
+    }
+
+    /// Inserts one execution row of a lineage for workdir scratch retention.
+    fn scratch_row(store: &Store, id: &AgentId, root: &AgentId, status: &str, at: Option<f64>) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO agents(id,runtime,model,profile,task,task_summary,workdir,
+                 request_json,status,created_at,finished_at,config_revision,root_agent_id)
+                 VALUES(?1,'mock','fixture','review','fixture','fixture','/tmp','{}',
+                        ?2,1.0,?3,'fixture',?4)",
+                rusqlite::params![id.as_str(), status, at, root.as_str()],
+            )
+            .unwrap();
+    }
+
+    /// Runs the workdir scratch collector for one agent with a fresh pass.
+    fn scratch_collect(home: &Path, id: &AgentId, now: f64, store: &Store) -> bool {
+        let root = fs::Dir::open(home).unwrap();
+        let agent = fs::Dir::open(&home.join("agents").join(id.as_str())).unwrap();
+        let mut pass = Pass::new(home, &root).unwrap();
+        collect_workdir_scratch(&agent, id.as_str(), now, false, store, &mut pass)
+    }
+
+    /// A finished lineage loses its leaf only after the grace period; a
+    /// concurrent agent's leaf and a running resume keep theirs, and a resume
+    /// after removal gets a fresh leaf.
+    #[test]
+    fn workdir_scratch_waits_for_lineage_and_spares_other_agents() {
+        use crate::workdir_scratch::{GRACE_SECONDS, prepare, recorded};
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let store = agent_run_store::fixture::initialize(home).unwrap();
+        let workdir = home.canonicalize().unwrap().join("work");
+        std::fs::create_dir(&workdir).unwrap();
+        let created = fs::Dir::open_searchable(&workdir)
+            .unwrap()
+            .scratch_directory(Path::new(".scratch"))
+            .unwrap();
+        let (first, second, resume) = (AgentId::new(), AgentId::new(), AgentId::new());
+        let agent_dir = |id: &AgentId| {
+            let dir = home.join("agents").join(id.as_str());
+            fs::private_dir(&dir).unwrap();
+            dir
+        };
+        let one = prepare(&workdir, created, &agent_dir(&first), &first).unwrap();
+        let two = prepare(&workdir, false, &agent_dir(&second), &second).unwrap();
+        std::fs::write(two.join("theirs"), "keep").unwrap();
+        std::fs::create_dir(one.join("readonly")).unwrap();
+        std::fs::write(one.join("readonly/out"), "x").unwrap();
+        std::fs::set_permissions(one.join("readonly"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let finished = 2_000_000_000.0;
+        scratch_row(&store, &first, &first, "succeeded", Some(finished));
+        scratch_row(&store, &resume, &first, "running", None);
+        scratch_row(&store, &second, &second, "running", None);
+        let late = finished + 10.0 * GRACE_SECONDS;
+        assert!(
+            !scratch_collect(home, &first, late, &store),
+            "resume is running"
+        );
+        assert!(one.join("readonly/out").is_file());
+        store
+            .conn
+            .execute(
+                "UPDATE agents SET status='succeeded',finished_at=?1 WHERE id=?2",
+                rusqlite::params![finished + 5.0, resume.as_str()],
+            )
+            .unwrap();
+        assert!(!scratch_collect(
+            home,
+            &first,
+            finished + GRACE_SECONDS,
+            &store
+        ));
+        assert!(one.is_dir(), "grace for reported artifacts");
+        // The lineage lock held by a preparing launch defers retention.
+        let first_agent = fs::Dir::open(&home.join("agents").join(first.as_str())).unwrap();
+        let held = crate::workdir_scratch::lock(&first_agent, true).unwrap();
+        assert!(!scratch_collect(home, &first, late, &store));
+        drop(held);
+        assert!(!scratch_collect(home, &second, late, &store));
+        assert!(scratch_collect(home, &first, late, &store));
+        assert!(!one.exists());
+        assert!(recorded(&first_agent).unwrap().is_none());
+        assert_eq!(std::fs::read(two.join("theirs")).unwrap(), b"keep");
+        assert!(
+            workdir.join(".scratch").is_dir(),
+            "still holds another leaf"
+        );
+        // A resume after removal recreates an empty leaf for the same lineage.
+        assert_eq!(
+            prepare(&workdir, false, &agent_dir(&first), &first).unwrap(),
+            one
+        );
+        assert!(std::fs::read_dir(&one).unwrap().next().is_none());
+        store
+            .conn
+            .execute(
+                "UPDATE agents SET status='succeeded',finished_at=?1 WHERE id=?2",
+                rusqlite::params![finished, second.as_str()],
+            )
+            .unwrap();
+        assert!(scratch_collect(home, &second, late, &store));
+        assert!(!two.exists());
+        assert!(one.is_dir(), "another lineage's leaf is never touched");
+        assert!(workdir.join(".scratch").is_dir());
+    }
+
+    /// A Run-created, emptied `.scratch` goes with the last leaf; a leaf
+    /// replaced by a symlink is abandoned without following it.
+    #[test]
+    fn workdir_scratch_removes_created_parent_and_refuses_symlinks() {
+        use crate::workdir_scratch::{GRACE_SECONDS, prepare, recorded};
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let store = agent_run_store::fixture::initialize(home).unwrap();
+        let workdir = home.canonicalize().unwrap().join("work");
+        std::fs::create_dir(&workdir).unwrap();
+        let scratch = |workdir: &Path| {
+            fs::Dir::open_searchable(workdir)
+                .unwrap()
+                .scratch_directory(Path::new(".scratch"))
+                .unwrap()
+        };
+        let (owner, linked) = (AgentId::new(), AgentId::new());
+        let agent_dir = |id: &AgentId| {
+            let dir = home.join("agents").join(id.as_str());
+            fs::private_dir(&dir).unwrap();
+            dir
+        };
+        let leaf = prepare(&workdir, scratch(&workdir), &agent_dir(&owner), &owner).unwrap();
+        std::fs::write(leaf.join("report.md"), "done").unwrap();
+        let late = 2_000_000_000.0 + 2.0 * GRACE_SECONDS;
+        scratch_row(&store, &owner, &owner, "failed", Some(2_000_000_000.0));
+        assert!(scratch_collect(home, &owner, late, &store));
+        assert!(!workdir.join(".scratch").exists());
+
+        let outside = home.canonicalize().unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "keep").unwrap();
+        let leaf = prepare(&workdir, scratch(&workdir), &agent_dir(&linked), &linked).unwrap();
+        std::fs::remove_dir(&leaf).unwrap();
+        symlink(&outside, &leaf).unwrap();
+        scratch_row(&store, &linked, &linked, "cancelled", Some(2_000_000_000.0));
+        assert!(scratch_collect(home, &linked, late, &store));
+        assert!(leaf.is_symlink());
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"keep");
+        let agent = fs::Dir::open(&home.join("agents").join(linked.as_str())).unwrap();
+        assert!(recorded(&agent).unwrap().is_none());
     }
 
     /// A verified temp tree drains read-only children without changing group or other bits.

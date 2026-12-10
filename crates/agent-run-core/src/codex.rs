@@ -1271,7 +1271,17 @@ async fn run_inner(
         .await?;
     // The exact wire input (role preamble included) is what native history
     // must later show under this turn's id.
-    let input = format!("{}\n\n{}", role.body, record.request.task);
+    let mut input = format!("{}\n\n{}", role.body, record.request.task);
+    if let Some(block) = crate::memory_brief::take(
+        process,
+        store,
+        record,
+        crate::memory_brief::initial_trigger(record),
+    )
+    .await
+    {
+        input = crate::memory_brief::append(&input, &block);
+    }
     let input_sha256 = crate::fs::sha256(input.as_bytes());
     let mut turn_params = json!({"threadId":tid,"input":[{"type":"text","text":input}]});
     if let Some(effort) = &record.request.effort {
@@ -1661,13 +1671,17 @@ async fn run_inner(
                         commands::steer_text(&payload)
                     };
                     if let Some(text) = text {
+                        // A pending post-compaction brief rides on this turn;
+                        // the journaled user text stays the steering text.
+                        let sent =
+                            crate::memory_brief::with_pending(process, store, record, text).await;
                         let exchange = turn_input(
                             process,
                             &mut session,
                             &tid,
                             &mut turn_id,
                             &mut idle,
-                            text,
+                            &sent,
                             record.request.effort.as_deref(),
                             tokio::time::Instant::now() + Duration::from_secs(30),
                         )
@@ -1867,6 +1881,17 @@ async fn run_inner(
             continue;
         };
         let p = v.get("params").unwrap_or(&Value::Null);
+        // A context compaction of this thread (the `contextCompaction` item or
+        // the older `thread/compacted` notice): the brief is offered again
+        // with the next turn Run sends.
+        if p.get("threadId").and_then(Value::as_str) == Some(tid.as_str())
+            && (method == "thread/compacted"
+                || (method == "item/completed"
+                    && p.pointer("/item/type").and_then(Value::as_str)
+                        == Some("contextCompaction")))
+        {
+            crate::memory_brief::compaction(process, store, &record.id).await;
+        }
         if method == "item/commandExecution/outputDelta" {
             command_outputs.delta(process, &tid, p);
             continue;
@@ -2221,6 +2246,15 @@ async fn run_inner(
                 let u = p.pointer("/tokenUsage/total").unwrap_or(&Value::Null);
                 usage = Some(token_usage_event(u));
             }
+            "error" if event_turn == Some(turn_id.as_str()) => {
+                // A failed provider call of this turn (retried when
+                // `willRetry`); the structured code feeds provider evidence.
+                let (native, status) = crate::adapters::provider_error::codex_native(&p["error"]);
+                process
+                    .provider_evidence
+                    .api_error(status, native, crate::domain::now());
+                record_native_event(process, store, &record.id, method, p).await?;
+            }
             "turn/completed" => {
                 if event_turn != Some(turn_id.as_str()) {
                     continue;
@@ -2309,6 +2343,11 @@ async fn run_inner(
                 }
                 let native_failure = (turn.get("status").and_then(Value::as_str) == Some("failed"))
                     .then(|| crate::adapters::native_failure::codex_turn_error(&turn["error"]));
+                if native_failure.is_some() {
+                    let (native, status) =
+                        crate::adapters::provider_error::codex_native(&turn["error"]);
+                    process.provider_evidence.terminal(status, native);
+                }
                 if record.request.explicit_finish
                     && (outcome.status == Status::Succeeded
                         || (turn.get("status").and_then(Value::as_str) == Some("interrupted")

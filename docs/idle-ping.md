@@ -58,6 +58,8 @@ activity evidence, not a guarantee of task quality or success.
 
 ## Real waiting and uncertain waiting
 
+Live harness background tasks and a declared `wait` are wait sources too; see [worker MCP](worker-mcp.md#declared-waits).
+
 An unmatched attempt-owned native tool call protects a legitimate long job;
 there is no age-based cancellation. A synchronous MCP response containing the
 word `pending` is already a completed native call, not a registered background

@@ -159,7 +159,7 @@ pub(crate) fn admit_with_restart(
     // runs inside the same transaction as the insert, so the two can never
     // race. The frozen parent identity, never the request path, names the home.
     if let Some(identity) = parent.and_then(|record| record.identity.as_ref()) {
-        crate::runtime_storage::refuse_prepared_resume_home(&tx, identity)?;
+        crate::runtime_storage::refuse_fenced_resume_home(&tx, identity)?;
     }
     let session = upsert_session(&tx, &checked, accepted_at, owner_uid)?;
     let id = AgentId::new();

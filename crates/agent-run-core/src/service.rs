@@ -69,6 +69,31 @@ pub struct LaunchIdentity {
     pub snapshot_sha256: Option<String>,
 }
 
+/// Recognizes the broker's exact maintenance refusal, leaving other refusals immediate.
+fn maintenance_refusal(error: &Error) -> bool {
+    match error {
+        Error::Unsupported(message) => {
+            message == agent_run_store::runtime_storage::MAINTENANCE_REFUSAL
+        }
+        Error::Persistence { source, .. } => maintenance_refusal(source),
+        _ => false,
+    }
+}
+
+/// Yields between admission attempts without holding the writer or a read transaction.
+async fn pause_for_maintenance(deadline: &mut Option<tokio::time::Instant>) -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let deadline = *deadline.get_or_insert(now + Duration::from_secs(10));
+    let next = (now + Duration::from_millis(100)).min(deadline);
+    tokio::time::sleep_until(next).await;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Unsupported(
+            agent_run_store::runtime_storage::MAINTENANCE_REFUSAL.into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Durable v2 admission authority; account credentials stay on the attempt.
 ///
 /// The zero asset digest and absent runtime home mark preparation before the
@@ -250,6 +275,8 @@ struct CachedConfig {
 }
 /// Exactly one validated schema for the currently active file revision.
 #[derive(Clone)]
+// One cached value lives per broker, so the size gap between variants is immaterial.
+#[allow(clippy::large_enum_variant)]
 enum CachedConfigValue {
     /// Historical consumer configuration.
     Legacy(Config),
@@ -822,10 +849,12 @@ impl Service {
         let mut submission = 0;
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
         let admission = loop {
-            let snapshot = if live_quota {
-                decisions.read(config.capacity.quota.as_ref()).await
+            let (snapshot, pace) = if live_quota {
+                let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
+                let pace = decisions.read_pace();
+                (snapshot, pace)
             } else {
-                None
+                (None, None)
             };
             let mut candidates = if let Some(candidates) = &trusted {
                 candidates.clone()
@@ -834,7 +863,7 @@ impl Service {
                 let request = request.clone();
                 self.read(move |store| {
                     let pin = request.account.as_ref().map(|label| label.as_str());
-                    Ok(crate::capacity::quota_adapter::candidates_at(
+                    Ok(crate::capacity::quota_adapter::admission_candidates_at(
                         store,
                         &catalog,
                         &request.provider,
@@ -842,6 +871,7 @@ impl Service {
                         pin,
                         &std::collections::BTreeSet::new(),
                         snapshot.as_deref(),
+                        pace.as_deref(),
                         now(),
                     )?
                     .candidates)
@@ -1013,6 +1043,7 @@ impl Service {
             // One external snapshot serves every job in this attempt; never hold
             // a local transaction while awaiting another service.
             let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
+            let pace = decisions.read_pace();
             let requests: Vec<_> = prepared
                 .iter()
                 .map(|(job, _)| job.request.clone())
@@ -1026,7 +1057,7 @@ impl Service {
                     for request in &requests {
                         let pin = request.account.as_ref().map(|label| label.as_str());
                         sets.push(
-                            crate::capacity::quota_adapter::candidates_at(
+                            crate::capacity::quota_adapter::admission_candidates_at(
                                 store,
                                 &rank_catalog,
                                 &request.provider,
@@ -1034,6 +1065,7 @@ impl Service {
                                 pin,
                                 &std::collections::BTreeSet::new(),
                                 snapshot.as_deref(),
+                                pace.as_deref(),
                                 decision_time,
                             )?
                             .candidates,
@@ -1244,6 +1276,7 @@ impl Service {
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
         let outcome = loop {
             let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
+            let pace = decisions.read_pace();
             let requests: Vec<_> = jobs.iter().map(|job| job.request.clone()).collect();
             let rank_catalog = catalog.clone();
             let sets = self
@@ -1254,7 +1287,7 @@ impl Service {
                     for request in &requests {
                         let pin = request.account.as_ref().map(|label| label.as_str());
                         sets.push(
-                            crate::capacity::quota_adapter::candidates_at(
+                            crate::capacity::quota_adapter::admission_candidates_at(
                                 store,
                                 &rank_catalog,
                                 &request.provider,
@@ -1262,6 +1295,7 @@ impl Service {
                                 pin,
                                 &std::collections::BTreeSet::new(),
                                 snapshot.as_deref(),
+                                pace.as_deref(),
                                 decision_time,
                             )?
                             .candidates,
@@ -1611,21 +1645,31 @@ impl Service {
         config_revision: &str,
         restart_id: Option<i64>,
     ) -> Result<Value> {
-        let admitted = self
-            .lane("admission")?
-            .local(
-                agent_run_store::ops::AdmitStart {
-                    owner_uid: self.peer_uid,
-                    request: request.clone(),
-                    config: config.clone(),
-                    config_revision: config_revision.to_owned(),
-                    identity: serde_json::to_value(identity)?,
-                    parent: parent.map(|row| row.id.clone()),
-                    restart_id,
-                },
-                crate::broker_writer::BROKER_BUDGET,
-            )
-            .await?;
+        let identity = serde_json::to_value(identity)?;
+        let mut fence_deadline = None;
+        let admitted = loop {
+            let result = self
+                .lane("admission")?
+                .local(
+                    agent_run_store::ops::AdmitStart {
+                        owner_uid: self.peer_uid,
+                        request: request.clone(),
+                        config: config.clone(),
+                        config_revision: config_revision.to_owned(),
+                        identity: identity.clone(),
+                        parent: parent.map(|row| row.id.clone()),
+                        restart_id,
+                    },
+                    crate::broker_writer::BROKER_BUDGET,
+                )
+                .await;
+            match result {
+                Err(error) if maintenance_refusal(&error) => {
+                    pause_for_maintenance(&mut fence_deadline).await?
+                }
+                result => break result?,
+            }
+        };
         let (id, created) = (admitted.agent_id, !admitted.replayed);
         if created {
             // A failed READY read does not cancel an already admitted durable job.
@@ -2074,6 +2118,21 @@ impl Service {
         // shared layout verifies the same original index through its bound
         // trees, and a still-prepared row refuses — the parent's history is
         // never rebuilt from changed live sources.
+        let mut fence_deadline = None;
+        loop {
+            let store = Store::open(&self.home)?;
+            let result = agent_run_store::runtime_storage::check_maintenance_fence(
+                &store.conn,
+                &runtime_home,
+            );
+            drop(store);
+            match result {
+                Err(error) if maintenance_refusal(&error) => {
+                    pause_for_maintenance(&mut fence_deadline).await?
+                }
+                result => break result?,
+            }
+        }
         let preflight_digest =
             if let (Some(launcher), Some(route)) = (&self.system_launcher, &frozen.system_route) {
                 // Bind the worker's read-only proof to the same parent snapshot
@@ -2269,6 +2328,7 @@ impl Service {
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
         let admission = loop {
             let snapshot = decisions.read(current.capacity.quota.as_ref()).await;
+            let pace = decisions.read_pace();
             let ranked_catalog = frozen_catalog.clone();
             let provider = authority.provider.clone();
             let model = authority.model.clone();
@@ -2276,7 +2336,7 @@ impl Service {
             let hard = hard.clone();
             let candidates = self
                 .read(move |store| {
-                    Ok(crate::capacity::quota_adapter::candidates_at(
+                    Ok(crate::capacity::quota_adapter::admission_candidates_at(
                         store,
                         &ranked_catalog,
                         &provider,
@@ -2284,6 +2344,7 @@ impl Service {
                         pin.as_deref(),
                         &hard,
                         snapshot.as_deref(),
+                        pace.as_deref(),
                         now(),
                     )?
                     .candidates)
@@ -2327,6 +2388,9 @@ impl Service {
                 )
                 .await
             {
+                Err(error) if maintenance_refusal(&error) => {
+                    pause_for_maintenance(&mut fence_deadline).await?;
+                }
                 Err(Error::QuotaAdmission(
                     QuotaAdmissionError::QuotaClockRollback
                     | QuotaAdmissionError::QuotaDecisionInvalid,
@@ -2548,17 +2612,32 @@ impl Service {
             Some(_) => "running",
             None => row.status.as_str(),
         };
-        let Some(path) = &row.answer_path else {
-            return Ok(
-                json!({"agent_id":id,"status":status,"available":false,"path":null,"size_bytes":null,"sha256":null,"content":null,"inline_complete":false,"relative_path":null,"kind":null,"media_type":null,"proof_version":null}),
-            );
+        let mut value = match &row.answer_path {
+            None => {
+                json!({"agent_id":id,"status":status,"available":false,"path":null,"size_bytes":null,"sha256":null,"content":null,"inline_complete":false,"relative_path":null,"kind":null,"media_type":null,"proof_version":null})
+            }
+            Some(path) => {
+                let proof = crate::observation::answer_proof(&row)?;
+                let root = self.home.join("agents").join(id.as_str());
+                let (version, content) = verify::read(&root, &proof, verify::INLINE_ANSWER)?;
+                json!({"agent_id":id,"status":row.status,"available":true,"path":path,"size_bytes":proof.bytes,"sha256":proof.sha256,"inline_complete":content.is_some(),"content":content,"relative_path":path.strip_prefix(&root).ok(),"kind":"agent_answer","media_type":verify::MEDIA_TYPE,"proof_version":version})
+            }
         };
-        let proof = crate::observation::answer_proof(&row)?;
-        let root = self.home.join("agents").join(id.as_str());
-        let (version, content) = verify::read(&root, &proof, verify::INLINE_ANSWER)?;
-        Ok(
-            json!({"agent_id":id,"status":row.status,"available":true,"path":path,"size_bytes":proof.bytes,"sha256":proof.sha256,"inline_complete":content.is_some(),"content":content,"relative_path":path.strip_prefix(&root).ok(),"kind":"agent_answer","media_type":verify::MEDIA_TYPE,"proof_version":version}),
-        )
+        // A failed execution says who failed: the provider (with its
+        // classified report), Run, the harness or the worker.
+        if let (Some(source), provider) = agent_run_store::delivery::failure_attribution(
+            &store.conn,
+            id.as_str(),
+            value["status"].as_str().unwrap_or_default(),
+            row.failure_kind.as_deref(),
+        )? {
+            value["failure_kind"] = json!(row.failure_kind);
+            value["failure_source"] = json!(source);
+            if let Some(provider) = provider {
+                value["provider_failure"] = serde_json::to_value(provider)?;
+            }
+        }
+        Ok(value)
     }
     pub fn transcript(&self, id: &AgentId, cursor: i64, limit: usize) -> Result<Value> {
         Store::open(&self.home)?.transcript(id, cursor, limit)
@@ -2930,6 +3009,20 @@ impl Service {
             };
             view["failure_text"] = serde_json::to_value(reason)?;
         }
+        // Failed executions say who failed; a provider failure carries its
+        // classified report.
+        let (source, provider) = agent_run_store::delivery::failure_attribution(
+            &store.conn,
+            row.id.as_str(),
+            view["status"].as_str().unwrap_or_default(),
+            view["failure_kind"].as_str(),
+        )?;
+        if let Some(source) = source {
+            view["failure_source"] = json!(source);
+        }
+        if let Some(provider) = provider {
+            view["provider_failure"] = serde_json::to_value(provider)?;
+        }
         if let Some(lifecycle) = store.worker_lifecycle_view_at(&row.id, observed)? {
             if !row.status.terminal() && row.status == Status::Running {
                 view["phase"] = lifecycle["phase"].clone();
@@ -2938,6 +3031,16 @@ impl Service {
             view["completion_mode"] = json!("explicit_finish");
             view["turn_count"] = lifecycle["turn_count"].clone();
             view["idle_seconds"] = lifecycle["idle_seconds"].clone();
+            // A declared `wait` shows an idle worker as waiting, with its reason.
+            if !row.status.terminal()
+                && row.status == Status::Running
+                && let Some(wait) = store.active_wait(&row.id)?
+            {
+                view["wait"] = wait.view();
+                if lifecycle["phase"] == "idle" {
+                    view["phase"] = json!("waiting");
+                }
+            }
         }
         if let Some(health) = store.health_view_for_record(row)? {
             view["health"] = health;

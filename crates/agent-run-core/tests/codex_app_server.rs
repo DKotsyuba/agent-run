@@ -1848,3 +1848,137 @@ async fn historical_pool_command_is_never_pushed() {
         );
     }
 }
+
+/// The memory brief rides on Codex `turn/start` at start, and a native
+/// compaction (`contextCompaction` item plus the older `thread/compacted`
+/// notice) injects it once into the next steering turn. Only content-free
+/// events are recorded.
+#[tokio::test]
+async fn memory_brief_rides_on_start_and_post_compaction_steer() {
+    let fixture = common::Home::new();
+    let home = fixture.path.as_path();
+    let captured = home.join("captured");
+    std::fs::create_dir(&captured).unwrap();
+    let mut script = String::from(
+        r#"n=0; while IFS= read -r line; do n=$((n+1)); case "$n" in
+            1) printf '%s
+' '{"id":1,"result":{}}' ;;
+            3) printf '%s
+' '{"id":2,"result":{"data":[{"id":"fixture"}]}}' ;;
+            4) case "$line" in *'"permissions"'*) printf '%s
+' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","runtimeWorkspaceRoots":["/private/tmp"],"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never","activePermissionProfile":{"id":":read-only"},"threadId":"thread"}}' ;; *) printf '%s
+' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","roots":["/private/tmp"],"writableRoots":[],"sandbox":"read-only","approvalPolicy":"never","threadId":"thread"}}' ;; esac ;;
+            5) printf '%s' "$line" > CAPTURED/start; printf '%s
+' '{"id":4,"result":{"turn":{"id":"turn"}}}'; printf '%s
+' '{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"contextCompaction","id":"compact"}}}'; printf '%s
+' '{"method":"thread/compacted","params":{"threadId":"thread","turnId":"turn"}}' ;;
+            6) printf '%s' "$line" > CAPTURED/steer; printf '%s
+' '{"id":5,"result":{"turnId":"turn"}}'; printf '%s
+' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}' ;;
+        esac; done"#,
+    );
+    script = script
+        .replace("/private/tmp", &scratch())
+        .replace("CAPTURED", &captured.display().to_string());
+    let mut plan = fake_plan();
+    plan.args[1] = script;
+    let config = agent_run_config::config::Config::load(home).unwrap();
+    let mut request: agent_run_domain::domain::StartRequest = serde_json::from_value(json!({
+        "runtime":"mock", "model":"fixture", "profile":"review",
+        "task":"fixture task", "workdir":scratch()
+    }))
+    .unwrap();
+    request.validate().unwrap();
+    let mut store = agent_run_store::fixture::open(home).unwrap();
+    let (id, _) = store.admit(&request, &config, &json!({}), None).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER steer_after_compaction AFTER INSERT ON events \
+             WHEN NEW.kind='memory_brief_v1' AND NEW.data_json LIKE '%\"pending\"%' BEGIN \
+             INSERT INTO commands(agent_id,kind,payload_json,state,created_at) \
+             VALUES(NEW.agent_id,'steer','{\"text\":\"fixture steer\"}','pending',1.0); END;",
+        )
+        .unwrap();
+    let record = store.get(&id).unwrap();
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(home);
+    let mut persist = harness.supervisor(home, prep, &id).await;
+    let app_home = home.join("codex-home");
+    fs::private_dir(&app_home).unwrap();
+    let runtime_home = home.join("runtime");
+    fs::private_dir(&runtime_home).unwrap();
+    let brief_dir = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(&plan).expect("fake app-server starts");
+    process.memory_brief = crate::memory_brief::printing_state(brief_dir.path());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        codex::run(
+            &mut process,
+            &mut persist,
+            &record,
+            &record,
+            &runtime(runtime_home),
+            &profile(),
+            &app_home,
+        ),
+    )
+    .await
+    .expect("finite run")
+    .expect("fake turn succeeds");
+    persist.flush().await.unwrap();
+    drop(process.input.take());
+    process.reap().await;
+    assert_eq!(result.outcome.status, Status::Succeeded);
+    let text = |name: &str| -> String {
+        let frame: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(captured.join(name)).unwrap()).unwrap();
+        frame["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let block = crate::memory_brief::block();
+    let start = text("start");
+    assert_eq!(
+        start,
+        format!("Review the fixture.\n\nfixture task\n\n{block}")
+    );
+    assert_eq!(text("steer"), format!("fixture steer\n\n{block}"));
+    let store = agent_run_store::fixture::open(home).unwrap();
+    let turn: serde_json::Value = serde_json::from_str(
+        &store
+            .conn
+            .query_row(
+                "SELECT data_json FROM events WHERE agent_id=? AND kind='native_turn_started'",
+                [id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(turn["input_sha256"], fs::sha256(start.as_bytes()));
+    let events = crate::memory_brief::brief_events(&store, id.as_str());
+    let outcomes: Vec<_> = events
+        .iter()
+        .map(|event| {
+            (
+                event["trigger"].as_str().unwrap(),
+                event["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("start", "delivered"),
+            ("compaction", "pending"),
+            ("compaction", "delivered")
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.to_string().contains("fixture fact"))
+    );
+}

@@ -78,6 +78,8 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::ClaimServiceProcessIdentity
             | K::RegisterProcessWatch
             | K::SettleProcessWatches
+            | K::DeclareWorkerWait
+            | K::SettleWorkerWaits
             | K::RateExecution
             | K::StoreTaskRecords
             | K::RecordTaskExports
@@ -93,6 +95,7 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::PrepareRuntimeLayout
             | K::CommitRuntimeLayout
             | K::RemoveRuntimeLayout
+            | K::MaintainRuntimeHome
             | K::ProviderHistory
             | K::CompleteTerminalCommands
             | K::AllocateNextAttempt
@@ -282,6 +285,7 @@ pub(crate) fn local_facts(op: &LocalOp) -> Facts {
             None,
         ),
         L::AcceptWorkerFinish(op) => (Some(op.execution.clone()), Some(op.attempt.clone()), None),
+        L::DeclareWorkerWait(op) => (Some(op.execution.clone()), Some(op.attempt.clone()), None),
         L::AcceptHealthReply(op) => (Some(op.execution.clone()), Some(op.attempt.clone()), None),
         L::HealthTick(op) => (Some(op.execution.clone()), None, None),
         L::NotifyOrchestrator(op) => (Some(op.execution.clone()), Some(op.attempt.clone()), None),
@@ -635,6 +639,8 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
         L::SetOwner(op) => out(store.set_owner(&op.execution, op.pid, &op.identity, op.birth)?),
         L::RegisterProcessWatch(op) => out(store.register_process_watch(&op)?),
         L::SettleProcessWatches(op) => out(store.settle_process_watches(&op)?),
+        L::DeclareWorkerWait(op) => out(store.declare_worker_wait(&op)?),
+        L::SettleWorkerWaits(op) => out(store.settle_worker_waits(&op.settled, op.at)?),
         L::RateExecution(op) => out(store.rate_execution(&op.root, &op.request, op.at)?),
         L::StoreTaskRecords(op) => out(store.store_task_records(&op.items, op.at)?),
         L::RecordTaskExports(op) => out(store.record_task_exports(&op.results, &op.producer)?),
@@ -663,6 +669,7 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
             &op.input,
             op.at,
         )?),
+        L::MaintainRuntimeHome(op) => out(store.maintain_runtime_home(&op)?),
         L::RemoveRuntimeLayout(op) => out(store.remove_runtime_storage_layout(&op.runtime_home)?),
         L::CaptureIncident(op) => out(store.capture_incident(&op.projection)?),
         L::AdmitStart(op) => {

@@ -92,6 +92,13 @@ pub trait LayoutBackend {
     /// Removes a row whose home is conclusively gone (the store itself refuses
     /// while any identity still binds it). `Ok(false)` means nothing was removed.
     async fn remove(&mut self, runtime_home: &str) -> Result<bool>;
+
+    /// Changes a broker-owned eviction fence. Read-only and supervisor views refuse it.
+    async fn maintain(&mut self, _op: state::ops::MaintainRuntimeHome) -> Result<bool> {
+        Err(Error::Unsupported(
+            "runtime home maintenance requires the broker".into(),
+        ))
+    }
 }
 
 impl LayoutBackend for state::Store<'_> {
@@ -123,6 +130,11 @@ impl LayoutBackend for state::Store<'_> {
     ) -> Result<()> {
         self.commit_runtime_storage_layout(runtime_home, operation_token, layout_sha256)
             .map(drop)
+    }
+
+    /// Persists an eviction fence through the offline store.
+    async fn maintain(&mut self, op: state::ops::MaintainRuntimeHome) -> Result<bool> {
+        self.maintain_runtime_home(&op)
     }
 
     /// Direct registry removal under the caller's offline authority.
@@ -244,6 +256,13 @@ impl LayoutBackend for BrokerLayout {
             )
             .await
             .map(drop)
+    }
+
+    /// Persists an eviction fence through the ordered broker writer.
+    async fn maintain(&mut self, op: state::ops::MaintainRuntimeHome) -> Result<bool> {
+        self.lane
+            .local(op, crate::broker_writer::BROKER_BUDGET)
+            .await
     }
 
     /// Removes through the broker lane (broker-only maintenance operation).
@@ -568,26 +587,34 @@ pub async fn anchor_on<B: LayoutBackend>(
             state::runtime_storage::LayoutState::Committed => Err(invalid(
                 "registered storage layout binds a different original index digest",
             )),
-            state::runtime_storage::LayoutState::Prepared => Err(invalid(
-                "runtime home has a prepared storage layout; recover it before anchoring",
+            state::runtime_storage::LayoutState::Prepared
+            | state::runtime_storage::LayoutState::Maintaining => Err(invalid(
+                "runtime home has a pending storage operation; recover it before anchoring",
             )),
         };
     }
-    let (revision, _) = index_document(&canonical, expected)?;
-    let inspection = snapshot_tree::inspect_runtime_snapshots(&canonical, &revision, expected)?;
+    let layout = verified_anchor(&canonical, expected)?;
+    install_on(store, app_home, &layout, owner).await
+}
+
+/// Builds the empty cache anchor from the original verified index without writing the registry.
+pub(crate) fn verified_anchor(
+    canonical: &Path,
+    expected: &str,
+) -> Result<state::runtime_storage::RuntimeStorageLayout> {
+    let (revision, _) = index_document(canonical, expected)?;
+    let inspection = snapshot_tree::inspect_runtime_snapshots(canonical, &revision, expected)?;
     if !inspection.verified {
         return Err(invalid(
             "runtime home must strictly verify before it is anchored",
         ));
     }
-    let layout = state::runtime_storage::RuntimeStorageLayout {
+    Ok(state::runtime_storage::RuntimeStorageLayout {
         version: 1,
-        runtime_home: key,
+        runtime_home: canonical.to_string_lossy().into_owned(),
         index_sha256: expected.to_owned(),
         roots: BTreeMap::new(),
-    };
-    layout.validate()?;
-    install_on(store, app_home, &layout, owner).await
+    })
 }
 
 /// Installs one planned layout: imports every tree, swaps each private root
@@ -650,6 +677,7 @@ pub async fn install_with_fault_on<B: LayoutBackend>(
                 state::runtime_storage::LayoutState::Prepared => {
                     recover_prepared(store, app_home, &record).await
                 }
+                state::runtime_storage::LayoutState::Maintaining => Err(Error::Conflict),
             }
         }
         None => {
@@ -862,7 +890,11 @@ pub fn verify(
                 ));
             }
             match record.state {
-                state::runtime_storage::LayoutState::Committed => {
+                state::runtime_storage::LayoutState::Committed
+                | state::runtime_storage::LayoutState::Maintaining => {
+                    if record.layout().roots.is_empty() {
+                        return adapters::materialize::verify(&canonical, expected);
+                    }
                     let root = store_root(app_home)?;
                     adapters::materialize::verify_with_shared(
                         &canonical,
@@ -904,6 +936,7 @@ pub async fn recover_on<B: LayoutBackend>(
         return Ok(());
     };
     match record.state {
+        state::runtime_storage::LayoutState::Maintaining => Err(Error::Conflict),
         state::runtime_storage::LayoutState::Prepared => {
             recover_prepared(store, app_home, &record).await
         }
@@ -931,6 +964,24 @@ async fn recover_prepared<B: LayoutBackend>(
     switch_home(store, app_home, record, &revision, None).await
 }
 
+/// Releases an interrupted cache fence under the caller's offline broker lock.
+pub fn recover_eviction(
+    store: &mut state::Store<'_>,
+    app_home: &Path,
+    record: &state::runtime_storage::RuntimeStorageLayoutRecord,
+) -> Result<()> {
+    if record.state != state::runtime_storage::LayoutState::Maintaining {
+        return Err(Error::Conflict);
+    }
+    ready(crate::cold_home::recover(
+        store,
+        app_home,
+        record,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        &mut 0,
+    ))
+}
+
 /// Removes the operation backup for every root of one record, but only after
 /// proving each staged tree still holds the exact replaced assets; an unknown
 /// or changed backup is left in place with an explicit failure.
@@ -945,6 +996,9 @@ fn discard_backups(
     refs: &BTreeMap<String, SharedTreeRef>,
     token: &str,
 ) -> Result<()> {
+    if !token.starts_with("rt_") {
+        return Ok(());
+    }
     let base = backup_base(token)?;
     let home = fs::Dir::open(home_path)?;
     match home.entry_type(Path::new(&base)) {

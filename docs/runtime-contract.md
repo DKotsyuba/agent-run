@@ -204,11 +204,30 @@ passing preflight covers the necessary paths it observed. Git config, hooks,
 reflogs, existing object shards, and later changes can still prevent a commit.
 The supervisor repeats the checks at launch.
 
-Direct launches run as the caller's UID. Writable roles default to
-`<workdir>/.scratch` (mkdir mode `0770`, subject to umask). Run adds
-`/.scratch/` to an existing writable local Git `info/exclude` where possible.
-Linked metadata outside the workdir stays with its owner. A scratch conflict
-is advisory. Direct read-only roles retain their native temp environment.
+Direct launches run as the caller's UID. Writable roles create
+`<workdir>/.scratch` (mkdir mode `0770`, subject to umask) and default to a
+per-agent leaf `<workdir>/.scratch/<agent_id>` (same mode). Every execution
+of one agent, resumes included, shares the leaf; concurrent agents in one
+workdir never share one. Run adds `/.scratch/` to an existing writable local
+Git `info/exclude` where possible. Linked metadata outside the workdir stays
+with its owner. A scratch conflict is advisory; when the leaf cannot be
+prepared (for example an unrecorded directory already uses its name) the
+launch warns and uses the shared `.scratch`, which Run does not clean up.
+Direct read-only roles retain their native temp environment.
+
+Run records the leaf's creation intent, device and inode in the agent's
+private directory before and after creating it. The filesystem retention pass
+(hourly) removes the leaf once every execution of the agent is terminal with
+released ownership and confirmed cleanup and one hour has passed since the
+last finish, so files reported as artifacts under `TMPDIR` stay readable
+for that hour. It reopens the leaf without following links, checks the
+recorded identity and owner, never crosses a mount, restores owner access on
+read-only subdirectories, and drains only that tree; a name now holding a
+symlink or another directory is left alone and the record is dropped. A
+launch preparing the leaf holds a lineage lock that defers removal. A resume
+after removal recreates an empty leaf. `.scratch` itself is removed only when
+a launch of the same agent created it and it is empty. History retention
+reconciles any remaining record before it removes the agent tree.
 
 Shared-service launches default to a worker-owned `0700` directory at
 `<worker-private-home>/.agent-run-tmp-<run-id>`. The worker opens each
@@ -219,7 +238,8 @@ For a shared worker it becomes the base for the same private per-run leaf
 and must pass the same ancestor checks. Each run creates its own entry directly
 in the base, so workers can share a protected sticky base.
 
-Run leaves these directories with the worker account after exit. Their contents
+Run leaves shared-service and explicit `tmpdir` directories with the worker
+account after exit. Their contents
 come from the native harness and may be arbitrarily large. The terminal path
 avoids recursive cleanup work, and crash recovery lacks a durable cleanup
 record for these paths, including explicit bases. The host can apply retention

@@ -6,9 +6,14 @@ use serde_json::Value;
 use std::fmt;
 
 mod finish_report;
+mod wait;
 pub use finish_report::{
     ChangeKind, CheckResult, FileChange, FinishChanges, FinishCheck, MAX_STRUCTURED_BYTES,
     MAX_STRUCTURED_SUMMARY, NoChanges, STRUCTURED_FOOTER, quote,
+};
+pub use wait::{
+    MAX_WAIT_REASON, MAX_WAIT_SECONDS, WAIT_CATALOG_VERSION, WaitRequest, wait_catalog_digest,
+    wait_tool_json, wait_tools_json,
 };
 
 /// Private worker MCP server identity exposed only to launched subagents.
@@ -374,6 +379,7 @@ pub fn known_worker_catalog(version: u32, digest: &str) -> bool {
     (version == WORKER_CATALOG_VERSION
         && (digest == worker_catalog_digest() || digest == research_catalog_digest()))
         || (version == WATCH_CATALOG_VERSION && known_watch_catalog(digest))
+        || (version == WAIT_CATALOG_VERSION && digest == wait_catalog_digest())
         || (version == 4 && known_v4_catalog(digest))
         || (version == FINISH_CATALOG_VERSION
             && (digest == finish_catalog_digest(false)
@@ -591,6 +597,8 @@ pub enum WorkerTool {
     SaveReport,
     /// Register a process watch for this worker session.
     WatchProcess,
+    /// Declare a bounded, optionally process-backed pause.
+    Wait,
 }
 
 impl WorkerTool {
@@ -602,6 +610,7 @@ impl WorkerTool {
             Self::Notify => "notify_orchestrator",
             Self::SaveReport => "save_report",
             Self::WatchProcess => "watch_process",
+            Self::Wait => "wait",
         }
     }
 
@@ -613,6 +622,7 @@ impl WorkerTool {
             (Self::Notify.as_str(), Self::Notify),
             (Self::SaveReport.as_str(), Self::SaveReport),
             (Self::WatchProcess.as_str(), Self::WatchProcess),
+            (Self::Wait.as_str(), Self::Wait),
         ]
         .into_iter()
         .find(|(candidate, _)| *candidate == name)

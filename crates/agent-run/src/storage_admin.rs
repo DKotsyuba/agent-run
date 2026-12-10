@@ -304,13 +304,28 @@ fn survey(home: &Path, store: &Store) -> Result<Survey> {
                         .into(),
                 );
             }
+            Some(agent_run_store::runtime_storage::LayoutState::Maintaining) => {
+                if entry.state != "protected" {
+                    entry.state = "maintaining";
+                }
+                entry
+                    .reasons
+                    .push("cold cache eviction is in progress".into());
+            }
             Some(agent_run_store::runtime_storage::LayoutState::Committed) => {
                 if entry.state == "protected" {
                     entry
                         .reasons
                         .push("the home holds a committed shared layout".into());
                 } else {
-                    entry.state = "shared";
+                    entry.state = if layout.as_ref().is_some_and(|record| {
+                        record.operation_token.starts_with("ev_")
+                            && record.updated_at >= entry.sealed_at
+                    }) {
+                        "evicted"
+                    } else {
+                        "shared"
+                    };
                     entry.reasons.clear();
                 }
             }
@@ -369,7 +384,15 @@ fn survey(home: &Path, store: &Store) -> Result<Survey> {
             })
         })
         .collect();
-    let states = ["eligible", "shared", "protected", "prepared", "unknown"];
+    let states = [
+        "eligible",
+        "shared",
+        "protected",
+        "prepared",
+        "maintaining",
+        "evicted",
+        "unknown",
+    ];
     let mut totals_json = json!({});
     for state in states {
         totals_json[&format!("{state}_homes")] = json!(counted.get(state).copied().unwrap_or(0));
@@ -396,7 +419,9 @@ fn survey(home: &Path, store: &Store) -> Result<Survey> {
         // public report carries no migrating execution identifiers.
         executors: homes
             .values()
-            .filter(|entry| matches!(entry.state, "eligible" | "shared") && entry.active.is_empty())
+            .filter(|entry| {
+                matches!(entry.state, "eligible" | "shared" | "evicted") && entry.active.is_empty()
+            })
             .filter_map(|entry| {
                 entry
                     .executor
@@ -544,7 +569,7 @@ pub fn compact(home: &Path, apply: bool) -> Result<Value> {
     }))
 }
 
-/// `agent-run storage recover`: roll interrupted relocations forward offline.
+/// `agent-run storage recover`: roll interrupted relocations forward and release cold-cache fences offline.
 ///
 /// Only rows this home provably owns are finished, from their own recorded
 /// token, references and staged backups; a foreign or tampered home is
@@ -574,6 +599,9 @@ pub fn recover(home: &Path) -> Result<Value> {
             };
             for record in &page {
                 after = Some(record.runtime_home.clone());
+                if record.state == agent_run_store::runtime_storage::LayoutState::Maintaining {
+                    continue;
+                }
                 let path = PathBuf::from(&record.runtime_home);
                 if fs::Dir::open(&path).is_err() {
                     continue;
@@ -589,9 +617,17 @@ pub fn recover(home: &Path) -> Result<Value> {
         }
     }
     let mut outcomes = Vec::new();
-    for record in store.pending_runtime_storage_layouts(RECOVER_ROWS)? {
+    let mut pending = store.maintaining_runtime_homes(RECOVER_ROWS as u32)?;
+    pending.extend(store.pending_runtime_storage_layouts(RECOVER_ROWS)?);
+    for record in pending {
         let path = PathBuf::from(&record.runtime_home);
-        let result = match runtime_storage::recover(store, home, &path) {
+        let recovered =
+            if record.state == agent_run_store::runtime_storage::LayoutState::Maintaining {
+                runtime_storage::recover_eviction(store, home, &record)
+            } else {
+                runtime_storage::recover(store, home, &path)
+            };
+        let result = match recovered {
             Ok(()) => json!({"runtime_home": record.runtime_home, "recovered": true}),
             Err(error) => json!({
                 "runtime_home": record.runtime_home,

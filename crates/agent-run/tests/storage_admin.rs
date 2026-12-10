@@ -683,3 +683,92 @@ fn repeat_compact_selects_idle_shared_homes_and_keeps_protections() {
     }
     permit(&runtime_storage::store_root(&fixture.path).expect("store root"));
 }
+
+/// Status counts active fences and completed evictions and keeps measured filesystem space distinct.
+#[test]
+fn status_counts_cold_home_maintenance() {
+    use agent_run_store::ops::MaintainRuntimeHome;
+    let fixture = home();
+    let path = committed(
+        &fixture,
+        "cold",
+        &[("ag-20260101-000000-0000000001", "succeeded")],
+    );
+    let mut store = agent_run_store::fixture::open(&fixture.path).unwrap();
+    let mut fence = MaintainRuntimeHome {
+        runtime_home: path.to_string_lossy().into_owned(),
+        token: "ev_0123456789abcdef0123456789abcdef".into(),
+        finish_token: None,
+        anchor_json: None,
+    };
+    assert!(store.maintain_runtime_home(&fence).unwrap());
+    let pending = storage_admin::status(&fixture.path).unwrap();
+    assert_eq!(pending["totals"]["maintaining_homes"], 1);
+    assert_eq!(pending["totals"]["evicted_homes"], 0);
+    fence.finish_token = Some(fence.token.clone());
+    assert!(store.maintain_runtime_home(&fence).unwrap());
+    let complete = storage_admin::status(&fixture.path).unwrap();
+    assert_eq!(complete["totals"]["maintaining_homes"], 0);
+    assert_eq!(complete["totals"]["evicted_homes"], 1);
+    assert_eq!(
+        pending["totals"]["maintaining_bytes"],
+        complete["totals"]["evicted_bytes"]
+    );
+    assert!(complete["filesystem_free_bytes"].as_u64().unwrap() > 0);
+    permit(&path);
+}
+
+/// Offline recovery releases maintenance for both a proven stage and a vanished home.
+#[test]
+fn recover_releases_cold_home_fences_with_or_without_stage() {
+    use agent_run_store::{ops::MaintainRuntimeHome, runtime_storage::LayoutState};
+    let fixture = home();
+    let staged = committed(
+        &fixture,
+        "staged",
+        &[("ag-20260101-000000-0000000001", "succeeded")],
+    );
+    let missing = committed(
+        &fixture,
+        "missing",
+        &[("ag-20260101-000000-0000000002", "succeeded")],
+    );
+    let mut store = agent_run_store::fixture::open(&fixture.path).unwrap();
+    let token = "ev_0123456789abcdef0123456789abcdef";
+    for path in [&staged, &missing] {
+        assert!(
+            store
+                .maintain_runtime_home(&MaintainRuntimeHome {
+                    runtime_home: path.to_string_lossy().into_owned(),
+                    token: token.into(),
+                    finish_token: None,
+                    anchor_json: None,
+                })
+                .unwrap()
+        );
+    }
+    drop(store);
+    let stage = staged.join(format!(".agent-run-evict-{token}"));
+    stdfs::create_dir(&stage).unwrap();
+    stdfs::set_permissions(&stage, stdfs::Permissions::from_mode(0o700)).unwrap();
+    stdfs::write(stage.join("a".repeat(64)), "discard").unwrap();
+    let relocated = missing.with_file_name("relocated");
+    stdfs::rename(&missing, &relocated).unwrap();
+    let result = storage_admin::recover(&fixture.path).unwrap();
+    assert_eq!(result["recovered"], 1, "{result}");
+    assert_eq!(result["refused"], 1, "{result}");
+    assert!(!stage.exists());
+    let store = agent_run_store::fixture::open(&fixture.path).unwrap();
+    for path in [&staged, &missing] {
+        assert_eq!(
+            store
+                .runtime_storage_layout(path.to_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .state,
+            LayoutState::Committed
+        );
+    }
+    permit(&staged);
+    permit(&relocated);
+}

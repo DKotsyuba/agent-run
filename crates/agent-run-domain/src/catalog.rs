@@ -1332,7 +1332,8 @@ impl BindingCooldownReason {
 ///
 /// These are admission outcomes, not provider exhaustion observations, except
 /// `QuotaExhausted` which repeats an authoritative structured exhaustion
-/// fact. None of them may masquerade as another.
+/// fact, and `OwnerExcluded`, the owner's explicit "do not use" rule. None of
+/// them may masquerade as another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuotaAdmissionError {
     /// External quota evidence reached its finite validity boundary. Re-evaluate
@@ -1390,6 +1391,15 @@ pub enum QuotaAdmissionError {
         /// Whole seconds until this recorded cooldown expires, rounded up.
         retry_after_seconds: u64,
     },
+    /// The owner excluded this provider in Agent Quota ("do not use"). A
+    /// paid-credit or reset never lifts it and waiting for a quota reset does
+    /// not help; only the owner removing or letting the rule expire does.
+    OwnerExcluded {
+        /// Provider the owner excluded.
+        provider: ProviderId,
+        /// Model requested by the caller.
+        model: String,
+    },
 }
 
 impl QuotaAdmissionError {
@@ -1404,6 +1414,7 @@ impl QuotaAdmissionError {
             Self::NoEligibleAccount { .. } => "no_eligible_account",
             Self::QuotaExhausted { .. } => "quota_exhausted",
             Self::BindingCooldown { .. } => "binding_cooldown",
+            Self::OwnerExcluded { .. } => "owner_excluded",
         }
     }
 }
@@ -1451,6 +1462,11 @@ impl fmt::Display for QuotaAdmissionError {
                 formatter,
                 "binding_cooldown (provider {provider}, model {model}, account {account}, reason {}; retry after {retry_after_seconds} seconds)",
                 reason.as_str(),
+            ),
+            Self::OwnerExcluded { provider, model } => write!(
+                formatter,
+                "owner_excluded (provider {provider}, model {model}): provider {provider} is \
+                 excluded by the owner in Agent Quota; choose another provider"
             ),
         }
     }

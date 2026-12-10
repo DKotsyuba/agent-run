@@ -271,7 +271,7 @@ pub fn classify(root_key: &str) -> Result<NativeCacheKind> {
 /// `remote_plugin_id` is a nonempty string, matching the native store's
 /// schema-1 contract. A missing, unreadable, or invalid marker is `false`;
 /// the caller skips such parents unchanged instead of freezing them.
-fn valid_remote_marker(home: &Dir, root_key: &str) -> Result<bool> {
+pub(crate) fn valid_remote_marker(home: &Dir, root_key: &str) -> Result<bool> {
     let marker = Path::new(root_key).join(REMOTE_MARKER);
     let Some(raw) = home.optional(&marker, MAX_METADATA)? else {
         return Ok(false);
@@ -347,7 +347,7 @@ fn component_prefix(prefix: &[&str], path: &[&str]) -> bool {
 /// equals, is an ancestor of, or is a descendant of any indexed managed
 /// root, flat file, or credential link, so a native freeze can never replace
 /// or shadow an asset the managed-asset verifiers own.
-fn refuse_index_overlap(home: &Dir, root_key: &str) -> Result<()> {
+pub(crate) fn refuse_index_overlap(home: &Dir, root_key: &str) -> Result<()> {
     let Some(raw) = home.optional(Path::new(RUNTIME_SNAPSHOT_INDEX), MAX_METADATA)? else {
         return Ok(());
     };
