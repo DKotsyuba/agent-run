@@ -116,7 +116,7 @@ pub fn binding_of<'a>(
 /// [`OWNER_EXCLUDED`], and the rule's own `priority_expires_at` has not passed.
 /// Everything else is no claim, so a missing pace snapshot, a missing or expired
 /// binding, or a clock before the evaluation excludes nothing; this is the same
-/// unverified-evidence handling [`score`] applies to non-Claude bindings. The
+/// unverified-evidence handling `score` applies to non-Claude bindings. The
 /// owner rule therefore needs no restart: it is read from each fresh snapshot.
 pub fn owner_excluded_accounts(
     snapshot: Option<&PaceSnapshot>,

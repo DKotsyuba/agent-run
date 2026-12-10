@@ -156,7 +156,7 @@ pub(crate) fn supports_credits(harness: HarnessId, connection: &ProviderConnecti
 /// failover; each caller passes the plain snapshot and the pace snapshot of
 /// the same decision. Accounts whose binding the owner excluded in Quota
 /// ([`pace_adapter::owner_excluded_accounts`]) are removed before ranking, so
-/// paid credits can never mark them [`LaneVerdict::CreditBacked`]. When the
+/// paid credits can never mark them `LaneVerdict::CreditBacked`. When the
 /// exclusion leaves no account while an excluded one was otherwise present, the typed
 /// [`QuotaAdmissionError::OwnerExcluded`] is returned instead of a generic
 /// no-account or exhaustion error. A pinned excluded account is refused the same way.
