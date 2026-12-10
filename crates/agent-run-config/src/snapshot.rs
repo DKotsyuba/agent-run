@@ -92,6 +92,20 @@ fn runtime_document(config: &Config, runtime: &Runtime) -> Result<Value> {
     if runtime.workspace_network {
         document["workspace_network"] = Value::Bool(true);
     }
+    if !runtime.plugin_options.is_empty() {
+        // Digests only: option values may name local paths or tokens.
+        document["plugin_options_sha256"] = runtime
+            .plugin_options
+            .iter()
+            .map(|(base, options)| {
+                Ok((
+                    base.clone(),
+                    Value::String(fs::sha256(&serde_json::to_vec(options)?)),
+                ))
+            })
+            .collect::<Result<Map<_, _>>>()?
+            .into();
+    }
     Ok(document)
 }
 

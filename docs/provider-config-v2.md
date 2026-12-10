@@ -531,7 +531,9 @@ fresh native idle and empty-inbox proof. The original absolute deadline, logical
 admission identity and exact input acknowledgement remain binding; admission is
 not a claim that the model consumed the input. Busy/gapped evidence cannot certify
 idle. One-shot, research and IPC-isolated launches do not receive this channel.
-Arbitrary hooks/plugins, native tuning, Codex workspace roots, restricted research
+Declared `plugins` (with optional `plugin_options`) are copied into the
+generated home and listed in `opencode.json`; see the `plugins` operator page.
+Arbitrary hooks, native tuning, Codex workspace roots, restricted research
 and output schemas are still refused. Effort requires an explicit provider mapping. Bridge lifecycle plugin projection
 and standalone OpenCode root delivery require their separate trusted integration;
 other native background/subagent variants are not advertised as qualified. Larger native responses/snapshots retain the

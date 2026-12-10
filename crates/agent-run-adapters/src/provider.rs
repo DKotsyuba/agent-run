@@ -183,6 +183,7 @@ pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Resu
         "hooks": native.hooks,
         "plugins": native.plugins,
         "plugin_snapshot_assets": native.plugin_snapshot_assets,
+        "plugin_options": native.plugin_options,
         "workspace_roots": native.workspace_roots,
         "workspace_network": native.workspace_network,
         "environment": native.environment,

@@ -4,6 +4,13 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.4
+
+### Added
+
+- `[harnesses.opencode]` accepts `plugins`. Each declared plugin directory must hold a regular `package.json` with a `name`, directory names must be unique, and links inside a plugin are refused. Run copies each plugin into the generated home as `opencode-plugins/<directory name>` (optionally limited by `plugin_snapshot_assets`) and lists the copy in the generated `opencode.json` after the Agent Bridge lifecycle plugin, so later changes to the source directory do not reach a sealed home and a tampered copy fails resume verification. Previously OpenCode refused every plugin.
+- `plugin_options.<directory name>` on the OpenCode harness carries a TOML table that becomes the plugin entry's `options`; plugins without options are listed as a plain path. Options are refused on other harnesses, for undeclared names and for TOML datetimes, are capped at 64 KiB each, and enter configuration snapshots only as per-plugin digests (omitted when empty, so existing digests are unchanged). Managed attempt roles keep refusing plugins and plugin options.
+
 ## 0.39.3
 
 ### Fixed

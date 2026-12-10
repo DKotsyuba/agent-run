@@ -284,6 +284,7 @@ pub fn plan_v1(
                 || harness.max_active_agents != runtime.max_active_agents
                 || harness.plugins != runtime.plugins
                 || harness.plugin_snapshot_assets != runtime.plugin_snapshot_assets
+                || harness.plugin_options != runtime.plugin_options
                 || harness.environment != runtime.environment
                 || serde_json::to_value(&harness.hooks)? != serde_json::to_value(&runtime.hooks)?
                 || serde_json::to_value(&harness.rust)? != serde_json::to_value(&runtime.rust)?)

@@ -3161,3 +3161,153 @@ async fn codex_otel_is_skipped_for_cross_uid_workers() {
     };
     assert_eq!(process.reap().await, Some(0));
 }
+
+/// Configures a native OpenCode provider `zen` whose harness declares
+/// `plugins` with `options`, returning the config, catalog, provider and role.
+fn opencode_plugin_setup(
+    root: &Path,
+    plugins: Vec<std::path::PathBuf>,
+    options: BTreeMap<String, toml::Table>,
+) -> (
+    ProviderConfig,
+    ProviderCatalog,
+    ProviderId,
+    ResolvedRolePlan,
+) {
+    let mut config = config(root, &fake_engine(root));
+    let mut harness = config.harnesses[&HarnessId::Codex].clone();
+    harness.home = root.join("opencode");
+    harness.plugins = plugins;
+    harness.plugin_options = options;
+    config.harnesses.insert(HarnessId::OpenCode, harness);
+    let mut provider = config.providers[&"codex-gateway".parse().unwrap()].clone();
+    provider.harness = HarnessId::OpenCode;
+    provider.connection = agent_run_domain::ProviderConnection::Native;
+    provider.auth_family = "opencode".parse().unwrap();
+    provider.models[0].native_model = Some("opencode/big-pickle".into());
+    provider.bindings[0].account = "acct-opencode".parse().unwrap();
+    let provider_id: ProviderId = "zen".parse().unwrap();
+    config.providers = BTreeMap::from([(provider_id.clone(), provider)]);
+    let mut profile = agent_run_adapters::provider::profile(&role(root, false));
+    profile.mcp.clear();
+    let role = resolve_role_plan(&profile, root, &BTreeMap::new(), "global", None).unwrap();
+    let catalog = config
+        .resolve_catalog(vec![AccountRecord {
+            account_id: "acct-opencode".parse().unwrap(),
+            auth_family: "opencode".parse().unwrap(),
+            secret_ref: "native:opencode".parse().unwrap(),
+            status: AccountStatus::Enabled,
+        }])
+        .unwrap();
+    (config, catalog, provider_id, role)
+}
+
+/// Declared OpenCode plugins are copied into the sealed home, projected into
+/// `opencode.json` with their options, and pinned: a later source edit does
+/// not reach the sealed copy, while tampering with that copy refuses resume.
+#[test]
+fn opencode_declared_plugins_are_sealed_with_options_and_pinned() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let lsp = root.join("agent-lsp/opencode");
+    let plain = root.join("plain-plugin");
+    for (dir, name) in [(&lsp, "agent-lsp-opencode"), (&plain, "plain")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"{name}","type":"module","main":"index.js"}}"#),
+        )
+        .unwrap();
+        fs::write(dir.join("index.js"), "export default {};\n").unwrap();
+    }
+    let options = BTreeMap::from([(
+        "opencode".to_owned(),
+        toml::from_str("socket = '/srv/lsp.sock'\ndaemon = '/usr/bin/agent-lsp'").unwrap(),
+    )]);
+    let (config, catalog, provider_id, role) =
+        opencode_plugin_setup(&root, vec![lsp.clone(), plain], options);
+    let home = root.join("sealed");
+    let (_, digest) = materialize_selected(
+        &config,
+        &catalog,
+        &provider_id,
+        "gpt",
+        &"acct-opencode".parse().unwrap(),
+        &role,
+        &root,
+        &home,
+        &root,
+    )
+    .unwrap();
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join("opencode.json")).unwrap()).unwrap();
+    let sealed_lsp = home.join("opencode-plugins/opencode");
+    assert_eq!(
+        rendered["plugins"],
+        serde_json::json!([
+            {"package": sealed_lsp, "options": {"socket": "/srv/lsp.sock", "daemon": "/usr/bin/agent-lsp"}},
+            home.join("opencode-plugins/plain-plugin"),
+        ])
+    );
+    let sealed = sealed_lsp.join("index.js");
+    assert_eq!(fs::read(&sealed).unwrap(), b"export default {};\n");
+    let host = BTreeMap::from([("HOME".into(), root.display().to_string())]);
+    let authority = make_authority(
+        &catalog,
+        &provider_id,
+        "gpt",
+        &role,
+        &root,
+        digest,
+        "acct-opencode",
+    );
+    let plan = |config: &ProviderConfig| {
+        plan_selected(
+            config,
+            &catalog,
+            &authority,
+            &"acct-opencode".parse().unwrap(),
+            &home,
+            &root,
+            &host,
+            &FakeReader,
+            "task",
+            None,
+        )
+    };
+    // A source edit after sealing neither changes the copy nor blocks resume.
+    fs::write(lsp.join("index.js"), "throw new Error('changed');\n").unwrap();
+    plan(&config).unwrap();
+    assert_eq!(fs::read(&sealed).unwrap(), b"export default {};\n");
+    // Tampering with the sealed copy is an integrity refusal.
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&sealed, "throw new Error('tampered');\n").unwrap();
+    assert!(plan(&config).is_err());
+}
+
+/// A plugin containing a symlink is refused before any home is sealed.
+#[test]
+fn opencode_plugin_with_symlink_is_refused_at_materialization() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let plugin = root.join("linked");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(plugin.join("package.json"), r#"{"name":"linked"}"#).unwrap();
+    fs::write(root.join("outside.js"), "export default {};\n").unwrap();
+    std::os::unix::fs::symlink(root.join("outside.js"), plugin.join("index.js")).unwrap();
+    let (config, catalog, provider_id, role) =
+        opencode_plugin_setup(&root, vec![plugin], BTreeMap::new());
+    let error = materialize_selected(
+        &config,
+        &catalog,
+        &provider_id,
+        "gpt",
+        &"acct-opencode".parse().unwrap(),
+        &role,
+        &root,
+        &root.join("sealed"),
+        &root,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("snapshot entry must be regular"));
+}

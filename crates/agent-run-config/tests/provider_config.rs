@@ -455,6 +455,100 @@ fn opencode_is_an_optional_third_native_harness() {
     );
 }
 
+/// OpenCode harness plugins must be package directories with unique names;
+/// `plugin_options` is OpenCode-only, keyed by one declared basename, and
+/// JSON-representable. Plain path entries need no options.
+#[test]
+fn opencode_harness_plugins_and_options_validate() {
+    use agent_run_domain::HarnessId;
+    let home = tempfile::tempdir().unwrap();
+    let plugin = home.path().join("agent-lsp/opencode");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("package.json"),
+        r#"{"name":"agent-lsp-opencode"}"#,
+    )
+    .unwrap();
+    let bare = home.path().join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let linked = home.path().join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(plugin.join("package.json"), linked.join("package.json")).unwrap();
+    let twin = home.path().join("other/opencode");
+    fs::create_dir_all(&twin).unwrap();
+    fs::write(twin.join("package.json"), r#"{"name":"twin"}"#).unwrap();
+    let base = document(home.path());
+    let opencode = |extra: &str| {
+        format!(
+            "{base}\n[harnesses.opencode]\nbinary='/bin/true'\nhome='{}'\n{extra}\n",
+            home.path().join("opencode").display()
+        )
+    };
+    let accepted = ProviderConfig::parse(
+        &opencode(&format!(
+            "plugins=['{}']\nplugin_options={{opencode={{socket='/srv/lsp.sock',retries=[1,2]}}}}",
+            plugin.display()
+        )),
+        home.path(),
+    )
+    .unwrap();
+    let harness = &accepted.harnesses[&HarnessId::OpenCode];
+    assert_eq!(harness.plugins, std::slice::from_ref(&plugin));
+    assert_eq!(
+        harness.plugin_options["opencode"]["socket"].as_str(),
+        Some("/srv/lsp.sock")
+    );
+    ProviderConfig::parse(
+        &opencode(&format!("plugins=['{}']", plugin.display())),
+        home.path(),
+    )
+    .unwrap();
+    for (extra, reason) in [
+        (format!("plugins=['{}']", bare.display()), "package.json"),
+        (format!("plugins=['{}']", linked.display()), "package.json"),
+        (
+            format!("plugins=['{}','{}']", plugin.display(), twin.display()),
+            "unique",
+        ),
+        (
+            format!(
+                "plugins=['{}']\nplugin_options={{other={{a=1}}}}",
+                plugin.display()
+            ),
+            "exactly one plugin",
+        ),
+        (
+            format!(
+                "plugins=['{}']\nplugin_options={{opencode={{at=1979-05-27T07:32:00Z}}}}",
+                plugin.display()
+            ),
+            "invalid plugin options",
+        ),
+        (
+            format!(
+                "plugins=['{}']\nplugin_options={{opencode=[1]}}",
+                plugin.display()
+            ),
+            "",
+        ),
+    ] {
+        let error = ProviderConfig::parse(&opencode(&extra), home.path()).unwrap_err();
+        assert!(error.to_string().contains(reason), "{extra}: {error}");
+    }
+    // Options stay OpenCode-only even when the plugin directory is valid.
+    let codex_options = base.replacen(
+        "[harnesses.codex]",
+        "[harnesses.codex]\nplugin_options={opencode={socket='/srv/lsp.sock'}}",
+        1,
+    );
+    assert_ne!(codex_options, base);
+    let error = ProviderConfig::parse(&codex_options, home.path()).unwrap_err();
+    assert!(
+        error.to_string().contains("requires the opencode"),
+        "{error}"
+    );
+}
+
 /// Replaces the Claude gateway connection of the shared fixture.
 fn with_glm_connection(home: &Path, connection: &str) -> String {
     document(home).replace(

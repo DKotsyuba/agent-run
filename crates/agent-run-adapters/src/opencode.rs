@@ -65,15 +65,15 @@ pub(super) fn bridge_projection<'a>(
 }
 
 /// Rejects unqualified native features instead of silently weakening a role.
+/// Declared plugins are admitted; their sealed copies are projected by [`render`].
 pub fn validate(runtime: &Runtime, profile: &Profile) -> Result<()> {
     if !runtime.hooks.is_empty()
-        || !runtime.plugins.is_empty()
         || !runtime.native_settings.is_empty()
         || !runtime.workspace_roots.is_empty()
         || runtime.workspace_network
     {
         return Err(invalid(
-            "OpenCode hooks, plugins, workspace roots and native tuning are not supported",
+            "OpenCode hooks, workspace roots and native tuning are not supported",
         ));
     }
     let prefixes: BTreeSet<_> = profile
@@ -249,8 +249,10 @@ pub fn permissions(profile: &Profile, home: &Path, workdir: &Path) -> Result<Val
 /// Renders only frozen skills, native permissions and selected local MCPs.
 /// `home` stores sealed assets and `workdir` grants editor access; no I/O or
 /// credential lookup occurs. Missing servers/unsupported role features refuse.
-/// `explicit_finish` permits only the configured first-party lifecycle projection;
-/// one-shot and IPC-isolated roles retain an empty plugin list. Eligible local
+/// `explicit_finish` gates only the configured first-party lifecycle projection;
+/// one-shot and IPC-isolated roles do not receive it. Operator-declared plugins
+/// follow it in declaration order as their sealed copies below `home` (see
+/// [`crate::plugins::opencode_relative`]), with their configured options. Eligible local
 /// MCPs retain their backend behind the first-party per-call metadata transport;
 /// the private worker MCP keeps its direct route and reads its capability from
 /// the per-attempt context file named by
@@ -306,7 +308,7 @@ pub fn render(
             json!({"type":"local","command":command,"codemode":false}),
         );
     }
-    let plugins: Vec<Value> = projection
+    let mut plugins: Vec<Value> = projection
         .map(|(_, channel, directory)| {
             json!({
                 "package":home.join("bridge-opencode/plugin"),
@@ -315,6 +317,17 @@ pub fn render(
         })
         .into_iter()
         .collect();
+    for source in &runtime.plugins {
+        let base = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("invalid plugin directory"))?;
+        let package = home.join(crate::plugins::opencode_relative(base));
+        plugins.push(match runtime.plugin_options.get(base) {
+            Some(options) => json!({"package":package,"options":options}),
+            None => json!(package),
+        });
+    }
     Ok(json!({
         "agents":{AGENT:{"system":profile.body,"mode":"primary","permissions":permissions},"title":{"disabled":true},"summary":{"disabled":true}},
         "permissions":[{"action":"*","resource":"*","effect":"deny"}],
@@ -832,9 +845,9 @@ mod tests {
     }
 
     /// Only explicit, nonisolated launches project the separately configured
-    /// lifecycle component; arbitrary plugins remain rejected in the same setup.
+    /// lifecycle component; declared plugins follow it as sealed home copies.
     #[test]
-    fn bridge_projection_keeps_arbitrary_and_restricted_plugins_denied() {
+    fn bridge_projection_precedes_declared_plugins_and_skips_restricted_roles() {
         use agent_run_domain::domain::Constraint;
         let request=serde_json::from_value(json!({"runtime":"opencode","model":"free","profile":"review","task":"canary","workdir":"/workspace"})).unwrap();
         let mut profile=agent_run_config::profiles::parse("+++\nrevision='one'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview only.",&request).unwrap();
@@ -938,19 +951,37 @@ mod tests {
             );
         }
         profile.required_constraints.clear();
-        runtime.plugins.push("/unrelated".into());
-        assert!(
-            render(
-                &config,
-                &runtime,
-                &profile,
-                Path::new("/native"),
-                Path::new("/workspace"),
-                true
-            )
-            .is_err()
+        runtime.plugins.push("/source/agent-lsp".into());
+        runtime.plugins.push("/source/plain".into());
+        runtime.plugin_options.insert(
+            "agent-lsp".into(),
+            toml::from_str("socket = '/run/lsp.sock'").unwrap(),
         );
+        let declared = render(
+            &config,
+            &runtime,
+            &profile,
+            Path::new("/native"),
+            Path::new("/workspace"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            declared["plugins"][0]["package"],
+            "/native/bridge-opencode/plugin"
+        );
+        assert_eq!(
+            declared["plugins"][1],
+            json!({"package":"/native/opencode-plugins/agent-lsp","options":{"socket":"/run/lsp.sock"}})
+        );
+        assert_eq!(declared["plugins"][2], "/native/opencode-plugins/plain");
+        runtime.hooks.push(
+            serde_json::from_value(json!({"event":"PreToolUse","command":["/bin/true"]})).unwrap(),
+        );
+        assert!(validate(&runtime, &profile).is_err());
+        runtime.hooks.clear();
         runtime.plugins.clear();
+        runtime.plugin_options.clear();
         runtime.environment = None;
         assert!(
             render(

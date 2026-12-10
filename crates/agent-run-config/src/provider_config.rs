@@ -400,6 +400,10 @@ pub struct HarnessConfig {
     /// Explicit plugin asset allowlists.
     #[serde(default)]
     pub plugin_snapshot_assets: BTreeMap<String, Vec<String>>,
+    /// OpenCode plugin options keyed by plugin directory basename; omitted
+    /// serialization preserves earlier snapshot digests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_options: BTreeMap<String, toml::Table>,
     /// Operator-authorized Codex workspace roots.
     #[serde(default)]
     pub workspace_roots: Vec<PathBuf>,
@@ -1303,6 +1307,11 @@ impl ProviderConfig {
                     return Err(invalid("invalid harness plugin assets"));
                 }
             }
+            config::validate_plugin_options(
+                *id == HarnessId::OpenCode,
+                &harness.plugins,
+                &harness.plugin_options,
+            )?;
             if let Some(roots) = &mut harness.rust {
                 roots.rustup_home = fs::expand(&roots.rustup_home)?;
                 roots.cargo_bin = fs::expand(&roots.cargo_bin)?;
