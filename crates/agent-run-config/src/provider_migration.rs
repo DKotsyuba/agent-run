@@ -248,6 +248,7 @@ pub fn plan_v1(
         let settings = ProviderSettings {
             opencode_provider: None,
             worker_instructions_file: None,
+            worker_instructions: Vec::new(),
             harness: mapped.harness,
             connection: mapped.connection.clone(),
             auth_family: mapped.auth_family.clone(),

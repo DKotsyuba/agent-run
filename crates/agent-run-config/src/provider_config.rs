@@ -418,6 +418,43 @@ pub struct HarnessConfig {
     pub rust: Option<RustRoots>,
 }
 
+/// One provider-level worker instruction source with an optional model filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerInstructions {
+    /// Absolute Markdown source, validated like `worker_instructions_file`.
+    pub file: PathBuf,
+    /// Model ids of the same provider receiving this file; absent means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
+}
+
+impl WorkerInstructions {
+    /// Whether this entry applies to `model`.
+    pub fn applies_to(&self, model: &str) -> bool {
+        self.models
+            .as_ref()
+            .is_none_or(|models| models.iter().any(|id| id == model))
+    }
+}
+
+impl ProviderSettings {
+    /// Instruction sources for `model` in delivery order: the plain
+    /// `worker_instructions_file`, then each matching `worker_instructions` entry.
+    pub fn worker_instruction_files(&self, model: &str) -> Vec<&Path> {
+        self.worker_instructions_file
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(
+                self.worker_instructions
+                    .iter()
+                    .filter(|entry| entry.applies_to(model))
+                    .map(|entry| entry.file.as_path()),
+            )
+            .collect()
+    }
+}
+
 /// TOML-owned provider metadata; account identities are resolved separately.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -432,6 +469,10 @@ pub struct ProviderSettings {
     /// Absolute Markdown source for system instructions on Claude Code or OpenCode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_instructions_file: Option<PathBuf>,
+    /// Further Markdown sources, each optionally limited to listed models;
+    /// matching entries follow `worker_instructions_file` in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_instructions: Vec<WorkerInstructions>,
     /// Protocol credential family, matched against harness and accounts.
     pub auth_family: AuthFamily,
     /// Explicit model offerings and native model aliases.
@@ -1318,8 +1359,27 @@ impl ProviderConfig {
             }
         }
         for (id, provider) in &self.providers {
-            if let Some(path) = &provider.worker_instructions_file {
-                if !path.is_absolute() || !path.is_file() {
+            for entry in &provider.worker_instructions {
+                if entry.models.as_ref().is_some_and(|models| {
+                    models.is_empty()
+                        || models.iter().any(|model| {
+                            !provider.models.iter().any(|offered| offered.id == *model)
+                        })
+                }) {
+                    return Err(invalid(
+                        "worker_instructions models must name models of the same provider",
+                    ));
+                }
+            }
+            if provider.worker_instructions_file.is_some()
+                || !provider.worker_instructions.is_empty()
+            {
+                if provider
+                    .worker_instructions_file
+                    .iter()
+                    .chain(provider.worker_instructions.iter().map(|entry| &entry.file))
+                    .any(|path| !path.is_absolute() || !path.is_file())
+                {
                     return Err(invalid(
                         "worker_instructions_file must be an absolute path to an existing regular file",
                     ));

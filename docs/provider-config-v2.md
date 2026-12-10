@@ -185,6 +185,28 @@ Run seals the captured bytes and their SHA-256 with the launch assets, so
 resumes use the original text. Omitting the field preserves the original
 system prompt.
 
+To give one model its own rules without affecting the provider's other models,
+add `[[providers.<id>.worker_instructions]]` entries:
+
+```toml
+[[providers.opencode-go.worker_instructions]]
+file = "/etc/agent-run/muse-contributor-rules.md"
+models = ["muse-spark-1.3-contributor"]
+
+[[providers.opencode-go.worker_instructions]]
+file = "/etc/agent-run/opencode-go-shared-rules.md"
+```
+
+Each entry names a `file` with the same rules as `worker_instructions_file`
+and an optional `models` filter. Without `models`, the entry applies to every
+model. `models` must list at least one model ID from the same provider;
+another value refuses the configuration when it loads. A worker receives
+`worker_instructions_file` first and then each matching entry in declaration
+order, separated by blank lines. The joined text can be at most 64 KiB. Run
+seals it as one asset, as for a single file, so resumes keep the original
+rules after the sources change. Configurations without entries keep their
+existing snapshot digests.
+
 `native` preserves the harness's existing login and endpoint. It has no
 custom URL or implicit API-key conversion. `custom` requires an explicit
 HTTPS endpoint and protocol. Codex accepts `responses`, Claude Code accepts

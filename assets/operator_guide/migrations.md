@@ -144,3 +144,9 @@ Matching config alone is insufficient: any later database write (agent, event,
 account or quota sample) refuses rollback without changing config, database or
 journal. Rerun an interrupted rollback to finish its journal. It returns the
 release to reinstall, never switches the installed pointer or alters the snapshot.
+
+Retention keeps the two newest applied snapshots in `<home>/migrations`. The
+pass at broker startup and hourly removes older ones and their `.applied.json`
+records, plus any applied snapshot older than 14 days. It never removes a
+snapshot without an applied record, or any snapshot while
+`migrations/in-progress.json` exists. Copy one elsewhere to keep it longer.

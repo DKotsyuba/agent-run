@@ -74,6 +74,15 @@ balance, and without usable Quota data each new task tries the first eligible
 binding again. An unproven input, unfinished tool or unconfirmed cleanup stops the
 handoff. See `docs/provider-config-v2.md` for the complete example.
 
+A Claude Code or OpenCode provider can append operator rules to the worker
+system prompt. `worker_instructions_file = "/absolute/rules.md"` applies to
+every model of the provider. Each `[[providers.<id>.worker_instructions]]`
+entry adds another `file`, limited to the provider's listed `models` when that
+optional filter is present. Matching files follow the plain file in
+declaration order. Every file must be readable, absolute and at most 16 KiB.
+A filter naming an unknown model refuses the configuration. Run seals the
+joined text with the launch, so resumes keep the original rules.
+
 Agent Quota owns collection and quota calculations. Configure its service
 separately, then set `capacity.quota.socket` to its absolute Unix socket path.
 An optional `capacity.quota.expected_service_uid` specifies the trusted service

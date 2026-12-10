@@ -374,6 +374,80 @@ fn readonly_migration_snapshot_resumes_and_pending_blocks() {
     assert!(!migrations.join(format!("{name}.applied.json")).exists());
 }
 
+/// Creates one owner-read-only `v2-state-upgrade` snapshot `seconds` old
+/// relative to `NOW`, with its applied marker when `applied`.
+fn recent_snapshot(migrations: &std::path::Path, age: u64, hex: char, applied: bool) -> String {
+    let name = format!(
+        "{}-{}-v2-state-upgrade",
+        NOW as u64 - age,
+        hex.to_string().repeat(32)
+    );
+    let snapshot = migrations.join(&name);
+    fs::private_dir(&snapshot).unwrap();
+    std::fs::write(snapshot.join("state.db"), "fixture").unwrap();
+    std::fs::write(snapshot.join("COMPLETE"), "ok").unwrap();
+    std::fs::set_permissions(
+        snapshot.join("COMPLETE"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if applied {
+        std::fs::write(migrations.join(format!("{name}.applied.json")), "{}").unwrap();
+    }
+    name
+}
+
+/// Only the newest applied snapshots survive inside the age window: a third
+/// applied one is removed with its marker, while an unapplied snapshot, even
+/// an older one, and every snapshot during an unfinished migration, recovery
+/// or rollback journal stay.
+#[test]
+fn migration_snapshots_keep_only_the_newest_applied() {
+    let home = common::Home::new();
+    let mut store = home.store();
+    let migrations = home.path.join("migrations");
+    fs::private_dir(&migrations).unwrap();
+    assert_eq!(agent_run_core::housekeeping::MIGRATION_SNAPSHOTS_KEPT, 2);
+    let unapplied = recent_snapshot(&migrations, 4_000, 'e', false);
+    let oldest = recent_snapshot(&migrations, 3_000, 'a', true);
+    let middle = recent_snapshot(&migrations, 2_000, 'b', true);
+    let newest = recent_snapshot(&migrations, 1_000, 'c', true);
+    // A journal naming the oldest snapshot blocks every removal.
+    std::fs::write(
+        migrations.join("in-progress.json"),
+        format!(r#"{{"snapshot":{:?}}}"#, migrations.join(&oldest)),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        sweep(&home.path, NOW, &mut store).unwrap();
+    }
+    for name in [&unapplied, &oldest, &middle, &newest] {
+        assert!(
+            migrations.join(name).exists(),
+            "{name} kept under a journal"
+        );
+    }
+    std::fs::remove_file(migrations.join("in-progress.json")).unwrap();
+    for _ in 0..6 {
+        sweep(&home.path, NOW, &mut store).unwrap();
+    }
+    assert!(!migrations.join(&oldest).exists());
+    assert!(!migrations.join(format!("{oldest}.applied.json")).exists());
+    for name in [&middle, &newest] {
+        assert!(migrations.join(name).join("COMPLETE").exists(), "{name}");
+        assert!(migrations.join(format!("{name}.applied.json")).exists());
+    }
+    assert!(migrations.join(&unapplied).join("COMPLETE").exists());
+    for name in [&unapplied, &middle, &newest] {
+        std::fs::set_permissions(
+            migrations.join(name),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+}
+
 /// A retained special entry on an earlier page keeps COMPLETE until the entire tree is clear.
 #[test]
 fn migration_complete_survives_paginated_special_entry() {

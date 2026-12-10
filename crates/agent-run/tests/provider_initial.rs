@@ -416,6 +416,8 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
         let mut input = request(&home);
         input.task = "fixture:restart-worker".into();
         input.explicit_finish = true;
+        // Bound only after admission (below), as a host hook binds a worker.
+        input.orchestrator = None;
         input.request_id = Some(format!("restart-worker-{index}"));
         let admitted = socket::client(&home, "start", serde_json::to_value(input).unwrap())
             .await
@@ -444,6 +446,19 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
     })
     .await
     .unwrap();
+    // Bind each worker after its admission, as a host hook does: the frozen
+    // request carries no orchestrator, so only the binding names the chat.
+    let mut store = agent_run_store::fixture::open(&home).unwrap();
+    let chat = agent_run_domain::domain::OrchestratorRef {
+        transport: "claude_uds".into(),
+        external_session_id: "restart-original-chat".into(),
+        external_turn_id: None,
+    };
+    for id in &ids {
+        store.bind_orchestrator(id, &chat, 1.0).unwrap();
+    }
+    let chat_session = store.get(&ids[0]).unwrap().orchestrator_session_id.unwrap();
+    drop(store);
     let started = socket::client(
         &home,
         "_service_restart_begin",
@@ -587,6 +602,7 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
     .await
     .unwrap();
     let store = agent_run_store::fixture::open(&home).unwrap();
+    let mut resumed = Vec::new();
     for id in &ids {
         if busy_batch {
             assert!(home.join(format!("restart-stale-{id}.spent")).is_file());
@@ -601,7 +617,7 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM agents WHERE parent_agent_id=?1), \
              (SELECT COUNT(*) FROM events WHERE agent_id=?2 AND kind='native_resume_accepted')",
-                rusqlite::params![id.as_str(), child.unwrap()],
+                rusqlite::params![id.as_str(), child.as_deref().unwrap()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
@@ -610,8 +626,46 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
             accepted, 1,
             "a started result requires native resume confirmation"
         );
+        resumed.push(child.unwrap().parse::<AgentId>().unwrap());
     }
     drop(store);
+    // The continuation keeps the original chat binding, and its completion is
+    // queued to that chat rather than held for a binding that never comes.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let store = agent_run_store::fixture::open(&home).unwrap();
+            let mut done = true;
+            for child in &resumed {
+                let row = store.get(child).unwrap();
+                assert_eq!(
+                    row.orchestrator_session_id.as_deref(),
+                    Some(chat_session.as_str()),
+                    "restart continuation lost its binding"
+                );
+                let status = store.delivery_status(child).unwrap();
+                done &= row.status == Status::Succeeded && status["state"] != "not_created";
+            }
+            if done {
+                for child in &resumed {
+                    let (session, state): (String, String) = store
+                        .conn
+                        .query_row(
+                            "SELECT orchestrator_session_id,state FROM deliveries WHERE agent_id=?",
+                            [child.as_str()],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(session, chat_session);
+                    assert_ne!(state, "waiting_binding");
+                }
+                break;
+            }
+            drop(store);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     let pid = broker.id().unwrap();
     // SAFETY: the PID belongs to this test's current disposable broker.
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);

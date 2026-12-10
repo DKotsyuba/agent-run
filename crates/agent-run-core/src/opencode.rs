@@ -828,7 +828,7 @@ async fn run_native(
             tokio::time::Instant::now() + Duration::from_secs(30),
         ))
         .await?;
-    let permissions = opencode::permissions(&plan.profile, _home, &record.request.workdir)?;
+    let permissions = opencode::permissions(&plan.profile, _home)?;
     process
         .observing(verify_tools(
             &client,

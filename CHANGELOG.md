@@ -4,6 +4,18 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.5
+
+### Fixed
+
+- OpenCode workers with a writing role can edit their workdir again. OpenCode 2.3.0 names an edited file inside the session (or detected project) directory by its path relative to the session directory, so the absolute `<workdir>/**` allow rule Run rendered never matched, and every edit failed with `Permission denied: edit`. Run now allows `edit` for every relative resource and denies absolute paths, `..` and `../*`. Edits inside the workdir succeed. Edits to an enclosing project directory, absolute paths (including granted read roots and skills) and secret files stay refused. A resume of an OpenCode session created by 0.39.4 or earlier with a writing role refuses because its frozen grants differ; start a new run instead.
+- After a graceful `agent-run restart`, a resumed agent keeps the orchestrator binding of the agent it continues. A parent bound after its own admission (as host hooks bind workers) had no orchestrator in its frozen request, so its restart continuation started `not bound` and its completion never reached the original chat. The continuation now inherits the captured binding in its admission transaction, and its completion notice is queued to that chat.
+- Offline state-migration snapshots under `<home>/migrations` (about 718 MiB each) no longer accumulate. The filesystem retention pass, which runs at broker startup and every hour, now keeps the two newest applied snapshots and removes older ones with their `.applied.json` records. It still also removes applied snapshots older than 14 days. A snapshot without an applied record is never removed, and nothing is removed while `migrations/in-progress.json` names an unfinished migration, recovery or rollback. Removal uses the existing checks: owner and `COMPLETE` verification, no link following, no mount crossing, and owner write restored only on the directory already judged removable.
+
+### Added
+
+- `[[providers.<id>.worker_instructions]]` entries with `file` and an optional `models` filter add further worker rule files on Claude Code and OpenCode providers, for example rules for one model only. Matching entries follow `worker_instructions_file` in declaration order and use the same validation, launch-time read and seal, so resumes keep the original text. A filter naming a model outside the provider refuses the configuration. Without entries, configuration snapshots are unchanged.
+
 ## 0.39.4
 
 ### Added

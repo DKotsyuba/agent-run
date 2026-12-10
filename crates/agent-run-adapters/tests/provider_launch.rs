@@ -1239,6 +1239,93 @@ fn claude_worker_instructions_file_is_frozen_at_launch() {
     );
 }
 
+/// Model-filtered `worker_instructions` entries follow the plain provider file
+/// in declaration order; two models of one provider receive different files,
+/// a non-matching entry is skipped, and resumes keep the sealed text after
+/// every source is removed.
+#[test]
+fn filtered_worker_instructions_follow_the_provider_file_per_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = config(root, &fake_engine(root));
+    let provider: ProviderId = "glm-any".parse().unwrap();
+    let account = "acct-glm".parse().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = root.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let settings = config.providers.get_mut(&provider).unwrap();
+    let mut second = settings.models[0].clone();
+    second.id = "glm-air".into();
+    settings.models.push(second);
+    settings.worker_instructions_file = Some(file("base.md", "Base rules."));
+    settings.worker_instructions = serde_json::from_value(serde_json::json!([
+        {"file": file("glm.md", "GLM rules."), "models": ["glm"]},
+        {"file": file("air.md", "Air rules."), "models": ["glm-air"]},
+        {"file": file("all.md", "Shared rules.")},
+    ]))
+    .unwrap();
+    let catalog = catalog(&config);
+    let role = role(root, false);
+    let expected = [
+        ("glm", "Base rules.\n\nGLM rules.\n\nShared rules."),
+        ("glm-air", "Base rules.\n\nAir rules.\n\nShared rules."),
+    ];
+    let mut sealed = Vec::new();
+    for (model, text) in expected {
+        let home = root.join(format!("home-{model}"));
+        let (_, digest) = materialize_selected(
+            &config, &catalog, &provider, model, &account, &role, root, &home, root,
+        )
+        .unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join("provider-launch.json")).unwrap()).unwrap();
+        assert_eq!(
+            metadata["worker_instructions_sha256"],
+            agent_run_platform::fs::sha256(text.as_bytes()),
+            "{model}"
+        );
+        sealed.push((model, text, home, digest));
+    }
+    for name in ["base.md", "glm.md", "air.md", "all.md"] {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    for (model, text, home, digest) in sealed {
+        for session in [None, Some("resume-id")] {
+            let authority = make_authority(
+                &catalog,
+                &provider,
+                model,
+                &role,
+                root,
+                digest.clone(),
+                "acct-glm",
+            );
+            let planned = plan_selected(
+                &config,
+                &catalog,
+                &authority,
+                &account,
+                &home,
+                root,
+                &BTreeMap::from([("HOME".into(), root.display().to_string())]),
+                &FakeReader,
+                "task",
+                session,
+            )
+            .unwrap();
+            assert!(
+                planned.launch.args.windows(2).any(|args| {
+                    args[0] == "--append-system-prompt"
+                        && args[1] == format!("{}\n\n{text}", role.prompt)
+                }),
+                "{model} {session:?}"
+            );
+        }
+    }
+}
+
 /// Arbitrary custom providers use configured models and gateways; drift in
 /// authority, account scope, or sealed files fails before native execution.
 #[test]

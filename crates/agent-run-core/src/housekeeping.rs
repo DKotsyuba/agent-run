@@ -1140,10 +1140,19 @@ fn standalone_backups(
     }
 }
 
+/// Applied migration snapshots kept regardless of age; older applied ones are
+/// removed by the next retention pass (the first runs at broker startup).
+pub const MIGRATION_SNAPSHOTS_KEPT: usize = 2;
+
 /// Expires completed migration snapshots and their applied markers.
 ///
 /// Eligibility requires the sibling `<snapshot>.applied.json` marker; while
-/// `migrations/in-progress.json` exists nothing in the category is touched.
+/// `migrations/in-progress.json` exists nothing in the category is touched, so
+/// neither an unapplied snapshot nor one an unfinished migration, recovery or
+/// rollback references is ever eligible. An applied snapshot expires after
+/// [`STORAGE_SECONDS`] or once [`MIGRATION_SNAPSHOTS_KEPT`] newer applied
+/// snapshots exist. A bounded listing can only see fewer newer snapshots than
+/// exist, so it never removes one of the newest.
 /// A snapshot directory must carry `COMPLETE`, or be empty after a prior
 /// COMPLETE-last partial drain. Snapshots are
 /// owner-read-only (`0500`/`0400`); write permission is restored only on the
@@ -1169,7 +1178,18 @@ fn migration_snapshots(
     let Some(names) = pass.list(&migrations, "migrations") else {
         return;
     };
-    for name in names {
+    let mut applied: Vec<(f64, &str)> = names
+        .iter()
+        .filter_map(|name| name.to_str()?.strip_suffix(".applied.json"))
+        .filter_map(|marker| Some((migration_created(marker)?, marker)))
+        .collect();
+    applied.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+    let newest: BTreeSet<&str> = applied
+        .iter()
+        .take(MIGRATION_SNAPSHOTS_KEPT)
+        .map(|(_, marker)| *marker)
+        .collect();
+    for name in &names {
         let Some(name) = name.to_str() else { continue };
         let Some(marker) = name.strip_suffix(".applied.json") else {
             continue;
@@ -1180,7 +1200,7 @@ fn migration_snapshots(
         let Some(created) = migration_created(marker) else {
             continue;
         };
-        if !older_than(created, now, STORAGE_SECONDS) {
+        if !older_than(created, now, STORAGE_SECONDS) && newest.contains(marker) {
             continue;
         }
         if proof.retains("", &home.join("migrations").join(marker))
