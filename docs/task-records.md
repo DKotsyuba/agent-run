@@ -1,23 +1,21 @@
 # Task records v1: the contract between Run, Stats and Hub
 
-Status: normative contract for OWNER-FIXES items 5–6 (steps 5.1–5.6; 5.8 is
-dropped). Contract version 1, dated 2026-12-03.
+Status: normative contract, version 1.
 
-| Role | Product | Steps |
-| --- | --- | --- |
-| Producer: computes one record per terminal execution and pushes it | Agent Run | 5.1–5.3 |
-| Store and aggregator: validates, keeps, folds and serves records | Agent Stats | 5.4–5.5 |
-| Reader: renders task statistics | Agent Hub | 5.6 |
+| Role | Product |
+| --- | --- |
+| Producer: computes one record per terminal execution and pushes it | Agent Run |
+| Store and aggregator: validates, keeps, folds and serves records | Agent Stats |
+| Reader: renders task statistics | Agent Hub |
 
 The machine-readable record schema is
 [`schemas/task-record.v1.json`](../schemas/task-record.v1.json). This text
 states the intent and the schema enforces the shape. If they disagree, fix both
 in the same change.
 
-**[FIXTURE]** marks a fact that must be confirmed from a recorded fixture of
-the live harness before 5.2 merges. The default stated next to the marker
-applies until then. All markers are listed again in
-[§15](#15-open-confirmations).
+**[FIXTURE]** marks a fact that depends on the live harness. The default
+stated next to the marker applies unless a recorded harness fixture shows
+otherwise.
 
 ## 1. Invariants
 
@@ -112,7 +110,7 @@ Example record:
 
 ```json
 {
-  "record_version": 1, "agent_id": "ag-20261203-105322-cdd7329fb6", "sequence": 2,
+  "record_version": 1, "agent_id": "ag-20261203-000000-aaaaaaaaaa", "sequence": 2,
   "revision": 3, "metrics_version": 1, "producer": "agent-run/0.38.0",
   "harness": "claude-code", "provider": "zai", "model": "glm-5.4", "effort": "low",
   "profile": "glm-5.4-low", "tier": "C", "account": "zai-main", "quota_keys": ["zai-main::coding"],
@@ -522,7 +520,7 @@ is resolved by aligning both with this section.
 **`rate`** (new)
 
 ```json
-{"agent_id": "ag-20261203-105322-cdd7329fb6", "verdict": "reject", "reason": "wrong_solution", "note": "≤200 chars", "sequence": 2}
+{"agent_id": "ag-20261203-000000-aaaaaaaaaa", "verdict": "reject", "reason": "wrong_solution", "note": "≤200 chars", "sequence": 2}
 ```
 
 | Argument | Meaning |
@@ -596,7 +594,7 @@ At most one line is added to the orchestrator session's UserPromptSubmit
 context. The context keeps its changed-only rule.
 
 ```text
-Unrated: ag-20261203-105322-cdd7329fb6 (glm-5.4, C), ag-20261203-111502-0a1b2c3d4e (claude-sonnet-5-5, -) — agent-run rate <id> accept|reject
+Unrated: ag-20261203-000000-aaaaaaaaaa (glm-5.4, C), ag-20261203-000001-bbbbbbbbbb (claude-sonnet-5-5, -) — agent-run rate <id> accept|reject
 ```
 
 - An entry is `<agent_id> (<model>, <tier letter or ->)`. Entries are joined
@@ -1109,44 +1107,3 @@ clients ignore them, and Hub already ignores unknown response fields.
 **Release order.** Stats with tasks first (idle until Run exports), then Run
 with `export = false`, then enable export, then Hub. Hub 5.6 starts from
 fixtures shaped like §12.
-
-**Steps and checks.**
-
-| Step | Must show |
-| --- | --- |
-| 5.1 | Run parity for the new fields on CLI, MCP and socket; the replay hash is unchanged for requests without `reason` or `replaces`; `turn_ref` on Claude fixtures, including the batched lines 20–26; all [FIXTURE] items resolved |
-| 5.2 | Records validate against the schema; all §4 cross-field rules hold; the parity check of §7.4; null availability per §7.4; a fixture for each harness |
-| 5.3 | Exporter result handling and backoff; resend after `write_timeout` returns `unchanged`; backfill; reminder selection, cap and once-only rule |
-| 5.4 | Every `record_task` result and error code; idempotency under replay and reordering; fold-and-delete atomicity and no double count across the 30-day edge; derived ratings never overwrite `explicit`; `prices.toml` validation and lookup precedence |
-| 5.5 | Cycle finalization, the well-covered filter, driver choice, leave-one-out validation, `upper_bound` |
-| 5.6 | Rendering of nulls, `percentile_method`, `implicit_ok` shown apart from accepted, `quota_pct` labeled as an estimate |
-
-## 15. Open confirmations
-
-| # | Item | Owner | Default until confirmed |
-| --- | --- | --- | --- |
-| F1 | OpenCode tool names and input fields (§6.2), read `offset` base, default read length | 5.2 | the table as written |
-| F2 | OpenCode `turn_ref`: message id versus step granularity (§8.4) | 5.1 | message id |
-| F3 | Codex per-response id for `turn_ref` | 5.1 | none: turn metrics and `model_calls` are null |
-| F4 | Codex journaled `command` string form (§6.3 step 1) | 5.2 | the unwrap rule handles both |
-| F5 | Codex `inputTokens` includes cached tokens; `outputTokens` includes reasoning (§4.1) | 5.2 | yes, the OpenAI convention |
-| F6 | Codex and OpenCode worker-protocol tool names (§6.1) | 5.2 | `agent_run_worker/*`, `agent_run_worker_*` |
-| F7 | Whether Claude subagent inner calls are journaled (§6.1) | 5.1 | counted |
-| F8 | Codex output polling (`write_stdin`) is visible (§6.2) | 5.2 | shell polls only |
-| F9 | Run journal content cap ≥ 20,000 bytes (§7.3) | 5.2 | `content_complete = 0` also counts as huge |
-| F10 | Live failure-kind catalog versus the model-attributable list, and the `partial` → `status` mapping (§3, §4) | 5.2 | the list as written |
-| F11 | Whether Claude `num_turns` equals the count of distinct `message.id` | 5.2 | both are reported |
-| F12 | Quota key and account label match; source of `owner_reserve` (§13.2) | 5.5 | key equality is assumed |
-
-## 16. Owner decisions applied (2026-12-03)
-
-1. Stats stores the Run account label: the record's `account` and
-   `quota_keys`.
-2. Retention: task records and ratings are kept in full for 30 days, then
-   folded into daily aggregates kept 400 days (§13.1). Aggregates use step
-   1a's histogram.
-3. A resume without a reason is `unknown` and is never a failure (§3, §9).
-4. `implicit_ok` is reported separately and is not counted as accepted (§9,
-   §12.1).
-5. There is no diff-to-main signal; 5.8 is dropped.
-6. There is no GLM enforcement hook in this contract.
