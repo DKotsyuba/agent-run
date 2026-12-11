@@ -1103,6 +1103,12 @@ impl Store<'_> {
             if changed != 1 {
                 return Err(Error::Conflict);
             }
+            crate::service_restart::inherit_restart_binding(
+                &tx,
+                restart,
+                resume.expect("checked").parent,
+                &admission.agent_id,
+            )?;
         }
         Store::advance_quota_capacity_revision(&tx)?;
         check_quota_decision(candidates)?;

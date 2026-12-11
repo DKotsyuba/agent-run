@@ -39,6 +39,7 @@ fn runtime() -> Runtime {
         workspace_roots: Vec::new(),
         workspace_network: false,
         native_settings: BTreeMap::new(),
+        plugin_options: BTreeMap::new(),
     }
 }
 

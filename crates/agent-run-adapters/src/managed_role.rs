@@ -241,7 +241,10 @@ pub fn select(
         .harnesses
         .get(&harness)
         .ok_or_else(|| invalid("managed harness unavailable"))?;
-    if !runtime.plugins.is_empty() || !runtime.plugin_snapshot_assets.is_empty() {
+    if !runtime.plugins.is_empty()
+        || !runtime.plugin_snapshot_assets.is_empty()
+        || !runtime.plugin_options.is_empty()
+    {
         return Err(invalid("managed role assets are unqualified"));
     }
     let hook = bridge_hook(&runtime.hooks, &settings.pool_server)?;

@@ -1102,14 +1102,8 @@ fn materialize_with_provider(
             )? {
                 seal_opencode_bridge(&mut p, component)?;
             }
-            let mut native = super::opencode::render(
-                config,
-                runtime,
-                profile,
-                home,
-                &request.workdir,
-                request.explicit_finish,
-            )?;
+            let mut native =
+                super::opencode::render(config, runtime, profile, home, request.explicit_finish)?;
             if let Some(assets) = &provider {
                 super::opencode::render_provider(&mut native, assets.definition)?;
             }

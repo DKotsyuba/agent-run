@@ -733,6 +733,8 @@ fn worker_binary_discovery_protocol_errors_and_eof() {
                     Err(error) => panic!("fixture broker accept: {error}"),
                 }
             };
+            // macOS accepted sockets inherit the listener's O_NONBLOCK.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -1526,6 +1528,8 @@ fn pool_chat_worker_relay_preserves_schema_content_and_authenticated_identity() 
                     }
                     Err(error) => panic!("{error}"),
                 };
+                // macOS accepted sockets inherit the listener's O_NONBLOCK.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();

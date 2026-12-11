@@ -3604,6 +3604,109 @@ fn restart_resume_uses_the_existing_provider_admission() {
     assert!(!admission(&mut store, Some(restart)).unwrap().created);
 }
 
+/// A restart continuation of a parent bound after its own admission (no
+/// orchestrator in its frozen request) inherits the parent's host session,
+/// whether the binding preceded or followed the restart capture, so its
+/// completion reaches the chat that started the work. Regression for 0.39.4
+/// children that stayed `not bound`.
+#[test]
+fn restart_resume_inherits_the_parent_binding() {
+    for late in [false, true] {
+        restart_resume_binding(late);
+    }
+}
+
+fn restart_resume_binding(late: bool) {
+    use agent_run_domain::domain::OrchestratorRef;
+    use agent_run_store::provider_admission::ProviderResume;
+    let home = home();
+    let mut store = agent_run_store::fixture::open(home.path()).unwrap();
+    let catalog = catalog(&store);
+    let request = provider_request(home.path(), "bound-parent");
+    assert!(request.orchestrator.is_none());
+    let authority = authority(&catalog, home.path());
+    let admitted = store
+        .admit_provider(
+            &request,
+            &request.storage_projection(),
+            &catalog,
+            &authority,
+            &candidates(store.quota_capacity_revision().unwrap(), &[("acct-a", 0)]),
+            &identity(&request, &authority),
+            8,
+            None,
+            None,
+        )
+        .unwrap();
+    let reference = OrchestratorRef {
+        transport: "claude_uds".into(),
+        external_session_id: "original-chat".into(),
+        external_turn_id: None,
+    };
+    if !late {
+        store
+            .bind_orchestrator(&admitted.agent_id, &reference, 1.5)
+            .unwrap();
+    }
+    let restart = store.begin_service_restart("restart-binding", 2.0).unwrap();
+    if late {
+        store
+            .bind_orchestrator(&admitted.agent_id, &reference, 2.5)
+            .unwrap();
+    }
+    let parent_session = store
+        .get(&admitted.agent_id)
+        .unwrap()
+        .orchestrator_session_id
+        .unwrap();
+    store.conn.execute(
+        "UPDATE attempts SET phase='cleanup_complete',cleanup_proof_json='{\"confirmed\":true}',ownership_active=0,finished_at=3 WHERE id=?",
+        [&admitted.attempt_id],
+    ).unwrap();
+    store.conn.execute(
+        "UPDATE agents SET status='succeeded',finished_at=3,runtime_session_id='sess-a' WHERE id=?",
+        [admitted.agent_id.as_str()],
+    ).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE service_restarts SET phase='recovering' WHERE id=?",
+            [restart],
+        )
+        .unwrap();
+    let resume_request = provider_request(home.path(), "restart-binding-child");
+    let child = store
+        .admit_provider_resume(
+            &resume_request,
+            &resume_request.storage_projection(),
+            &catalog,
+            &authority,
+            &candidates(store.quota_capacity_revision().unwrap(), &[("acct-a", 0)]),
+            &identity(&resume_request, &authority),
+            8,
+            None,
+            None,
+            ProviderResume {
+                recover_after_crash: false,
+                parent: &admitted.agent_id,
+                prefer: &"acct-a".parse().unwrap(),
+                preflight_digest: None,
+                restart_id: Some(restart),
+            },
+        )
+        .unwrap();
+    assert!(child.created);
+    let row = store.get(&child.agent_id).unwrap();
+    assert_eq!(
+        row.orchestrator_session_id.as_deref(),
+        Some(parent_session.as_str()),
+        "late binding: {late}"
+    );
+    let status = store.delivery_status(&child.agent_id).unwrap();
+    assert_eq!(status["bound"], true);
+    assert_eq!(status["orchestrator_session_id"], parent_session.as_str());
+}
+
 /// Task records v1: `start.replaces` names a terminal agent once; `resume`
 /// stores its reason; both are part of the replay digest only when present.
 #[test]

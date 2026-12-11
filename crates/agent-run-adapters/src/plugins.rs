@@ -209,12 +209,39 @@ fn manifest(path: &Path) -> Result<(String, String, PathBuf)> {
     }
     Err(invalid("plugin needs a safe name/version manifest"))
 }
+/// Home-relative directory holding the sealed copy of one OpenCode plugin,
+/// keyed by its declared directory basename (unique per OpenCode harness).
+pub fn opencode_relative(base: &str) -> String {
+    format!("opencode-plugins/{base}")
+}
+
+/// Checks that one sealed OpenCode plugin copy carries a usable package
+/// manifest: a regular, bounded `package.json` holding a JSON object with a
+/// nonempty string `name`. Read without following links.
+fn opencode_package(root: &Path) -> Result<()> {
+    let data = fs::Dir::open(root)?
+        .optional(Path::new("package.json"), 64 * 1024)?
+        .ok_or_else(|| invalid("OpenCode plugin must contain a regular package.json"))?;
+    let manifest: Value = serde_json::from_slice(&data)
+        .map_err(|_| invalid("OpenCode plugin package.json is malformed"))?;
+    if !manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        return Err(invalid("OpenCode plugin package.json needs a name"));
+    }
+    Ok(())
+}
+
 /// Installs declared plugins for `kind` and returns their runtime-visible roots.
 ///
-/// Codex receives copied, digest-bound plugin assets. Claude-family runtimes
-/// retain declared roots unless a bounded snapshot asset list requires a copy.
-/// Invalid manifests, duplicate names, unsafe hooks, and missing assets fail
-/// before the returned installation can be used.
+/// Codex and OpenCode receive copied, digest-bound plugin assets, so a later
+/// change to a source directory cannot affect a sealed home or its resume.
+/// Claude-family runtimes retain declared roots unless a bounded snapshot
+/// asset list requires a copy. Invalid manifests, duplicate names, unsafe
+/// hooks, links inside a plugin, and missing assets fail before the returned
+/// installation can be used.
 pub fn install(p: &mut Publisher, runtime: &Runtime, kind: Adapter) -> Result<Installed> {
     let mut installed = Installed {
         paths: vec![],
@@ -222,6 +249,25 @@ pub fn install(p: &mut Publisher, runtime: &Runtime, kind: Adapter) -> Result<In
         codex_names: vec![],
         trust: BTreeMap::new(),
     };
+    if kind == Adapter::OpenCode {
+        for source in &runtime.plugins {
+            let base = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| invalid("invalid plugin directory"))?;
+            if installed.roots.contains_key(base) {
+                return Err(invalid("OpenCode plugin directory names must be unique"));
+            }
+            let relative = opencode_relative(base);
+            let selected = runtime.plugin_snapshot_assets.get(base);
+            p.tree(source, &relative, selected.map(Vec::as_slice))?;
+            let root = p.root.join(&relative);
+            opencode_package(&root)?;
+            installed.paths.push(root.clone());
+            installed.roots.insert(base.to_owned(), root);
+        }
+        return Ok(installed);
+    }
     let mut listed = Vec::new();
     for source in &runtime.plugins {
         let (name, version, hooks_relative) = manifest(source)?;

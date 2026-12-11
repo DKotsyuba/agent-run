@@ -220,6 +220,7 @@ pub(crate) fn admit_with_restart(
         if changed != 1 {
             return Err(Error::Conflict);
         }
+        crate::service_restart::inherit_restart_binding(&tx, restart_id, &parent.id, &id)?;
     }
     tx.commit()?;
     Ok((id, true))

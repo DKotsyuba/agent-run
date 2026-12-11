@@ -183,6 +183,7 @@ pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Resu
         "hooks": native.hooks,
         "plugins": native.plugins,
         "plugin_snapshot_assets": native.plugin_snapshot_assets,
+        "plugin_options": native.plugin_options,
         "workspace_roots": native.workspace_roots,
         "workspace_network": native.workspace_network,
         "environment": native.environment,
@@ -296,6 +297,9 @@ pub fn profile(role: &ResolvedRolePlan) -> Profile {
 /// Maximum UTF-8 bytes captured from an operator's instruction file.
 const WORKER_INSTRUCTIONS_MAX: usize = 16 * 1024;
 
+/// Maximum UTF-8 bytes of the sealed text joined from every applicable source.
+const WORKER_INSTRUCTIONS_SEALED_MAX: usize = 64 * 1024;
+
 /// Relative asset path indexed alongside the provider launch metadata.
 pub(crate) const WORKER_INSTRUCTIONS_ASSET: &str = "provider-worker-instructions.md";
 
@@ -318,6 +322,26 @@ fn read_worker_instructions(path: &Path) -> Result<String> {
         .ok()
         .filter(|text| !text.contains('\0'))
         .ok_or_else(|| invalid("worker_instructions_file must be UTF-8 without NUL"))
+}
+
+/// Reads every applicable source in delivery order into the one text that is
+/// sealed with the launch; `None` when no source applies. Each source keeps its
+/// own bound and the joined text stays within [`WORKER_INSTRUCTIONS_SEALED_MAX`].
+fn combined_worker_instructions(paths: &[&Path]) -> Result<Option<String>> {
+    let mut parts = Vec::with_capacity(paths.len());
+    for path in paths {
+        parts.push(read_worker_instructions(path)?);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let text = parts.join("\n\n");
+    if text.len() > WORKER_INSTRUCTIONS_SEALED_MAX {
+        return Err(invalid(
+            "worker_instructions_file sources exceed 64 KiB in total",
+        ));
+    }
+    Ok(Some(text))
 }
 
 /// Appends captured instructions without changing the frozen role.
@@ -490,9 +514,9 @@ pub fn materialize_selected_for_route(
     let worker_instructions = config
         .providers
         .get(provider)
-        .and_then(|settings| settings.worker_instructions_file.as_deref())
-        .map(read_worker_instructions)
-        .transpose()?;
+        .map(|settings| combined_worker_instructions(&settings.worker_instruction_files(model)))
+        .transpose()?
+        .flatten();
     let mut role_profile = profile(&role);
     if definition.harness == HarnessId::OpenCode {
         append_worker_instructions(&mut role_profile.body, worker_instructions.as_deref());
@@ -746,7 +770,7 @@ pub fn plan_selected_with(
     let worker_instructions = if let Some(digest) = &sealed.worker_instructions_sha256 {
         let bytes = fs::Dir::open(home)?.read(
             Path::new(WORKER_INSTRUCTIONS_ASSET),
-            WORKER_INSTRUCTIONS_MAX,
+            WORKER_INSTRUCTIONS_SEALED_MAX,
         )?;
         if fs::sha256(&bytes) != digest.as_str() {
             return Err(invalid(

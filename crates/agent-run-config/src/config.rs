@@ -478,6 +478,74 @@ pub struct Runtime {
     pub workspace_network: bool,
     #[serde(default)]
     pub native_settings: BTreeMap<String, toml::Value>,
+    /// OpenCode plugin options keyed by declared plugin directory basename.
+    /// Omitted when empty so earlier snapshot digests are unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_options: BTreeMap<String, toml::Table>,
+}
+/// Largest serialized JSON size accepted for one plugin's options table.
+pub const MAX_PLUGIN_OPTIONS_BYTES: usize = 64 * 1024;
+
+/// Validates OpenCode plugin roots and per-plugin options for one harness.
+///
+/// OpenCode loads a plugin directory as a package, so each declared root must
+/// hold a regular (non-symlink) `package.json`, and basenames must be unique
+/// because the generated home copies each plugin to `opencode-plugins/<basename>`.
+/// `plugin_options` is accepted only for OpenCode; each key must name exactly
+/// one declared plugin by basename, and values must be JSON-representable
+/// (no TOML datetimes) within [`MAX_PLUGIN_OPTIONS_BYTES`].
+pub fn validate_plugin_options(
+    opencode: bool,
+    plugins: &[PathBuf],
+    options: &BTreeMap<String, toml::Table>,
+) -> Result<()> {
+    if !opencode {
+        if !options.is_empty() {
+            return Err(invalid("plugin_options requires the opencode harness"));
+        }
+        return Ok(());
+    }
+    let mut bases = BTreeSet::new();
+    for plugin in plugins {
+        let base = plugin
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("invalid plugin directory"))?;
+        if !bases.insert(base) {
+            return Err(invalid("OpenCode plugin directory names must be unique"));
+        }
+        if !std::fs::symlink_metadata(plugin.join("package.json"))
+            .map(|metadata| metadata.is_file())
+            .unwrap_or(false)
+        {
+            return Err(invalid(
+                "OpenCode plugin must contain a regular package.json",
+            ));
+        }
+    }
+    fn json_safe(value: &toml::Value) -> bool {
+        match value {
+            toml::Value::Datetime(_) => false,
+            toml::Value::Array(items) => items.iter().all(json_safe),
+            toml::Value::Table(table) => table.values().all(json_safe),
+            toml::Value::Float(number) => number.is_finite(),
+            _ => true,
+        }
+    }
+    for (base, table) in options {
+        if !bases.contains(base.as_str()) {
+            return Err(invalid(
+                "plugin_options key must identify exactly one plugin",
+            ));
+        }
+        if !table.values().all(json_safe)
+            || serde_json::to_vec(table)
+                .map_or(true, |bytes| bytes.len() > MAX_PLUGIN_OPTIONS_BYTES)
+        {
+            return Err(invalid("invalid plugin options"));
+        }
+    }
+    Ok(())
 }
 fn one() -> f64 {
     1.0
@@ -892,6 +960,11 @@ impl Config {
             if unique_plugins.len() != r.plugins.len() {
                 return Err(invalid("duplicate plugin directory"));
             }
+            validate_plugin_options(
+                kind == Some(Adapter::OpenCode),
+                &r.plugins,
+                &r.plugin_options,
+            )?;
             for (base, assets) in &r.plugin_snapshot_assets {
                 if r.plugins
                     .iter()

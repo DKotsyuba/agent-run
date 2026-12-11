@@ -99,6 +99,80 @@ fn worker_instructions_file_config() {
     assert_ne!(configured.snapshot().unwrap(), absent.snapshot().unwrap());
 }
 
+/// `[[providers.<id>.worker_instructions]]` entries reuse the file validation,
+/// accept an optional filter naming only the provider's own models, and
+/// resolve after the plain file in declaration order for each model.
+#[test]
+fn filtered_worker_instructions_config() {
+    let home = tempfile::tempdir().unwrap();
+    let text = document(home.path()).replace(
+        "[[providers.glm.bindings]]",
+        "[[providers.glm.models]]\nid = \"glm-air\"\n[[providers.glm.bindings]]",
+    );
+    let base = home.path().join("base.md");
+    let only = home.path().join("only.md");
+    let all = home.path().join("all.md");
+    let with = |entries: &str| format!("{text}{entries}");
+    let entry = |path: &Path, models: Option<&str>| {
+        format!(
+            "[[providers.glm.worker_instructions]]\nfile = {path:?}\n{}",
+            models
+                .map(|list| format!("models = {list}\n"))
+                .unwrap_or_default()
+        )
+    };
+    // A missing or relative source is refused like the plain file.
+    let error = ProviderConfig::parse(&with(&entry(&only, None)), home.path()).unwrap_err();
+    assert!(error.to_string().contains("worker_instructions_file"));
+    for path in [&base, &only, &all] {
+        fs::write(path, "rules").unwrap();
+    }
+    let error =
+        ProviderConfig::parse(&with(&entry(Path::new("only.md"), None)), home.path()).unwrap_err();
+    assert!(error.to_string().contains("worker_instructions_file"));
+    // Unknown and empty filters are refused at load.
+    for models in [r#"["glm-5.3", "missing"]"#, "[]"] {
+        let error =
+            ProviderConfig::parse(&with(&entry(&only, Some(models))), home.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("worker_instructions models"),
+            "{error}"
+        );
+    }
+    let unfiltered = ProviderConfig::parse(&text, home.path()).unwrap();
+    let configured = ProviderConfig::parse(
+        &with(&format!(
+            "{}{}",
+            entry(&only, Some(r#"["glm-air"]"#)),
+            entry(&all, None)
+        ))
+        .replace(
+            "[providers.glm]\n",
+            &format!("[providers.glm]\nworker_instructions_file = {base:?}\n"),
+        ),
+        home.path(),
+    )
+    .unwrap();
+    let glm = &configured.providers[&"glm".parse().unwrap()];
+    assert_eq!(
+        glm.worker_instruction_files("glm-air"),
+        vec![base.as_path(), only.as_path(), all.as_path()]
+    );
+    assert_eq!(
+        glm.worker_instruction_files("glm-5.3"),
+        vec![base.as_path(), all.as_path()]
+    );
+    assert!(
+        serde_json::to_value(&unfiltered).unwrap()["providers"]["glm"]
+            .get("worker_instructions")
+            .is_none()
+    );
+    assert_ne!(
+        configured.snapshot().unwrap(),
+        unfiltered.snapshot().unwrap()
+    );
+}
+
 /// Ordered Claude bindings are opt-in and leave legacy normalized snapshots unchanged.
 #[test]
 fn ordered_accounts_preserve_snapshots_and_validate_connections() {
@@ -452,6 +526,100 @@ fn opencode_is_an_optional_third_native_harness() {
             home.path()
         )
         .is_err()
+    );
+}
+
+/// OpenCode harness plugins must be package directories with unique names;
+/// `plugin_options` is OpenCode-only, keyed by one declared basename, and
+/// JSON-representable. Plain path entries need no options.
+#[test]
+fn opencode_harness_plugins_and_options_validate() {
+    use agent_run_domain::HarnessId;
+    let home = tempfile::tempdir().unwrap();
+    let plugin = home.path().join("agent-lsp/opencode");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("package.json"),
+        r#"{"name":"agent-lsp-opencode"}"#,
+    )
+    .unwrap();
+    let bare = home.path().join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let linked = home.path().join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(plugin.join("package.json"), linked.join("package.json")).unwrap();
+    let twin = home.path().join("other/opencode");
+    fs::create_dir_all(&twin).unwrap();
+    fs::write(twin.join("package.json"), r#"{"name":"twin"}"#).unwrap();
+    let base = document(home.path());
+    let opencode = |extra: &str| {
+        format!(
+            "{base}\n[harnesses.opencode]\nbinary='/bin/true'\nhome='{}'\n{extra}\n",
+            home.path().join("opencode").display()
+        )
+    };
+    let accepted = ProviderConfig::parse(
+        &opencode(&format!(
+            "plugins=['{}']\nplugin_options={{opencode={{socket='/srv/lsp.sock',retries=[1,2]}}}}",
+            plugin.display()
+        )),
+        home.path(),
+    )
+    .unwrap();
+    let harness = &accepted.harnesses[&HarnessId::OpenCode];
+    assert_eq!(harness.plugins, std::slice::from_ref(&plugin));
+    assert_eq!(
+        harness.plugin_options["opencode"]["socket"].as_str(),
+        Some("/srv/lsp.sock")
+    );
+    ProviderConfig::parse(
+        &opencode(&format!("plugins=['{}']", plugin.display())),
+        home.path(),
+    )
+    .unwrap();
+    for (extra, reason) in [
+        (format!("plugins=['{}']", bare.display()), "package.json"),
+        (format!("plugins=['{}']", linked.display()), "package.json"),
+        (
+            format!("plugins=['{}','{}']", plugin.display(), twin.display()),
+            "unique",
+        ),
+        (
+            format!(
+                "plugins=['{}']\nplugin_options={{other={{a=1}}}}",
+                plugin.display()
+            ),
+            "exactly one plugin",
+        ),
+        (
+            format!(
+                "plugins=['{}']\nplugin_options={{opencode={{at=1979-05-27T07:32:00Z}}}}",
+                plugin.display()
+            ),
+            "invalid plugin options",
+        ),
+        (
+            format!(
+                "plugins=['{}']\nplugin_options={{opencode=[1]}}",
+                plugin.display()
+            ),
+            "",
+        ),
+    ] {
+        let error = ProviderConfig::parse(&opencode(&extra), home.path()).unwrap_err();
+        assert!(error.to_string().contains(reason), "{extra}: {error}");
+    }
+    // Options stay OpenCode-only even when the plugin directory is valid.
+    let codex_options = base.replacen(
+        "[harnesses.codex]",
+        "[harnesses.codex]\nplugin_options={opencode={socket='/srv/lsp.sock'}}",
+        1,
+    );
+    assert_ne!(codex_options, base);
+    let error = ProviderConfig::parse(&codex_options, home.path()).unwrap_err();
+    assert!(
+        error.to_string().contains("requires the opencode"),
+        "{error}"
     );
 }
 

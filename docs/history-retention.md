@@ -140,8 +140,10 @@ found and its tree kept. The durable row, never the id's second-resolution
 timestamp, is the authority. This is what makes disk reclamation converge for
 count-expired sessions of any age. Obsolete configuration/profile
 backups and completed deployment backups still expire after 14 days. Applied
-migration snapshots expire only with their completion and applied markers;
-an unfinished migration or deployment protects recovery data. Retained agents,
+migration snapshots expire only with their completion and applied markers,
+after 14 days or once two newer applied snapshots exist
+(`MIGRATION_SNAPSHOTS_KEPT`); a snapshot without an applied marker is never
+removed, and an unfinished migration or deployment protects recovery data. Retained agents,
 attempts, registered `file:` credentials and the parsed current configuration
 protect every referenced path, and a retained row keeps both its `agents/` and
 runtime trees whatever their age. Unreadable or malformed protection evidence

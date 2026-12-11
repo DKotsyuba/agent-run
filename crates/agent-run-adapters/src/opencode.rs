@@ -65,15 +65,15 @@ pub(super) fn bridge_projection<'a>(
 }
 
 /// Rejects unqualified native features instead of silently weakening a role.
+/// Declared plugins are admitted; their sealed copies are projected by [`render`].
 pub fn validate(runtime: &Runtime, profile: &Profile) -> Result<()> {
     if !runtime.hooks.is_empty()
-        || !runtime.plugins.is_empty()
         || !runtime.native_settings.is_empty()
         || !runtime.workspace_roots.is_empty()
         || runtime.workspace_network
     {
         return Err(invalid(
-            "OpenCode hooks, plugins, workspace roots and native tuning are not supported",
+            "OpenCode hooks, workspace roots and native tuning are not supported",
         ));
     }
     let prefixes: BTreeSet<_> = profile
@@ -184,11 +184,21 @@ pub fn tool_prefix(server: &str) -> String {
         .collect()
 }
 
+/// Native edit resources outside the session directory: absolute paths, the
+/// enclosing directory and paths below it reached through `..`.
+const EDIT_OUTSIDE_WORKDIR: [&str; 3] = ["/*", "..", "../*"];
+
 /// Builds ordered native tool permissions from a validated frozen role.
-/// `home` names its sealed skills; `workdir` is the sole native editor scope.
+/// `home` names its sealed skills. The native editor scope is the session
+/// directory, which the supervisor sets to the request workdir: OpenCode 2.3.0
+/// names a path inside the session (or detected project) directory by its
+/// `/`-separated path relative to the session directory and any other path by
+/// its absolute form, and its patterns are anchored with `*` crossing `/`.
+/// Edits therefore allow every relative resource and deny absolute ones and
+/// those escaping through `..` into an enclosing project directory.
 /// Unknown filtered MCP names refuse. Skills are readable and editor-denied;
 /// these filters do not claim an OS filesystem or network sandbox.
-pub fn permissions(profile: &Profile, home: &Path, workdir: &Path) -> Result<Value> {
+pub fn permissions(profile: &Profile, home: &Path) -> Result<Value> {
     let mut permissions = vec![
         json!({"action":"*","resource":"*","effect":"deny"}),
         // OpenCode free tier requires its native shell tool to remain visible.
@@ -205,9 +215,11 @@ pub fn permissions(profile: &Profile, home: &Path, workdir: &Path) -> Result<Val
         permissions.push(json!({"action":"external_directory","resource":format!("{}/skills/**",home.display()),"effect":"allow"}));
     }
     if profile.write {
-        for action in ["edit", "shell"] {
-            permissions.push(json!({"action":action,"resource":if action=="edit" {format!("{}/**",workdir.display())} else {"*".into()},"effect":"allow"}));
+        permissions.push(json!({"action":"edit","resource":"*","effect":"allow"}));
+        for outside in EDIT_OUTSIDE_WORKDIR {
+            permissions.push(json!({"action":"edit","resource":outside,"effect":"deny"}));
         }
+        permissions.push(json!({"action":"shell","resource":"*","effect":"allow"}));
     }
     if profile.network {
         for action in ["webfetch", "websearch"] {
@@ -247,10 +259,13 @@ pub fn permissions(profile: &Profile, home: &Path, workdir: &Path) -> Result<Val
 }
 
 /// Renders only frozen skills, native permissions and selected local MCPs.
-/// `home` stores sealed assets and `workdir` grants editor access; no I/O or
-/// credential lookup occurs. Missing servers/unsupported role features refuse.
-/// `explicit_finish` permits only the configured first-party lifecycle projection;
-/// one-shot and IPC-isolated roles retain an empty plugin list. Eligible local
+/// `home` stores sealed assets; editor access follows the session directory
+/// (see [`permissions`]). No I/O or credential lookup occurs. Missing
+/// servers/unsupported role features refuse.
+/// `explicit_finish` gates only the configured first-party lifecycle projection;
+/// one-shot and IPC-isolated roles do not receive it. Operator-declared plugins
+/// follow it in declaration order as their sealed copies below `home` (see
+/// [`crate::plugins::opencode_relative`]), with their configured options. Eligible local
 /// MCPs retain their backend behind the first-party per-call metadata transport;
 /// the private worker MCP keeps its direct route and reads its capability from
 /// the per-attempt context file named by
@@ -261,11 +276,10 @@ pub fn render(
     runtime: &Runtime,
     profile: &Profile,
     home: &Path,
-    workdir: &Path,
     explicit_finish: bool,
 ) -> Result<Value> {
     validate(runtime, profile)?;
-    let permissions = permissions(profile, home, workdir)?;
+    let permissions = permissions(profile, home)?;
     let projection = bridge_projection(config, runtime, profile, explicit_finish)?;
     let mut native_servers = Vec::new();
     let mut servers = serde_json::Map::new();
@@ -306,7 +320,7 @@ pub fn render(
             json!({"type":"local","command":command,"codemode":false}),
         );
     }
-    let plugins: Vec<Value> = projection
+    let mut plugins: Vec<Value> = projection
         .map(|(_, channel, directory)| {
             json!({
                 "package":home.join("bridge-opencode/plugin"),
@@ -315,6 +329,17 @@ pub fn render(
         })
         .into_iter()
         .collect();
+    for source in &runtime.plugins {
+        let base = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("invalid plugin directory"))?;
+        let package = home.join(crate::plugins::opencode_relative(base));
+        plugins.push(match runtime.plugin_options.get(base) {
+            Some(options) => json!({"package":package,"options":options}),
+            None => json!(package),
+        });
+    }
     Ok(json!({
         "agents":{AGENT:{"system":profile.body,"mode":"primary","permissions":permissions},"title":{"disabled":true},"summary":{"disabled":true}},
         "permissions":[{"action":"*","resource":"*","effect":"deny"}],
@@ -750,15 +775,7 @@ mod tests {
             .mcp_tools
             .insert("agent_run_worker".into(), vec!["finish".into()]);
         config.mcp.insert("agent_run_worker".into(),serde_json::from_value(json!({"transport":"stdio","command":"/usr/bin/true","env_from":["PRIVATE_CAPABILITY"]})).unwrap());
-        let native = render(
-            &config,
-            &runtime,
-            &profile,
-            Path::new("/native"),
-            Path::new("/workspace"),
-            true,
-        )
-        .unwrap();
+        let native = render(&config, &runtime, &profile, Path::new("/native"), true).unwrap();
         let rules = native["agents"][AGENT]["permissions"].as_array().unwrap();
         assert_eq!(
             rules[0],
@@ -784,17 +801,106 @@ mod tests {
         );
         assert!(!native.to_string().contains("PRIVATE_CAPABILITY"));
         profile.mcp.push("agent.run.worker".into());
-        assert!(
-            render(
-                &config,
-                &runtime,
-                &profile,
-                Path::new("/native"),
-                Path::new("/workspace"),
-                true
-            )
-            .is_err()
-        );
+        assert!(render(&config, &runtime, &profile, Path::new("/native"), true).is_err());
+    }
+
+    /// OpenCode 2.3.0 pattern match: anchored, `*` crosses `/`, `?` is one
+    /// character, every other character is literal.
+    fn native_match(value: &str, pattern: &str) -> bool {
+        fn walk(value: &[char], pattern: &[char]) -> bool {
+            match pattern.split_first() {
+                None => value.is_empty(),
+                Some(('*', rest)) => (0..=value.len()).any(|skip| walk(&value[skip..], rest)),
+                Some(('?', rest)) => !value.is_empty() && walk(&value[1..], rest),
+                Some((c, rest)) => value.first() == Some(c) && walk(&value[1..], rest),
+            }
+        }
+        walk(
+            &value.chars().collect::<Vec<_>>(),
+            &pattern.chars().collect::<Vec<_>>(),
+        )
+    }
+
+    /// OpenCode 2.3.0 file resource and decision: a path inside the session or
+    /// project directory is named relative to the session directory, any
+    /// other path absolutely and only after an `external_directory` grant; the
+    /// last matching rule wins and no match asks (refused by the runner).
+    fn native_edit(rules: &[Value], session: &str, project: &str, path: &str) -> bool {
+        let effect = |action: &str, resource: &str| {
+            rules
+                .iter()
+                .rev()
+                .find(|rule| {
+                    native_match(action, rule["action"].as_str().unwrap())
+                        && native_match(resource, rule["resource"].as_str().unwrap())
+                })
+                .map_or("ask", |rule| rule["effect"].as_str().unwrap())
+                == "allow"
+        };
+        let inside = |root: &str| path == root || path.starts_with(&format!("{root}/"));
+        if inside(session) || inside(project) {
+            let session_parts: Vec<_> = session.split('/').filter(|p| !p.is_empty()).collect();
+            let path_parts: Vec<_> = path.split('/').filter(|p| !p.is_empty()).collect();
+            let common = session_parts
+                .iter()
+                .zip(&path_parts)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut relative = vec![".."; session_parts.len() - common];
+            relative.extend(&path_parts[common..]);
+            let resource = if relative.is_empty() {
+                ".".to_owned()
+            } else {
+                relative.join("/")
+            };
+            return effect("edit", &resource);
+        }
+        let parent = path.rsplit_once('/').map_or("/", |(parent, _)| parent);
+        effect("external_directory", &format!("{parent}/*")) && effect("edit", path)
+    }
+
+    /// A writing role edits anything below its session directory (the request
+    /// workdir) and nothing outside it, including an enclosing project root
+    /// reached through `..`, its skills, other read roots and secret files.
+    /// A read-only role edits nothing. Regression for the 0.39.4 absolute glob
+    /// that OpenCode 2.3.0 never matched against relative resources.
+    #[test]
+    fn rendered_edit_scope_is_the_session_directory() {
+        let request=serde_json::from_value(json!({"runtime":"opencode","model":"free","profile":"implement","task":"canary","workdir":"/home/p/projects/tmp/run"})).unwrap();
+        let mut profile=agent_run_config::profiles::parse("+++\nrevision='one'\nwrite=true\nnetwork=false\nallow_external_read_roots=false\nskills=['demo']\nmcp=[]\nrequired_constraints=[]\n+++\nImplement.",&request).unwrap();
+        profile.read_roots = vec![std::path::PathBuf::from("/srv/shared")];
+        let rules = permissions(&profile, Path::new("/native")).unwrap();
+        let rules = rules.as_array().unwrap();
+        let (session, project) = ("/home/p/projects/tmp/run", "/home/p/projects");
+        for path in [
+            "/home/p/projects/tmp/run/a.txt",
+            "/home/p/projects/tmp/run/src/deep/b.rs",
+            "/home/p/projects/tmp/run/..notes",
+        ] {
+            assert!(native_edit(rules, session, project, path), "{path}");
+        }
+        for path in [
+            "/home/p/projects/tmp/other.txt",
+            "/home/p/projects/tmp",
+            "/home/p/projects/x/y.rs",
+            "/etc/passwd",
+            "/srv/shared/file",
+            "/native/skills/demo/SKILL.md",
+            "/home/p/projects/tmp/run/.env",
+            "/home/p/projects/tmp/run/sub/key.pem",
+        ] {
+            assert!(!native_edit(rules, session, project, path), "{path}");
+            // The same refusal holds without an enclosing project directory.
+            assert!(!native_edit(rules, session, session, path), "{path}");
+        }
+        profile.write = false;
+        let rules = permissions(&profile, Path::new("/native")).unwrap();
+        assert!(!native_edit(
+            rules.as_array().unwrap(),
+            session,
+            project,
+            "/home/p/projects/tmp/run/a.txt"
+        ));
     }
 
     /// Omitting the mapping preserves the byte representation of legacy
@@ -812,15 +918,7 @@ mod tests {
             "+++\nrevision='one'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview only.",
             &request,
         ).unwrap();
-        let mut native = render(
-            &config,
-            &runtime,
-            &profile,
-            Path::new("/native"),
-            Path::new("/workspace"),
-            true,
-        )
-        .unwrap();
+        let mut native = render(&config, &runtime, &profile, Path::new("/native"), true).unwrap();
         let before = serde_json::to_vec_pretty(&native).unwrap();
         let provider = serde_json::from_value(json!({"id":"zen","harness":"opencode",
             "connection":{"kind":"native"},"auth_family":"opencode","limits_source":"none",
@@ -832,23 +930,15 @@ mod tests {
     }
 
     /// Only explicit, nonisolated launches project the separately configured
-    /// lifecycle component; arbitrary plugins remain rejected in the same setup.
+    /// lifecycle component; declared plugins follow it as sealed home copies.
     #[test]
-    fn bridge_projection_keeps_arbitrary_and_restricted_plugins_denied() {
+    fn bridge_projection_precedes_declared_plugins_and_skips_restricted_roles() {
         use agent_run_domain::domain::Constraint;
         let request=serde_json::from_value(json!({"runtime":"opencode","model":"free","profile":"review","task":"canary","workdir":"/workspace"})).unwrap();
         let mut profile=agent_run_config::profiles::parse("+++\nrevision='one'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview only.",&request).unwrap();
         let mut runtime:Runtime=serde_json::from_value(json!({"enabled":true,"adapter":"opencode","binary":"/usr/bin/true","home":"/native","models":["free"],"environment":"bridge"})).unwrap();
         let mut config:Config=serde_json::from_value(json!({"schema_version":1,"delivery":{"bridge":{"registration_socket":"/bridge/ch.sock","core_socket":"/bridge/core.sock","token_file":"/bridge/key","host_id":"local","codex_store":"codex-main","opencode_plugin":{"package":"/bridge/plugin","hook_command":"/bridge/hook"}}},"environments":{"bridge":{"variables":{"BRIDGE_NATIVE_OWNER_CHANNEL":"/bridge/ch.sock","BRIDGE_NATIVE_OWNER_DIRECTORY":"/bridge/owner"}}}})).unwrap();
-        let native = render(
-            &config,
-            &runtime,
-            &profile,
-            Path::new("/native"),
-            Path::new("/workspace"),
-            true,
-        )
-        .unwrap();
+        let native = render(&config, &runtime, &profile, Path::new("/native"), true).unwrap();
         assert_eq!(native["plugins"].as_array().unwrap().len(), 1);
         assert_eq!(
             native["plugins"][0]["package"],
@@ -859,15 +949,7 @@ mod tests {
             "/native/bridge-opencode/bridge-hook"
         );
         assert!(
-            render(
-                &config,
-                &runtime,
-                &profile,
-                Path::new("/native"),
-                Path::new("/workspace"),
-                false
-            )
-            .unwrap()["plugins"]
+            render(&config, &runtime, &profile, Path::new("/native"), false).unwrap()["plugins"]
                 .as_array()
                 .unwrap()
                 .is_empty()
@@ -884,15 +966,7 @@ mod tests {
             .unwrap(),
         );
         profile.mcp = vec!["pool".into(), agent_run_domain::worker::SERVER_NAME.into()];
-        let projected = render(
-            &config,
-            &runtime,
-            &profile,
-            Path::new("/native"),
-            Path::new("/workspace"),
-            true,
-        )
-        .unwrap();
+        let projected = render(&config, &runtime, &profile, Path::new("/native"), true).unwrap();
         assert_eq!(
             projected["mcp"]["servers"]["pool"]["command"],
             json!([
@@ -923,45 +997,37 @@ mod tests {
         for constraint in [Constraint::UnixIpcIsolation, Constraint::McpIpcIsolation] {
             profile.required_constraints = std::collections::BTreeSet::from([constraint]);
             assert!(
-                render(
-                    &config,
-                    &runtime,
-                    &profile,
-                    Path::new("/native"),
-                    Path::new("/workspace"),
-                    true
-                )
-                .unwrap()["plugins"]
+                render(&config, &runtime, &profile, Path::new("/native"), true).unwrap()["plugins"]
                     .as_array()
                     .unwrap()
                     .is_empty()
             );
         }
         profile.required_constraints.clear();
-        runtime.plugins.push("/unrelated".into());
-        assert!(
-            render(
-                &config,
-                &runtime,
-                &profile,
-                Path::new("/native"),
-                Path::new("/workspace"),
-                true
-            )
-            .is_err()
+        runtime.plugins.push("/source/agent-lsp".into());
+        runtime.plugins.push("/source/plain".into());
+        runtime.plugin_options.insert(
+            "agent-lsp".into(),
+            toml::from_str("socket = '/run/lsp.sock'").unwrap(),
         );
+        let declared = render(&config, &runtime, &profile, Path::new("/native"), true).unwrap();
+        assert_eq!(
+            declared["plugins"][0]["package"],
+            "/native/bridge-opencode/plugin"
+        );
+        assert_eq!(
+            declared["plugins"][1],
+            json!({"package":"/native/opencode-plugins/agent-lsp","options":{"socket":"/run/lsp.sock"}})
+        );
+        assert_eq!(declared["plugins"][2], "/native/opencode-plugins/plain");
+        runtime.hooks.push(
+            serde_json::from_value(json!({"event":"PreToolUse","command":["/bin/true"]})).unwrap(),
+        );
+        assert!(validate(&runtime, &profile).is_err());
+        runtime.hooks.clear();
         runtime.plugins.clear();
+        runtime.plugin_options.clear();
         runtime.environment = None;
-        assert!(
-            render(
-                &config,
-                &runtime,
-                &profile,
-                Path::new("/native"),
-                Path::new("/workspace"),
-                true
-            )
-            .is_err()
-        );
+        assert!(render(&config, &runtime, &profile, Path::new("/native"), true).is_err());
     }
 }

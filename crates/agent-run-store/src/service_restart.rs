@@ -199,6 +199,31 @@ pub(crate) fn require_restart_resume(
     Ok(())
 }
 
+/// Bind a just-admitted restart continuation to its parent's host session.
+///
+/// A parent bound after its own admission carries no orchestrator in its
+/// frozen request, so the continuation would otherwise start unbound and its
+/// completion would never reach the chat that started the work. The captured
+/// session (attached late by [`bind_captured_agent`] when the binding followed
+/// the capture) or the parent's own binding is inherited; a continuation already
+/// bound by its own request keeps that binding. Runs in the admission transaction.
+pub(crate) fn inherit_restart_binding(
+    conn: &Connection,
+    restart_id: i64,
+    parent: &AgentId,
+    child: &AgentId,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE agents SET orchestrator_session_id=( \
+           SELECT COALESCE(a.orchestrator_session_id,p.orchestrator_session_id) \
+           FROM service_restart_agents a JOIN agents p ON p.id=a.agent_id \
+           WHERE a.restart_id=?1 AND a.agent_id=?2) \
+         WHERE id=?3 AND orchestrator_session_id IS NULL",
+        params![restart_id, parent.as_str(), child.as_str()],
+    )?;
+    Ok(())
+}
+
 impl Store<'_> {
     /// Atomically block admission and capture the executions currently in work.
     /// An identical request returns its original restart id; another active
