@@ -228,12 +228,12 @@ For shared brokers, configure each owner's Bridge stores in `config.toml`.
 registration_socket = "/path/to/bridge/registration.sock"
 core_socket = "/path/to/bridge/core.sock"
 token_file = "/path/to/protected/delivery-token"
-host_id = "dobi"
+host_id = "example-host"
 claude_store = "claude-agent-claude"
 codex_store = "codex-agent-codex"
 
 [delivery.bridge.stores]
-1000 = { claude-code = "claude-pluto", codex = "codex-pluto" }
+1000 = { claude-code = "claude-user", codex = "codex-user" }
 1001 = { claude-code = "claude-agent-codex", codex = "codex-agent-codex" }
 1002 = { claude-code = "claude-agent-claude", codex = "codex-agent-claude" }
 ```

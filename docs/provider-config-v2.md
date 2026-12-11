@@ -30,7 +30,7 @@ subscription usage or credit rates; see [OpenAI Fast mode documentation](https:/
 [worker_temp]
 root = "/absolute/path/to/worker-temp"
 harnesses = ["codex"] # or ["codex", "claude-code"]
-# trusted_owners = ["agent-claude", "pluto"] # Local account names
+# trusted_owners = ["agent-claude", "alice"] # Local account names
 # trusted_groups = ["projects", 1005] # Group names or numeric GIDs
 ```
 
@@ -177,7 +177,7 @@ account = "acct-glm"
 
 Optional `worker_instructions_file` applies to every model on a Claude Code
 or OpenCode provider. Set it to the absolute path of an existing Markdown
-file. The Run service user (`agent-mcp`) must be able to read it, and workers
+file. The Run service user must be able to read it, and workers
 should have no write access to the file or its parent directories. Each new
 launch reads up to 16 KiB of UTF-8 without NUL and appends the text after the
 role's system prompt. Run refuses the launch if it cannot read valid content.
@@ -592,7 +592,7 @@ supervisor. This switch does not itself enable a Pool-managed command or claim
 native-provider qualification. Do not point it at unreviewed executables.
 Worker capability variables remain in the harness environment in this revision;
 the managed native role must therefore exclude shell and unsafe subprocess tools.
-Scoping these variables solely to the worker MCP channel remains backlog work.
+They are not yet scoped to the worker MCP channel alone.
 
 A selected managed launch also requires the configured Bridge transport plus
 `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in its selected
@@ -684,8 +684,8 @@ every configured field; the echoed handler fields `commandWindows`, `async`
 and `statusMessage` are accepted only at `null`, `false` and `null`. The
 accepted feature values and empty hook events are bound into the config digest
 and journaled as `managed_native_drift_v1`. Ordinary Codex launches are
-unchanged. Actual provider and hook qualification still requires the approved
-dobi run.
+unchanged. Actual provider and hook qualification requires a separate native run on the
+target host.
 
 Managed Codex launches also write `goals` and `sleep_tool` disabled (they grant
 the goal tools and `clock.sleep`) and `tools.experimental_request_user_input`

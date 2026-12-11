@@ -212,7 +212,7 @@ Discover the authoritative surface at runtime:
 ### Task-record facts (`resume.reason`, `start.replaces`, `rate`)
 
 These three inputs qualify executions for task statistics
-([task-records.md](task-records.md), [task-records-run.md](task-records-run.md)).
+([task-records.md](task-records.md)).
 CLI, MCP and the operator socket share one schema for each of them.
 
 - `resume.reason` (CLI `--reason`) is optional: `rework`, `follow_up` or
