@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.10
+
 - Configure a single harness without installing the others. Doctor checks executables only for harnesses referenced by providers.
 
 ## 0.39.9
