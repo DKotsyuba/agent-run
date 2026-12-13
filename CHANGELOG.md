@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.9
+
 - Avoid reporting a valid numeric Codex compaction limit as a plaintext secret in doctor.
 
 ## 0.39.8
