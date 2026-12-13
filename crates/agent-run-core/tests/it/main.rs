@@ -3,8 +3,6 @@
 
 #[path = "../agent_identity.rs"]
 mod agent_identity;
-#[path = "../capacity_collectors.rs"]
-mod capacity_collectors;
 #[path = "../capacity_service.rs"]
 mod capacity_service;
 #[path = "../claude_contract.rs"]
@@ -117,8 +115,6 @@ mod task_export;
 mod unlimited_executions;
 #[path = "../verification.rs"]
 mod verification;
-#[path = "../version_probe.rs"]
-mod version_probe;
 #[path = "../wait.rs"]
 mod wait;
 #[path = "../writer_service.rs"]

@@ -3203,16 +3203,6 @@ fn token_usage_event(total: &Value) -> Value {
     json!({"tokenUsage":{"total":total},"_source":"token_usage_updated"})
 }
 
-pub async fn query(process: &mut Process, method: &str) -> Result<Value> {
-    initialize(process).await?;
-    if method == "model/list" {
-        return Ok(json!({"data":models(process).await?}));
-    }
-    process
-        .rpc(method, json!({}), Duration::from_secs(20))
-        .await
-}
-
 /// Wake an idle thread with turn/start; otherwise reuse the existing steer
 /// exchange. A correlated wake response must carry a fresh turn ID. Uncertain
 /// start responses fail closed instead of starting a duplicate turn. The bound

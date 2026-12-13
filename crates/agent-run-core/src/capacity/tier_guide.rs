@@ -3,7 +3,7 @@
 //! Tier membership comes only from the strict row grammar of a configured
 //! model's `recommendations` (the rows the model-tiers skill publishes); no
 //! other prose is interpreted and unparsable lines are ignored. Rows are
-//! evaluated against the same local candidate order a broker start would use
+//! evaluated against local account rules and available Quota pace evidence
 //! ([`pace_adapter::pace_candidates_at`]): aliases, cooldowns, ordered
 //! fallbacks, weights and enablement come from Run, every number from Quota.
 //! The result is a small bounded view the embedded template renders.
@@ -580,7 +580,7 @@ fn blocked_reason(view: &PaceAccount, binding: &PaceBinding, at: f64) -> String 
         match reserve.status {
             ReserveStatus::Blocked => {
                 return format!(
-                    "owner reserve ({}% left; starts need more than {}%)",
+                    "owner reserve ({}% left; recommendation needs more than {}%)",
                     reserve.remaining_percent.map_or("?".into(), number),
                     number(reserve.threshold_percent)
                 );

@@ -98,14 +98,15 @@ A · next codex / gpt-6.2-sol / xhigh — steady 7d 95% left, reset in 6d 12h
 A · skip claude / claude-fable-5-2 / medium — last resort for review, diagnosis or design without code changes; another A row fits
 ```
 
-Run reads Quota's `pace_snapshot` and evaluates each row through a start's local
-candidate order: accounts, cooldowns, ordered fallbacks, weights, aliases and the
-Claude owner reserve. Rows sort by pace score, then skill order; `fallback` rows
-have unverified pace; `blocked` rows are exhausted, at or below 10% reserve,
-cooling down, lack the effort or lack an admitting profile. A last-resort row is
-judged against the whole tier before filters hide rows. Pace is an estimate, not a
-reservation. An older, unsupported or unreachable Quota prints one notice and no
-"use now" row.
+The guide reads Quota's `pace_snapshot` and applies local account rules:
+cooldowns, ordered fallbacks, weights and aliases. It ranks rows by pace score,
+then skill order. `fallback` means unverified pace. A row is blocked if quota
+is exhausted, the shared weekly reserve for native Claude is reached or
+unverified, cooldown is active, or no permitted effort and profile match.
+Last-resort rows are evaluated across the whole tier before filters hide rows.
+Start makes a separate admission decision from fresh Quota evidence. An older,
+unsupported or unreachable Quota produces one notice and no "use now" row.
+
 
 Before delegating a task, the orchestrator must call this tool and read its
 output before choosing provider, model, effort or profile. Keep task-suitability
