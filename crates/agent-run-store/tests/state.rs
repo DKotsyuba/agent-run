@@ -22,14 +22,15 @@ use std::{
 /// and history pins, schema37 lineage holds and schema38 launch journal,
 /// schema43 Pool chat lineage metadata, schema44 orchestrator owner UIDs and
 /// schema45 cooldown release audit, schema46 process watches and schema47 task
-/// records, verdicts and their projection queue, plus WAL and private modes.
+/// records, verdicts and their projection queue, schema49 subagents and
+/// context samples, plus WAL and private modes.
 #[test]
 fn schema_initialization_and_reopen() {
     let h = common::Home::new();
     let a = h.store().health().unwrap();
     assert_eq!(a["ok"], true);
     assert_eq!(a["schema_version"], agent_run_store::VERSION);
-    assert_eq!(a["tables"], 67);
+    assert_eq!(a["tables"], 69);
     assert_eq!(h.store().health().unwrap()["integrity"], "ok");
     let store = h.store();
     for name in [
@@ -38,6 +39,8 @@ fn schema_initialization_and_reopen() {
         "process_watches",
         "process_watch_requests",
         "agent_verdicts",
+        "subagents",
+        "context_samples",
         "task_records",
         "task_record_queue",
         "operation_receipts",

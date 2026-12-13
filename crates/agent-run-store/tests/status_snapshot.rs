@@ -875,6 +875,7 @@ fn exact_request(
         upper_seq: None,
         offset: 0,
         expected_sha256: None,
+        subagent_id: None,
     }
 }
 

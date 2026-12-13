@@ -1032,13 +1032,13 @@ async fn execute(home: &Path, id: &AgentId, store: &mut Persist) -> Result<()> {
                 )
                 .await
             }
-            _ => {
-                crate::stream::run(
+            adapter => {
+                crate::stream::run_legacy(
                     &mut process,
                     store,
                     &row,
-                    &row,
                     plan.initial_input.as_deref(),
+                    adapter,
                 )
                 .await
             }
@@ -4127,6 +4127,7 @@ host_id='host'
             auth_mode: "native".into(),
             auth_reference: None,
             config_revision: "b".repeat(64),
+            subagents: false,
         };
         let select = |config: &agent_run_config::provider_config::ProviderConfig| {
             adapters::managed_role::select(config, HarnessId::ClaudeCode, &role, true)

@@ -187,6 +187,103 @@ sleep 1
     process.reap().await;
 }
 
+/// At a verified finish, EOF and grace expiry retain a pending message.
+#[tokio::test]
+async fn explicit_finish_persists_root_context_once_with_or_without_native_result() {
+    for (ending, native_result) in [
+        ("", false),
+        ("sleep 8", false),
+        ("printf '%s\n' \"$1\"", true),
+    ] {
+        let home = common::Home::new();
+        let mut req = home.request();
+        req.explicit_finish = true;
+        let (id, _) = home
+            .store()
+            .admit(&req, &home.config, &json!({}), None)
+            .unwrap();
+        let mut store = home.store();
+        store.conn.execute(
+            "INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active)
+             VALUES('attempt',?,1,'running','{}',100,1)",
+            [id.as_str()],
+        ).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE agents SET status='running' WHERE id=?",
+                [id.as_str()],
+            )
+            .unwrap();
+        store
+            .issue_worker_capability(&id, "attempt", TOKEN, 100.0)
+            .unwrap();
+        store.begin_worker_lifecycle(&id, "attempt", 100.0).unwrap();
+        let row = store.get(&id).unwrap();
+        let prep = common::writer::prepare_supervisor(&mut store, &id);
+        let harness = common::writer::Harness::start(&home.path);
+        let mut persist = harness.supervisor(&home.path, prep, &id).await;
+        persist.bind_attempt("attempt");
+        let script = format!(
+            r#"read initial
+printf '%s\n' '{{"type":"assistant","session_id":"s","message":{{"id":"msg_context","model":"fixture-model","role":"assistant","usage":{{"input_tokens":100,"cache_read_input_tokens":20,"output_tokens":5}},"content":[{{"type":"tool_use","id":"finish-call","name":"mcp__agent_run_worker__finish","input":{{"summary":"FINAL"}}}}]}}}}'
+for i in $(seq 1 500); do test -f receipt && break; sleep 0.01; done
+read digest < receipt
+printf '{{"type":"user","session_id":"s","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"finish-call","content":"%s"}}]}}}}\n' "$digest"
+{ending}
+"#
+        );
+        let mut launch = plan(&home, script);
+        launch.args.extend(["fixture".into(), TURN.into()]);
+        let mut process = Process::spawn(&launch).unwrap();
+        let mut control = home.store();
+        let driver = async {
+            let receipt = control
+                .accept_worker_finish(
+                    &id,
+                    "attempt",
+                    TOKEN,
+                    &FinishRequest {
+                        summary: "FINAL".into(),
+                        status: FinishStatus::Done,
+                        ..Default::default()
+                    },
+                    agent_run_domain::domain::now(),
+                    agent_run_domain::worker::FinishGuard::Clean,
+                )
+                .unwrap();
+            std::fs::write(home.path.join("receipt"), format!("{}\n", receipt.sha256)).unwrap();
+        };
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            let (result, ()) = tokio::join!(
+                stream::run(&mut process, &mut persist, &row, &row, Some("initial\n")),
+                driver,
+            );
+            persist.flush().await.unwrap();
+            result.unwrap()
+        })
+        .await
+        .expect("finish within grace");
+        let proof = process.owner.cleanup(Duration::from_secs(2)).await.unwrap();
+        assert!(proof.confirmed && proof.group_gone);
+        process.reap().await;
+        assert_eq!(result.answer.as_deref(), Some("FINAL"));
+        assert_eq!(result.usage.is_some(), native_result);
+        let view = store
+            .subagents_view(&agent_run_domain::subagents::SubagentsRequest {
+                agent_id: id,
+                sequence: Some(1),
+                include_history: true,
+                include_hidden: false,
+                limit: None,
+            })
+            .unwrap();
+        assert!(view.items.is_empty());
+        assert_eq!(view.root.context.unwrap().used_tokens, Some(125));
+        assert_eq!(view.root.context_history.unwrap().len(), 1);
+    }
+}
+
 /// A reaped supervisor after callback/cleanup is recovered from immutable
 /// intent exactly once. Unknown cleanup remains closing even at extreme age.
 #[tokio::test]

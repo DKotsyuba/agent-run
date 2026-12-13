@@ -26,11 +26,12 @@ pub fn topic_text(topic: &str) -> Result<&'static str> {
         "releases" => Ok(include_str!("../../../assets/operator_guide/releases.md")),
         "migrations" => Ok(include_str!("../../../assets/operator_guide/migrations.md")),
         "storage" => Ok(include_str!("../../../assets/operator_guide/storage.md")),
+        "subagents" => Ok(include_str!("../../../assets/operator_guide/subagents.md")),
         "troubleshoot" => Ok(include_str!(
             "../../../assets/operator_guide/troubleshoot.md"
         )),
         _ => Err(invalid(format!(
-            "unknown operator guide topic: {topic:?}; valid topics: completion, idle-ping, config, skills, mcp-servers, plugins, models, releases, migrations, storage, troubleshoot"
+            "unknown operator guide topic: {topic:?}; valid topics: completion, idle-ping, config, skills, mcp-servers, plugins, models, releases, migrations, storage, subagents, troubleshoot"
         ))),
     }
 }

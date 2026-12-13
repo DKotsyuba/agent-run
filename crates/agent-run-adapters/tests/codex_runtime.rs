@@ -157,6 +157,7 @@ fn profile(name: &str, write: bool, network: bool) -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: Default::default(),
+        subagents: false,
     }
 }
 

@@ -226,6 +226,7 @@ fn python_cli_spec_command_surface_is_present() {
                     "--tail-blocks",
                     "--before-cursor",
                     "--native-history",
+                    "--subagent",
                 ],
             ),
             "bind" => (&[], &["--run-id"]),

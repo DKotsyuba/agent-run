@@ -1688,7 +1688,7 @@ async fn consolidated_routing_discovery_and_legacy_aliases_work_live() {
         discovery["result"]["tools"]
     );
     let tools = discovery["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11, "{discovery}");
+    assert_eq!(tools.len(), 12, "{discovery}");
     assert_eq!(tools.len(), agent_run_domain::tools_json().len());
     let socket_only = [
         "status",

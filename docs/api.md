@@ -471,7 +471,7 @@ operator socket, but the orchestrator MCP surface is narrower:
 
 - **Orchestrator MCP** discovery and dispatch: `start`, `start_batch`,
   `resume`, `cancel`, `steer`, `list_agents`, `answer`, `transcript`,
-  `delegation_guide` and `doc`.
+  `subagents`, `rate`, `delegation_guide` and `doc`.
 - **Operator socket and CLI only** (registry entries marked
   `"surface":"socket"`): `status`, `batch_receipt`, `capabilities`,
   `transcript_exact`, `initial_task`, `answer_chunk`, `agent_integration`,
@@ -680,6 +680,32 @@ is operator/service-only and absent from worker capabilities.
 A later PostToolUse notification binding does not change that identity. Clients
 that omit `orchestrator` share the unbound namespace across fresh connections.
 
+When a host exposes only the outer `functions.exec` call to PostToolUse,
+Agent Run cannot automatically bind nested `start`, `start_batch`, or `resume`
+calls. The stdio MCP proxy has no authenticated chat identity for those calls.
+Supply `orchestrator` on `start` or `resume`, or on each `start_batch` job that
+needs a destination, and keep it identical on retries.
+
+A Codex host can dispatch the existing binding hook from its nested MCP
+executor after an authorized Agent Run admission. The host can pipe a
+normalized JSON payload to `agent-run hook bind --transport codex_queue` with
+`transport` set to `codex_queue`, the same host-owned chat ID used for direct
+hooks as `external_session_id`, and the exact `agent_id` and `sequence` from
+the matched MCP `structuredContent`. For a batch, select admitted jobs by
+their receipt indices. Correlate any bind to the original admission and its
+caller. Bind only executions without a destination. The broker enforces
+immutable bindings and accepts an identical repeat of a binding. This leaves
+the original admission arguments and request key intact. Outer script text,
+script output, the working directory, and client-supplied session metadata
+are outside this trust boundary.
+
+Bridge's current caller attestation joins a fresh native call record to the
+presenting process's harness. A Run integration would also need Bridge to
+verify the configured Run MCP executable and the exact nested Run tool named
+by the protected record. A successful `bridge_me` call authenticates its own
+caller and call. It may use a hook token issued specifically for that Bridge
+tool, so its result cannot serve as evidence for a Run admission.
+
 `list_agents` accepts an exact stable `agent_id` filter, and optional
 `after_revision` and `wait_seconds`. For MCP pages, `limit` is 1–20 and defaults
 to 20. The operator socket retains its existing page bounds. When the
@@ -879,7 +905,7 @@ rendered as `RuntimeError`.
   current schemas for that transport.
 - Restart `api serve` after switching the verified sealed release at
   `~/.agent-run/standalone/current`.
-- The current database schema is version 45, reached through the paired
+- The current database schema is version 50, reached through the paired
   `agent-run config migrate`. Older resident processes refuse a newer database
   and must be restarted after an upgrade migrates it.
 
@@ -916,6 +942,93 @@ watch file or independently verified Linux stdout/stderr file can supply a
 tail. Rotated bindings fail closed. Shared-account access may return partial
 coverage and unavailable output. Provider-native task/command output requires
 an exact item-to-process binding. See [process observation configuration](provider-config-v2.md#process-observation).
+
+### Subagents and context (0.39.6)
+
+`subagents {agent_id, sequence?, include_history?, include_hidden?, limit?}`
+returns the native subagent tree of one execution (the latest one without
+`sequence`): `{version:1, agent_id, sequence, tracking, truncated, root:{context,
+context_history?}, items:[…]}`. Items come depth-first, and parent links are
+enough to draw the tree. `tracking` is `codex_v1`, `claude_v1` (Claude Code
+roles with `subagents = true`) or `unavailable`. With `unavailable`, an empty
+tree does not mean that no subagents were spawned.
+`list_agents`/`status` rows expose three optional objects: `subagents` (summary),
+`context` (root window use) and `usage_root` (root-only tokens). Root `context`
+is independent of child tracking, including in `subagents.root.context`.
+Observed token use can be present without a model window. In that case the
+window, percentage and free-token count are null. `usage` and
+`run_stats` include subagent tokens. `transcript` and `transcript_exact` accept
+an optional `subagent_id`: absent returns root rows, an `sa-…` id returns that
+subagent's rows, and `*` returns every row, each tagged with `subagent_id`.
+`agent-run doc subagents` has the operator details.
+
+#### Hub read contract («Субагенты» tab)
+
+The tool is in the shared dispatcher table, so the socket method, MCP tool and
+CLI (`agent-run subagents <agent_id> [--sequence N] [--include-history]
+[--include-hidden] [--limit N]`) return the same JSON. Hub needs no new
+capability: it already reads `list_agents`/`status` and `transcript`.
+
+1. **List, per agent** — `list_agents` / `status` row (per execution):
+
+   ```json
+   "subagents": {"total": 2, "active": 1, "orphaned": 0, "max_depth": 2,
+                 "truncated": false, "tracking": "claude_v1",
+                 "usage": {"input_tokens": 6, "output_tokens": 6,
+                           "cache_read_tokens": 9919, "cache_write_tokens": 5866,
+                           "reasoning_tokens": 0, "total_tokens": 15797,
+                           "complete": false}},
+   "context": {"used_tokens": 8820, "window_tokens": 1000000, "used_pct": 0.88,
+               "free_tokens": 991180, "compact_limit_tokens": null,
+               "compactions": 0, "source": "claude_message_usage",
+               "observed_at": 1796953085.1},
+   "usage_root": {"input_tokens": 10, "output_tokens": 20, "total_tokens": null,
+                  "complete": false}
+   ```
+
+   `subagents` is omitted when `tracking` would be `unavailable`; use it to
+   show or hide the tab and a badge (`active` running children). `total`,
+   `active` and `max_depth` count `spawn` rows only.
+2. **Tree** — `subagents {agent_id}` (add `sequence` from the row for a
+   historical execution). Each item:
+
+   ```json
+   {"subagent_id": "sa-…", "parent_subagent_id": null, "depth": 1,
+    "kind": "spawn", "label": "probe child", "role": "general-purpose",
+    "model": "claude-haiku-5-5", "effort": null, "history": "unknown",
+    "fork_turns": null, "background": true, "status": "completed",
+    "status_reason": null, "started_at": 1796953079.7, "finished_at": null,
+    "duration_seconds": 5.3, "active_seconds": 5.3, "turn_count": 1,
+    "task": "…", "task_complete": true, "final_answer": "…",
+    "final_answer_complete": true,
+    "usage": {"input_tokens": 6, "output_tokens": 6, "total_tokens": 15797, "…": "…",
+              "complete": true},
+    "context": {…same shape as above…}, "context_history": [ … ],
+    "transcript_rows": 7, "transcript_complete": true,
+    "continues_subagent_id": null}
+   ```
+
+   - `status`: `pending`, `running`, `idle`, `completed`, `errored`,
+     `interrupted`, `shutdown`, `orphaned` or `unknown`. `finished_at` is set
+     only when the row is terminal (attempt closed or `shutdown`/`errored`);
+     `completed` children stay non-terminal until the attempt ends, so show
+     elapsed time from `duration_seconds`.
+   - `status_reason` for `orphaned`: `root_finished`, `root_exited`,
+     `cancelled`, `supervisor_lost`; Codex `closed`/`not_found` otherwise.
+   - `usage` is `null` when the harness reported none (then the summary's
+     `usage.complete` is false). `context` is `null` until a sample exists;
+     Claude children have no window (`window_tokens`/`used_pct` null).
+   - `include_history=true` adds `context_history` (≤ 512 points per thread,
+     compactions kept); `include_hidden=true` adds Codex `review`/`compact`
+     rows. `limit` is 1–256 (default 256).
+   - Unknown agent or sequence → typed `NotFound`; bad bounds → `ValidationError`.
+3. **Transcript of one child** — `transcript {agent_id, subagent_id:"sa-…"}`
+   (cursor paging unchanged). `transcript_exact` takes the same selector.
+
+Polling: refresh the row every few seconds while the execution or any child is
+non-terminal (`subagents.active > 0` or `status` non-terminal). Task prompts,
+final answers and transcripts are redacted like root data; native thread,
+tool-use and task ids are never exposed.
 
 ### Exact pinned transcript export (v1)
 

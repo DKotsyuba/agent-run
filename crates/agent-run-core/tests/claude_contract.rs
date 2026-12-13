@@ -49,6 +49,7 @@ fn fixture(
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let config = Config {
         schema_version: 1,
@@ -355,4 +356,40 @@ fn adapters_pass_exact_native_resume_selector_to_process() {
             "{adapter} shares the Claude-family partial-message streaming flag"
         );
     }
+}
+
+/// The legacy Claude launch offers `Agent` only to a profile that opts in to
+/// native subagents; a GLM runtime (same CLI) never gets it.
+#[test]
+fn legacy_claude_launch_offers_agent_only_with_the_opt_in() {
+    let root = tempfile::tempdir().expect("temporary fixture root");
+    let (config, _, request, mut profile) = fixture(root.path(), false, false, "sonnet");
+    std::fs::create_dir_all(&request.workdir).expect("fixture workdir");
+    let home = root.path().join("home");
+    let snapshot = materialize::Snapshot {
+        plugin_paths: vec![],
+        plugin_roots: BTreeMap::new(),
+    };
+    let tools = |adapter: &str, profile: &agent_run_config::profiles::Profile| {
+        let plan = plan_with_environment(
+            &config,
+            &resume_runtime(root.path(), adapter),
+            &record(request.clone()),
+            profile,
+            &home,
+            &snapshot,
+            BTreeMap::from([("HOME".into(), home.display().to_string())]),
+        )
+        .expect("build launch plan");
+        (
+            flag(&plan, "--tools").split(',').any(|t| t == "Agent"),
+            flag(&plan, "--allowedTools")
+                .split(',')
+                .any(|t| t == "Agent"),
+        )
+    };
+    assert_eq!(tools("claude", &profile), (false, false));
+    profile.subagents = true;
+    assert_eq!(tools("claude", &profile), (true, true));
+    assert_eq!(tools("glm", &profile), (false, false));
 }

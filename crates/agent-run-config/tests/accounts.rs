@@ -69,6 +69,7 @@ fn role_plan_serializes_global_and_account_auth_choices() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let account = resolve_role_plan(
         &profile,

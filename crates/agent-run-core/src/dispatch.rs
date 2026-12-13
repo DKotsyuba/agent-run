@@ -131,6 +131,7 @@ fn check_cli_transcript_budget(
     } else {
         (">", "ASC", request.query.cursor)
     };
+    let rows = request.query.selector()?.sql();
     let scan = if blocks {
         agent_run_store::transcript::MAX_BLOCK_SCAN_ROWS + 1
     } else {
@@ -142,7 +143,7 @@ fn check_cli_transcript_budget(
           COALESCE(octet_length(name),0)+COALESCE(octet_length(raw_ref),0)+
           COALESCE(octet_length(error_source),0)+COALESCE(octet_length(role),0)+
           COALESCE(octet_length(agent_id),0)+COALESCE(octet_length(attempt_id),0) AS metadata_bytes
-        FROM messages WHERE {column}=?1 AND seq{comparison}?2 ORDER BY seq {order} LIMIT ?3)"
+        FROM messages WHERE {column}=?1 AND {rows} AND seq{comparison}?2 ORDER BY seq {order} LIMIT ?3)"
     );
     let (content, metadata): (i64, i64) = store.conn().query_row(
         &sql,
@@ -158,7 +159,7 @@ fn check_cli_transcript_budget(
     let neighbor_sql = format!("SELECT COALESCE(octet_length(name),0)+COALESCE(octet_length(raw_ref),0)+
         COALESCE(octet_length(error_source),0)+COALESCE(octet_length(role),0)+
         COALESCE(octet_length(agent_id),0)+COALESCE(octet_length(attempt_id),0)
-        FROM messages WHERE {column}=?1 AND seq{neighbor_comparison}?2 ORDER BY seq {neighbor_order} LIMIT 1");
+        FROM messages WHERE {column}=?1 AND {rows} AND seq{neighbor_comparison}?2 ORDER BY seq {neighbor_order} LIMIT 1");
     let neighbor: Option<i64> = store
         .conn()
         .query_row(
@@ -622,6 +623,13 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
                         agent_run_store::transcript_exact::read(store.conn(), &request)?,
                     )?)
                 })
+                .await
+        }
+        "subagents" => {
+            let request: agent_run_domain::subagents::SubagentsRequest = args(raw)?;
+            request.validate()?;
+            service
+                .read(move |store| Ok(serde_json::to_value(store.subagents_view(&request)?)?))
                 .await
         }
         "initial_task" => {

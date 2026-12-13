@@ -47,6 +47,7 @@ fn probe_profile() -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     }
 }
 /// Query one bounded Codex metadata endpoint in an isolated, verified process group.

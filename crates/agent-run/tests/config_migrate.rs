@@ -435,6 +435,72 @@ fn v2_schema_26_and_27_upgrade_to_unlimited_and_roll_back() {
     }
 }
 
+/// A 0.39.5 home (schema 48) reaches the current subagent/context schema only
+/// through the offline paired procedure with its unchanged config: ordinary
+/// commands refuse it first, every application value and the history
+/// survive, the new tables start empty, and rollback restores schema 48.
+#[test]
+fn v2_schema_48_upgrades_to_subagent_schema_offline_and_rolls_back() {
+    let home = Home::v2();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/baseline/db/current-v48.sqlite"),
+        home.root.join("state.db"),
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(home.root.join("state.db")).unwrap();
+    conn.execute_batch("UPDATE agents SET status='succeeded'; INSERT INTO provider_accounts(account_id,auth_family,secret_ref,status,created_at,updated_at) VALUES ('acct-existing','anthropic','env:EXISTING_KEY','enabled',0,0);").unwrap();
+    drop(conn);
+    let target_bytes = fs::read_to_string(home.root.join("target.toml")).unwrap();
+    fs::write(home.root.join("config.toml"), &target_bytes).unwrap();
+    assert!(
+        agent_run::migrate::require_current_store(&home.root)
+            .unwrap_err()
+            .to_string()
+            .contains("migration_required")
+    );
+    seal(&home.root.join("old-release"), 48);
+    let before = application_rows(&home.root);
+    let before_history = history(&home.root);
+    let (ok, result) = run(
+        &home.root,
+        &[
+            "config",
+            "migrate",
+            "--target-config",
+            &home.path("target.toml"),
+            "--apply",
+            "--from-release",
+            &home.path("old-release"),
+        ],
+        false,
+    );
+    assert!(ok, "{result}");
+    assert_eq!(i64::from(version(&home.root)), agent_run_store::VERSION);
+    assert_eq!(history(&home.root), before_history);
+    let conn = rusqlite::Connection::open(home.root.join("state.db")).unwrap();
+    let (rows, tagged): (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM subagents)+(SELECT COUNT(*) FROM context_samples),\
+             (SELECT COUNT(*) FROM messages WHERE subagent_id IS NOT NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, tagged), (0, 0));
+    drop(conn);
+    let snapshot = result["snapshot"].as_str().unwrap();
+    let (ok, result) = run(
+        &home.root,
+        &["config", "rollback", "--snapshot", snapshot],
+        false,
+    );
+    assert!(ok, "{result}");
+    assert_eq!(version(&home.root), 48);
+    assert_eq!(application_rows(&home.root), before);
+    assert_eq!(history(&home.root), before_history);
+}
+
 /// Missing account references and a live service-manager lock refuse before changing the source pair.
 #[test]
 fn v2_migration_refuses_invalid_target_and_live_manager() {

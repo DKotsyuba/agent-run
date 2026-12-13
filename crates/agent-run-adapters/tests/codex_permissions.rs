@@ -72,6 +72,7 @@ fn fixture(root: &Path, write: bool) -> (Config, Runtime, StartRequest, Profile)
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     (config, runtime, request, profile)
 }

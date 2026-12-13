@@ -70,6 +70,7 @@ fn run_config_dir(home: &Path) -> agent_run_domain::Result<String> {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let host: BTreeMap<String, String> = [("HOME", home), ("PATH", Path::new("/usr/bin"))]
         .into_iter()

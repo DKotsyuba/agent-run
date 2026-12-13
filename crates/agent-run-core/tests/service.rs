@@ -66,6 +66,7 @@ fn identity(home: &common::Home, request: &agent_run_domain::domain::StartReques
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let policy = policy::evaluate(&request.runtime, runtime, &profile);
     serde_json::to_value(agent_run_core::service::LaunchIdentity {
@@ -263,6 +264,7 @@ fn python_test_service_required_unsupported_policy_refuses_admission() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::ExternalNetworkIsolation]),
+        subagents: false,
     };
     let policy = policy::evaluate("mock", runtime, &profile);
     assert!(policy.admit().is_err());
@@ -307,6 +309,7 @@ fn python_test_service_live_plugin_cannot_satisfy_immutability() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::PluginImmutability]),
+        subagents: false,
     };
     let mut configured = runtime.clone();
     configured.plugins.push(home.path.join("plugin"));
@@ -385,6 +388,7 @@ fn python_test_service_claude_account_uses_private_credential_home() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let env = agent_run_core::adapters::materialize::environment(
         &home.config,

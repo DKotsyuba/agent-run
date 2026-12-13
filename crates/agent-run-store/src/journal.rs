@@ -450,6 +450,7 @@ fn prepare_message_fragment_with_access(
         error: error.map(|(failed, source)| (failed, source.to_owned())),
         turn_ref: None,
         parent_ref: None,
+        subagent: None,
     })
 }
 
@@ -470,6 +471,18 @@ fn valid_parent_ref(parent: &str) -> bool {
     !parent.trim().is_empty()
         && parent.len() <= MAX_TURN_REF_BYTES
         && !parent.chars().any(char::is_control)
+}
+
+/// Attributes a prepared transcript fragment to one native subagent row.
+/// Events are left unchanged.
+pub fn with_subagent(
+    mut fragment: crate::ops::JournalFragment,
+    id: &str,
+) -> crate::ops::JournalFragment {
+    if let crate::ops::JournalFragment::Message { subagent, .. } = &mut fragment {
+        *subagent = Some(id.to_owned());
+    }
+    fragment
 }
 
 /// Attaches the native model-response reference (assistant and tool-call
@@ -539,7 +552,13 @@ impl Store<'_> {
                 error,
                 turn_ref,
                 parent_ref,
+                subagent,
             } => {
+                if subagent.as_deref().is_some_and(|id| {
+                    !agent_run_domain::subagents::valid_id(id) || attempt.is_none()
+                }) {
+                    return Err(invalid("invalid transcript subagent reference"));
+                }
                 if turn_ref
                     .as_deref()
                     .is_some_and(|value| !valid_turn_ref(role, value))
@@ -590,8 +609,8 @@ impl Store<'_> {
                     }
                 }
                 tx.execute(
-                    "INSERT INTO messages(agent_id,attempt_id,at,role,name,content,raw_ref,error,error_source,content_complete,root_agent_id,turn_ref,parent_tool_ref) \
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?1),?11,?12)",
+                    "INSERT INTO messages(agent_id,attempt_id,at,role,name,content,raw_ref,error,error_source,content_complete,root_agent_id,turn_ref,parent_tool_ref,subagent_id) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?1),?11,?12,?13)",
                     params![
                         id.as_str(),
                         attempt,
@@ -604,7 +623,8 @@ impl Store<'_> {
                         error.as_ref().map(|(_, source)| source.as_str()),
                         content_complete,
                         turn_ref,
-                        parent_ref
+                        parent_ref,
+                        subagent
                     ],
                 )?;
                 let seq = tx.last_insert_rowid();

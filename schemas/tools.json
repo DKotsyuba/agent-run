@@ -345,6 +345,13 @@
         "limit": {
           "type": "integer"
         },
+        "subagent_id": {
+          "description": "Subagent selection: omitted reads root rows only; a subagent_id from the subagents tool reads that subagent's rows; \"*\" reads every row tagged with subagent_id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tail_blocks": {
           "maximum": 200,
           "minimum": 1,
@@ -1055,5 +1062,52 @@
       "type": "object"
     },
     "name": "rate"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read the native subagents an execution spawned (Codex; Claude Code roles that opt in with subagents = true), depth-first with parent links: label, model, effort, history (fresh/forked), status, timing, task, final answer, usage and context-window use, plus the root thread's context. sequence selects an execution (latest when omitted); include_history adds context_history points (at most 512 per thread, compactions kept); include_hidden adds internal review/compact threads. tracking is \"codex_v1\", \"claude_v1\" or \"unavailable\" (no tracking evidence). Read a subagent's transcript with transcript {subagent_id}. Native thread ids are never exposed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "description": "Stable agent ID returned by start; remains unchanged across resumes.",
+          "type": "string"
+        },
+        "include_hidden": {
+          "default": false,
+          "type": "boolean"
+        },
+        "include_history": {
+          "default": false,
+          "type": "boolean"
+        },
+        "limit": {
+          "maximum": 256,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sequence": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "type": "object"
+    },
+    "name": "subagents"
   }
 ]
