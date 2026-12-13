@@ -343,9 +343,8 @@ fn clear_journal(home: &Path) -> Result<()> {
 /// transaction (crash-safe through SQLite's own journal) whose destination is
 /// the lease itself, then checkpoints so the main file carries the result.
 /// The lease stays held throughout and afterwards.
-fn replace_db(live: &mut Connection, source: &Path) -> Result<()> {
-    let from = read_only_at(source)?;
-    let done = rusqlite::backup::Backup::new(&from, live)?.step(-1)?;
+fn replace_db(live: &mut Connection, source: &Connection) -> Result<()> {
+    let done = rusqlite::backup::Backup::new(source, live)?.step(-1)?;
     if !matches!(done, rusqlite::backup::StepResult::Done) {
         return Err(invalid("state database replacement did not complete"));
     }
@@ -596,7 +595,7 @@ fn migrate_input(
     // The target is built on a staged copy; the live pair is still untouched.
     let stage = root.join(format!("{name}.stage"));
     std::fs::DirBuilder::new().mode(0o700).create(&stage)?;
-    let target_digest = (|| {
+    let target_evidence = (|| {
         std::fs::copy(dir.join("state.db"), stage.join("state.db"))?;
         std::fs::set_permissions(
             stage.join("state.db"),
@@ -613,10 +612,11 @@ fn migrate_input(
         ProviderConfig::parse(&rendered, home)?.resolve_catalog(store.list_accounts()?)?;
         drop(session);
         checkpoint("staged")?;
-        content_digest(&read_only_at(&stage.join("state.db"))?)
+        let staged = read_only_at(&stage.join("state.db"))?;
+        Ok((content_digest(&staged)?, schema_digest(&staged)?))
     })();
-    let target_digest = match target_digest {
-        Ok(digest) => digest,
+    let (target_digest, target_schema_digest) = match target_evidence {
+        Ok(evidence) => evidence,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&stage);
             return Err(error);
@@ -627,6 +627,7 @@ fn migrate_input(
         "snapshot": dir,
         "source_state_sha256": source_digest,
         "target_state_sha256": target_digest,
+        "target_schema_sha256": target_schema_digest,
         "v1_config_sha256": fs::sha256(&config_bytes),
         "v2_config_sha256": fs::sha256(rendered.as_bytes()),
     });
@@ -665,7 +666,7 @@ fn migrate_input(
             let _ = std::fs::remove_dir_all(&stage);
             Ok(json!({"applied": true, "snapshot": dir, "record": applied, "plan": summary}))
         }
-        Err(error) => match recover(home, &mut live, &dir, &journal) {
+        Err(error) => match recover(home, &mut live, &dir, &manifest, &journal, &config_bytes) {
             Ok(()) => {
                 clear_journal(home)?;
                 let _ = std::fs::remove_dir_all(&stage);
@@ -699,7 +700,7 @@ fn publish(
     journal: &Value,
 ) -> Result<Value> {
     let expect = |key: &str| journal[key].as_str().unwrap_or_default().to_owned();
-    replace_db(live, &stage.join("state.db"))?;
+    replace_db(live, &read_only_at(&stage.join("state.db"))?)?;
     checkpoint("after_db")?;
     if std::fs::read(home.join("config.toml"))? != config_bytes {
         return Err(invalid(
@@ -711,6 +712,7 @@ fn publish(
     let record = json!({
         "v2_config_sha256": fs::sha256(rendered.as_bytes()),
         "state_content_sha256": expect("target_state_sha256"),
+        "state_schema_sha256": expect("target_schema_sha256"),
         "applied_at": crate::domain::now(),
     });
     write_new(
@@ -720,34 +722,132 @@ fn publish(
     Ok(record)
 }
 
-/// Returns the pair to the snapshot's original config and source database, touching
-/// each side only while it provably is this operation's own state: the
-/// config only when it equals the recorded v2 bytes (v1 is left alone, any
-/// other content is a third-party edit and is kept), the database only when
-/// every row equals the recorded target (a source-equal database is already
-/// restored; any other content refuses). Refuses with active agents.
-fn recover(home: &Path, live: &mut Connection, snapshot: &Path, journal: &Value) -> Result<()> {
-    let expect = |key: &str| journal[key].as_str().unwrap_or_default().to_owned();
+/// Hashes catalog definitions independently of row content or physical page layout.
+fn schema_digest(conn: &Connection) -> Result<String> {
+    let mut statement =
+        conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
+    let definitions: Vec<(String, String, String, Option<String>)> = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(fs::sha256(&serde_json::to_vec(&definitions)?))
+}
+
+/// Reconstructs the target schema for older applied records that predate its digest.
+/// Runs the same numbered migrations on a private copy of the verified source;
+/// the account mapping changes target rows but does not change catalog definitions.
+fn legacy_target_schema(
+    backup: &Connection,
+    snapshot: &Path,
+    target_version: i64,
+) -> Result<String> {
+    let parent = snapshot
+        .parent()
+        .ok_or_else(|| invalid("snapshot must have a parent directory"))?;
+    let scratch = parent.join(format!(".schema-proof-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    let result = (|| {
+        let path = scratch.join("state.db");
+        backup.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        let copy = Connection::open(&path)?;
+        let mut version = agent_run_store::migrations::version_of(&copy)?;
+        for &(next, sql) in agent_run_store::migrations::pending_files() {
+            if next > version && next <= target_version {
+                agent_run_store::migrations::apply_one(&copy, &path, next, sql)?;
+                version = next;
+            }
+        }
+        if version != target_version {
+            return Err(invalid("cannot reconstruct the recorded target schema"));
+        }
+        schema_digest(&copy)
+    })();
+    let cleanup = std::fs::remove_dir_all(&scratch);
+    let digest = result?;
+    cleanup?;
+    Ok(digest)
+}
+
+/// Verifies the source or published target version, catalog and rows.
+/// Returns the verified target catalog digest only when database replacement is needed.
+fn verified_restore_target(
+    live: &Connection,
+    backup: &Connection,
+    snapshot: &Path,
+    manifest: &Value,
+    journal: &Value,
+) -> Result<Option<String>> {
     let (digest, active) = live_state(live)?;
     if active > 0 {
         return Err(invalid("active agents must finish before rollback"));
     }
-    let source = expect("source_state_sha256");
-    if digest != source && digest != expect("target_state_sha256") {
+    let version: i64 = live.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let source_version: i64 = backup.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if Some(source_version) != manifest["source_schema_version"].as_i64() {
         return Err(invalid(
-            "state changed after migration (rows written); rollback cannot preserve them",
+            "snapshot database schema does not match its manifest",
         ));
     }
-    let current = fs::sha256(&std::fs::read(home.join("config.toml"))?);
-    if current == expect("v2_config_sha256") {
-        let v1 = std::fs::read(snapshot.join("config.v1.toml"))?;
-        fs::Dir::open(home)?.write(Path::new("config.toml"), &v1, 0o600)?;
+    let is_source = version == source_version;
+    let is_target = Some(version) == manifest["target_schema_version"].as_i64();
+    if !is_source && !is_target {
+        return Err(invalid("state database schema changed after migration"));
     }
-    if digest != source {
-        replace_db(live, &snapshot.join("state.db"))?;
-        if live_state(live)?.0 != source {
+    if is_source && Some(digest.as_str()) == journal["source_state_sha256"].as_str() {
+        if schema_digest(live)? != schema_digest(backup)? {
+            return Err(invalid("database definitions do not match the snapshot"));
+        }
+        return Ok(None);
+    }
+    if is_target && Some(digest.as_str()) == journal["target_state_sha256"].as_str() {
+        let schema = schema_digest(live)?;
+        let expected = match &journal["target_schema_sha256"] {
+            Value::Null => legacy_target_schema(backup, snapshot, version)?,
+            Value::String(digest) => digest.clone(),
+            _ => return Err(invalid("invalid target schema digest in migration record")),
+        };
+        if schema != expected {
+            return Err(invalid(
+                "state database definitions changed after migration",
+            ));
+        }
+        return Ok(Some(schema));
+    }
+    Err(invalid(
+        "state changed after migration (rows written); rollback cannot preserve them",
+    ))
+}
+
+/// Restores the source pair, checking the database version, definitions and rows before
+/// reporting success. On interrupted apply, a third-party config edit is preserved.
+fn recover(
+    home: &Path,
+    live: &mut Connection,
+    snapshot: &Path,
+    manifest: &Value,
+    journal: &Value,
+    source_config: &[u8],
+) -> Result<()> {
+    let backup = read_only_at(&snapshot.join("state.db"))?;
+    if verified_restore_target(live, &backup, snapshot, manifest, journal)?.is_some() {
+        replace_db(live, &backup)?;
+        let version: i64 = live.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let digest = content_digest(live)?;
+        if Some(version) != manifest["source_schema_version"].as_i64()
+            || Some(digest.as_str()) != journal["source_state_sha256"].as_str()
+            || schema_digest(live)? != schema_digest(&backup)?
+        {
             return Err(invalid("restored database does not match the snapshot"));
         }
+    }
+    let current = fs::sha256(&std::fs::read(home.join("config.toml"))?);
+    if Some(current.as_str()) == journal["v2_config_sha256"].as_str() {
+        fs::Dir::open(home)?.write(Path::new("config.toml"), source_config, 0o600)?;
     }
     Ok(())
 }
@@ -760,9 +860,9 @@ fn recover(home: &Path, live: &mut Connection, snapshot: &Path, journal: &Value)
 /// recorded old release still verifies with its recorded binary and
 /// `SHA256SUMS` digests, and there is proof of what this snapshot published:
 /// its applied record or its own journal. The live config must equal the
-/// snapshot's v1 or v2 bytes and every live row the recorded source or target
-/// digest, with no active agent — a matching config alone never authorizes
-/// replacing the database. The operation itself is journalled, so an
+/// snapshot's v1 or v2 bytes, and the live database must have the recorded
+/// source or target schema version with its corresponding row digest and no
+/// active agents. The operation itself is journalled, so an
 /// interrupted rollback is resumed by rerunning it.
 pub fn rollback(home: &Path, snapshot: &Path) -> Result<Value> {
     let dir: PathBuf = snapshot.to_path_buf();
@@ -805,7 +905,7 @@ pub fn rollback(home: &Path, snapshot: &Path) -> Result<Value> {
             ));
         }
     }
-    let journal = match pending {
+    let mut journal = match pending {
         Some(journal) => journal,
         None => {
             let applied: Value = serde_json::from_slice(
@@ -817,6 +917,7 @@ pub fn rollback(home: &Path, snapshot: &Path) -> Result<Value> {
                 "snapshot": dir,
                 "source_state_sha256": manifest["state_content_sha256"],
                 "target_state_sha256": applied["state_content_sha256"],
+                "target_schema_sha256": applied["state_schema_sha256"],
                 "v1_config_sha256": manifest["v1_config_sha256"],
                 "v2_config_sha256": manifest["v2_config_sha256"],
             })
@@ -824,28 +925,30 @@ pub fn rollback(home: &Path, snapshot: &Path) -> Result<Value> {
     };
     // Every precondition is checked before the journal is (re)written, so a
     // refusal leaves the home exactly as found.
-    let current = fs::sha256(&std::fs::read(home.join("config.toml"))?);
-    if current != expect(&journal, "v1_config_sha256")
-        && current != expect(&journal, "v2_config_sha256")
-    {
-        return Err(invalid(
-            "config.toml changed after migration; rollback would discard it",
-        ));
-    }
-    let (digest, active) = live_state(&live)?;
-    if active > 0 {
-        return Err(invalid("active agents must finish before rollback"));
-    }
-    if digest != expect(&journal, "source_state_sha256")
-        && digest != expect(&journal, "target_state_sha256")
-    {
-        return Err(invalid(
-            "state changed after migration (rows written); rollback cannot preserve them",
-        ));
+    let config = home.join("config.toml");
+    let check_config = |journal: &Value| -> Result<()> {
+        let current = fs::sha256(&std::fs::read(&config)?);
+        if current != expect(journal, "v1_config_sha256")
+            && current != expect(journal, "v2_config_sha256")
+        {
+            return Err(invalid(
+                "config.toml changed after migration; rollback would discard it",
+            ));
+        }
+        Ok(())
+    };
+    check_config(&journal)?;
+    let backup = read_only_at(&dir.join("state.db"))?;
+    if let Some(schema) = verified_restore_target(&live, &backup, &dir, &manifest, &journal)? {
+        journal["target_schema_sha256"] = json!(schema);
     }
     checkpoint("rollback_checked")?;
+    check_config(&journal)?;
     write_journal(home, &journal)?;
-    recover(home, &mut live, &dir, &journal)?;
+    recover(home, &mut live, &dir, &manifest, &journal, &v1)?;
+    if std::fs::read(&config)? != v1 {
+        return Err(invalid("rollback did not restore the expected config.toml"));
+    }
     clear_journal(home)?;
     drop(live);
     let _ = std::fs::remove_dir_all(dir.with_extension("stage"));

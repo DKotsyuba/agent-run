@@ -150,6 +150,7 @@ fn role(root: &Path, network: bool) -> ResolvedRolePlan {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
     };
     resolve_role_plan(&profile, root, &BTreeMap::new(), "account", Some("work")).unwrap()
 }
@@ -202,6 +203,7 @@ fn research_native_plans_remove_command_and_inherited_tools() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::ResearchToolsOnly]),
+        subagents: false,
     };
     let legacy: agent_run_domain::domain::StartRequest = serde_json::from_value(serde_json::json!({
         "runtime":"legacy","model":"sonnet","profile":"research","task":"Research","workdir":root
@@ -376,6 +378,7 @@ fn claude_provider_uses_frozen_role_as_plugin_skill_allowlist() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
     };
     let role = resolve_role_plan(
         &profile,
@@ -632,6 +635,7 @@ connection = {{ kind = "native" }}
         mcp: vec!["needs-api".into()],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
     };
     let conflict_role = resolve_role_plan(
         &profile,
@@ -1989,6 +1993,7 @@ fn skill_profile(skills: &[&str]) -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
     }
 }
 
@@ -2351,6 +2356,7 @@ fn managed_selector_is_opt_in_and_materializes_both_profiles() {
         mcp: vec!["pool".into()],
         mcp_tools: BTreeMap::new(),
         required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
     };
     let role = resolve_role_plan(&profile, &root, &config.mcp, "account", Some("work")).unwrap();
     assert!(
@@ -2554,6 +2560,7 @@ fn managed_codex_code_mode_requires_the_pinned_package_host() {
             mcp: vec![server.into()],
             mcp_tools: BTreeMap::new(),
             required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+            subagents: false,
         };
         let role =
             resolve_role_plan(&profile, &root, &config.mcp, "account", Some("work")).unwrap();
@@ -2819,6 +2826,7 @@ fn third_party_mcp_private_environment_is_refused() {
         mcp: vec!["foreign".into()],
         mcp_tools: BTreeMap::new(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let role = resolve_role_plan(&profile, &root, &config.mcp, "account", Some("work")).unwrap();
     let catalog = catalog(&config);
@@ -2905,6 +2913,7 @@ fn managed_launch_receives_only_the_pool_hook_beside_a_leader_hook() {
         mcp: vec!["pool".into()],
         mcp_tools: BTreeMap::new(),
         required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
     };
     let managed = resolve_role_plan(&profile, &root, &config.mcp, "account", Some("work")).unwrap();
     for harness in [HarnessId::ClaudeCode, HarnessId::Codex] {
@@ -3397,4 +3406,112 @@ fn opencode_plugin_with_symlink_is_refused_at_materialization() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("snapshot entry must be regular"));
+}
+
+/// Claude Code native subagents are a frozen per-role opt-in: only an
+/// opted-in role gets `Agent` in `--tools`/`--allowedTools`; the default
+/// payload carries no `subagents` key (historical digests hold), the flag
+/// survives the payload round trip, and Codex launches are unchanged.
+#[test]
+fn claude_subagents_follow_the_frozen_role_opt_in() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let config = config(&root, &fake_engine(&root));
+    let account_home = agent_run_adapters::materialize::account_home(
+        &root,
+        agent_run_config::config::Adapter::Codex,
+        "work",
+    );
+    fs::create_dir_all(&account_home).unwrap();
+    fs::write(account_home.join("auth.json"), "{}\n").unwrap();
+    fs::set_permissions(
+        account_home.join("auth.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let catalog = catalog(&config);
+    let default_role = role(&root, false);
+    assert!(!default_role.subagents);
+    assert!(default_role.to_payload().get("subagents").is_none());
+    let mut profile = Profile {
+        name: "review".into(),
+        body: "Review safely.".into(),
+        write: false,
+        network: false,
+        revision: "1".into(),
+        canonical: true,
+        allow_external_read_roots: false,
+        read_roots: vec![],
+        skills: vec![],
+        mcp: vec![],
+        mcp_tools: Default::default(),
+        required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: true,
+    };
+    let opted =
+        resolve_role_plan(&profile, &root, &BTreeMap::new(), "account", Some("work")).unwrap();
+    assert!(opted.subagents);
+    assert_eq!(opted.to_payload()["subagents"], true);
+    assert_ne!(opted.config_revision, default_role.config_revision);
+    assert!(
+        ResolvedRolePlan::from_payload(&opted.to_payload())
+            .unwrap()
+            .subagents
+    );
+    let mut forged = default_role.to_payload();
+    forged["subagents"] = serde_json::json!(false);
+    assert!(ResolvedRolePlan::from_payload(&forged).is_err());
+    profile.required_constraints = BTreeSet::from([Constraint::ResearchToolsOnly]);
+    profile.network = true;
+    assert!(profile.validate_research().is_err());
+
+    for (role, expect_agent) in [(&default_role, false), (&opted, true)] {
+        for (provider, model, account) in [
+            ("claude-main", "sonnet", "acct-claude"),
+            ("codex-plus", "gpt", "acct-native"),
+        ] {
+            let run_home = root.join(format!("{provider}-{expect_agent}"));
+            let provider: ProviderId = provider.parse().unwrap();
+            let account_id = account.parse().unwrap();
+            let (_, digest) = materialize_selected(
+                &config,
+                &catalog,
+                &provider,
+                model,
+                &account_id,
+                role,
+                &root,
+                &run_home,
+                &root,
+            )
+            .unwrap();
+            let authority =
+                make_authority(&catalog, &provider, model, role, &root, digest, account);
+            let plan = plan_selected(
+                &config,
+                &catalog,
+                &authority,
+                &account_id,
+                &run_home,
+                &root,
+                &BTreeMap::from([("HOME".into(), root.display().to_string())]),
+                &FakeReader,
+                "task",
+                None,
+            )
+            .unwrap();
+            if provider.as_str() == "codex-plus" {
+                assert_eq!(plan.launch.args, ["app-server"]);
+                continue;
+            }
+            let value = |flag: &str| {
+                plan.launch.args[plan.launch.args.iter().position(|arg| arg == flag).unwrap() + 1]
+                    .clone()
+            };
+            let lists = |flag: &str| value(flag).split(',').any(|tool| tool == "Agent");
+            assert_eq!(lists("--tools"), expect_agent);
+            assert_eq!(lists("--allowedTools"), expect_agent);
+            assert!(!lists("--disallowedTools"));
+        }
+    }
 }

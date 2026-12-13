@@ -90,6 +90,7 @@ fn adapter_selection_checks_identity_and_capabilities_before_runtime_use() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: Default::default(),
+        subagents: false,
     };
     let request: StartRequest = serde_json::from_value(json!({
         "runtime": "codex",

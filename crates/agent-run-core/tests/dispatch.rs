@@ -23,6 +23,7 @@ fn identity(home: &common::Home) -> Value {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     serde_json::to_value(LaunchIdentity {
         rust_identity_version: 1,

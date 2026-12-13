@@ -1,0 +1,44 @@
+{
+  "absent": {
+    "id": "request",
+    "result": {
+      "version": 2,
+      "store_id": "00000000-0000-4000-8000-000000000001",
+      "producer_scope": "scope",
+      "effect_id": "effect",
+      "effect_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "absent",
+      "protocol": null,
+      "native_id": null,
+      "reason": null
+    }
+  },
+  "aborted": {
+    "id": "request",
+    "result": {
+      "version": 2,
+      "store_id": "00000000-0000-4000-8000-000000000001",
+      "producer_scope": "scope",
+      "effect_id": "effect",
+      "effect_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "aborted",
+      "protocol": null,
+      "native_id": null,
+      "reason": null
+    }
+  },
+  "accepted": {
+    "id": "confirm",
+    "result": {
+      "version": 2,
+      "store_id": "00000000-0000-4000-8000-000000000001",
+      "producer_scope": "pool/store/pool/member",
+      "effect_id": "confirmed",
+      "effect_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "accepted",
+      "protocol": "codex_turn",
+      "native_id": "turn-id",
+      "reason": null
+    }
+  }
+}

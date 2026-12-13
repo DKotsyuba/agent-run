@@ -829,7 +829,7 @@ fn the_notice_needs_a_visible_tier_row() {
 
 // --- Owner reserve ---
 
-/// At or below 10% no Claude row starts; above it the burn window still recommends.
+/// The guide withholds a Claude recommendation at or below 10% and can recommend above it.
 #[test]
 fn claude_rows_respect_the_ten_percent_owner_reserve() {
     let home = home();
@@ -841,8 +841,8 @@ fn claude_rows_respect_the_ten_percent_owner_reserve() {
         Some("codex / gpt-6.2-astra / xhigh"),
         "{lines:?}"
     );
-    assert!(lines.contains(&"S · blocked claude / claude-opus-5-5 / max — blocked: owner reserve (10% left; starts need more than 10%)".to_owned()), "{lines:?}");
-    // Both ordered Claude accounts at 5% and 10%: nothing starts.
+    assert!(lines.contains(&"S · blocked claude / claude-opus-5-5 / max — blocked: owner reserve (10% left; recommendation needs more than 10%)".to_owned()), "{lines:?}");
+    // Neither ordered Claude account qualifies for a recommendation at 5% or 10%.
     let mut both = current();
     both[0] = claude("acct-claude-a", 10.0, 8.0, "burn", None);
     let lines = tier_lines(&guide(home.path(), &ModelsQuery::default(), &parse(both)));

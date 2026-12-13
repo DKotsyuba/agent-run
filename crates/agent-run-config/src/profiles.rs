@@ -48,6 +48,11 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_tools: BTreeMap<String, Vec<String>>,
     pub required_constraints: BTreeSet<Constraint>,
+    /// Canonical opt-in that lets a Claude Code worker launch native
+    /// subagents (the `Agent` tool), each tracked as a subagent row. The
+    /// `false` default is omitted so historical snapshots keep their bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagents: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +67,8 @@ struct Meta {
     /// [`declared_server`].
     mcp: Option<Vec<toml::Value>>,
     required_constraints: Option<Vec<Constraint>>,
+    /// Optional canonical opt-in for native Claude Code subagents.
+    subagents: Option<bool>,
 }
 
 /// Extracts one front-matter MCP selection.
@@ -196,6 +203,7 @@ impl Profile {
             && (self.write
                 || !self.network
                 || self.allow_external_read_roots
+                || self.subagents
                 || !self.read_roots.is_empty()
                 || self
                     .mcp
@@ -204,7 +212,7 @@ impl Profile {
                 || self.skills.iter().any(|skill| skill != "role-research"))
         {
             return Err(invalid(
-                "research requires hosted web, read-only native grants, no external roots and no user MCP/delegation skills",
+                "research requires hosted web, read-only native grants, no external roots, no subagents and no user MCP/delegation skills",
             ));
         }
         Ok(())
@@ -232,6 +240,7 @@ pub fn parse(text: &str, request: &StartRequest) -> Result<Profile> {
                 skills: None,
                 mcp: None,
                 required_constraints: None,
+                subagents: None,
             },
             text,
         )
@@ -252,7 +261,8 @@ pub fn parse(text: &str, request: &StartRequest) -> Result<Profile> {
         && (meta.allow_external_read_roots.is_some()
             || meta.skills.is_some()
             || meta.mcp.is_some()
-            || meta.required_constraints.is_some())
+            || meta.required_constraints.is_some()
+            || meta.subagents.is_some())
     {
         return Err(invalid("canonical profile fields require revision"));
     }
@@ -301,6 +311,7 @@ pub fn parse(text: &str, request: &StartRequest) -> Result<Profile> {
         mcp,
         mcp_tools,
         required_constraints,
+        subagents: meta.subagents.unwrap_or(false),
     };
     profile.validate_research()?;
     Ok(profile)

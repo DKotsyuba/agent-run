@@ -4,6 +4,47 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.9
+
+- Avoid reporting a valid numeric Codex compaction limit as a plaintext secret in doctor.
+
+## 0.39.8
+
+- Fix offline rollback when the source and target stores have the same application rows. Rollback verifies the SQLite schema and can restore schema 49 from a verified 0.39.7 migration snapshot with its original applied record.
+- Share the role projection between the model catalog and delegation guide. Guide recommendations use Quota pace and local eligibility, while admission reads Quota again when starting work.
+- Remove retired provider-capacity and Codex version probes. Share the Linux peer environment and tracer checks between Run transports and cover owner-effect receipts with a fixture shared with Bridge.
+
+## 0.39.7
+
+- Root context observations are exposed through `list_agents`, `status` and `subagents` for Codex, Claude Code and OpenCode, independently of native child tracking. A completed Codex execution can use its retained root-thread token observation when a typed sample is unavailable. The context window and percentage stay unknown when the harness did not provide a matching limit.
+
+### Upgrade
+
+Schema 50 extends the context-sample source constraint for OpenCode and keeps existing samples and their ordering. Apply it with the offline paired `config migrate` procedure. To return to a schema-49 release, use `config rollback --snapshot <snapshot>` before switching to that release. Rollback restores the pre-upgrade store and config and refuses after subsequent writes have changed either.
+
+## 0.39.6
+
+### Added
+
+- Subagent tracking (schema 49 adds the `subagents` and `context_samples` tables and `messages.subagent_id`). Each spawned native subagent becomes one `sa-…` row with label, role, model, effort, history, background flag, status, times, turn count, the spawn task, the final answer, usage and its transcript; children of children link to their parent (depth ≤ 16, ≤ 256 rows per attempt). Attribution is closed-world: unknown or foreign threads stay anonymous diagnostics. Rows still open when the attempt ends become `orphaned` with reason `root_finished`, `root_exited`, `cancelled` or `supervisor_lost`. Tracking never fails a run.
+  - Codex (`codex_v1`): every child thread whose parent chain reaches the root thread; transcripts capped at 8 MiB or 20 000 rows per child.
+  - Claude Code (`claude_v1`): a canonical role can set `subagents = true` to give its Claude Code workers the native `Agent` tool (default off). The flag is frozen into the resolved role (omitted when false, so existing role digests are unchanged); a resume is refused when the current role no longer opts in; research roles refuse it and managed Pool roles keep denying `Agent`. Rows come from `Agent` tool calls and the harness's `task_started`/`task_notification` frames; streamed child messages are the child's transcript and usage. Grandchildren are not streamed by Claude Code and carry status, task, report and the reported token total only. A root-level background child counts as an idle-health wait source.
+- New read tool `subagents` (CLI `agent-run subagents <agent_id>`, MCP and socket): the depth-first tree of one execution, with task, final answer, usage, context and optional context history (`include_history`) and hidden review/compact threads (`include_hidden`). `docs/api.md` documents it as the Hub read contract.
+- `transcript` and `transcript_exact` accept `subagent_id` (CLI `--subagent`). The id of one subagent selects its rows. `*` selects every row, each tagged with `subagent_id`. Without the selector only root rows are returned.
+- Context-window usage. A sample is recorded per completed turn and per compaction, for the root and every tracked Codex child, and once per streamed Claude child at its end. `list_agents`/`status` rows gain `context` (current use), `subagents` (summary; omitted without tracking) and `usage_root`.
+- Writer operations 143 `subagent_upsert` and 144 `record_context_sample` (supervisor lane).
+- Operator guide topic `subagents`.
+
+### Changed
+
+- Subagent tokens now count in combined totals: `usage`, `run_stats`, cumulative usage and quota-facing numbers. `usage_root` keeps the root-only figures. Both harnesses report root usage without subagents, so nothing is double counted.
+- An explicit-finish root cannot `finish` while spawned subagents are pending or running. The refusal names them (label and id) and tells the root to wait for them (or close or interrupt them when its tools allow) and then call `finish` again; nothing is recorded. The same refusal stops a Claude subagent's own `finish`, whose MCP call carries no subagent identity. A root process exit or a cancellation still closes the attempt and orphans the open rows.
+- Default `transcript` output no longer includes Claude rows nested under a tool call (`parent_tool_ref`). Task metrics already excluded them.
+
+### Upgrade
+
+State schema 48 → 49 is additive. Like every schema bump it runs offline through the paired procedure: stop admission, let active agents finish, stop the broker and jobs, then run the new binary's `agent-run --home HOME config migrate --target-config <current config> --dry-run` and `--apply --from-release <resolved old release>`, and switch the release. Ordinary commands refuse a schema-48 home with `migration_required` until then. Historical executions read `tracking: unavailable`.
+
 ## 0.39.5
 
 ### Fixed

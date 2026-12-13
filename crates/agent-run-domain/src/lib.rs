@@ -35,6 +35,8 @@ pub mod provider_start;
 pub mod status;
 /// Protocol types of the single resident SQLite writer.
 pub mod storage;
+/// Native subagent tracking and context-window contracts.
+pub mod subagents;
 /// Task-record v1 vocabulary: resume reasons, verdicts and labels.
 pub mod task_record;
 pub mod tools;

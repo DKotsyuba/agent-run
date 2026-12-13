@@ -502,6 +502,7 @@ fn python_test_config_snapshot_binds_revision_without_secret_values() {
         auth_mode: "global".into(),
         auth_reference: None,
         config_revision: "a".repeat(64),
+        subagents: false,
     };
     let home = temporary.path().join("home");
     stdfs::create_dir(&home).expect("home");

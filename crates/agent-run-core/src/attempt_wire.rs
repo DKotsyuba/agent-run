@@ -1805,6 +1805,9 @@ pool_route={{component_store_id="pool-store",route_id="pool-route",worker_uid={u
         crate::attempt_transport::test_peer::wait_build_age(&executable).await;
         let output = dir.path().join("reply");
         let digest = "d".repeat(64);
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/run-owner-effect-v2.json"))
+                .unwrap();
         for (method, scope, expected, expected_error) in [
             ("_owner_effect_lookup_v2", "scope", "absent", None),
             ("_owner_effect_abort_v2", "scope", "aborted", None),
@@ -1872,6 +1875,13 @@ pool_route={{component_store_id="pool-store",route_id="pool-route",worker_uid={u
                 assert_eq!(reply["error"]["code"], code);
                 assert_eq!(reply["error"]["version"], 2);
             } else {
+                assert_eq!(reply["result"]["store_id"], sid.to_string());
+                if scope == "scope" {
+                    let mut normalized = reply.clone();
+                    normalized["result"]["store_id"] =
+                        fixtures[expected]["result"]["store_id"].clone();
+                    assert_eq!(normalized, fixtures[expected]);
+                }
                 assert_eq!(reply["result"]["state"], expected);
                 assert_eq!(reply["result"]["version"], 2);
                 assert_reply_keys(
@@ -1907,8 +1917,10 @@ pool_route={{component_store_id="pool-store",route_id="pool-route",worker_uid={u
         serve_bridge_receipt(stream, &service).await.unwrap();
         assert!(child.wait().await.unwrap().success());
         let reply: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
-        assert_eq!(reply["result"]["state"], "accepted");
-        assert_eq!(reply["result"]["native_id"], "turn-id");
+        assert_eq!(reply["result"]["store_id"], sid.to_string());
+        let mut normalized = reply;
+        normalized["result"]["store_id"] = fixtures["accepted"]["result"]["store_id"].clone();
+        assert_eq!(normalized, fixtures["accepted"]);
         std::fs::write(
             home.path().join("config.toml"),
             config.replace("producer_scope_prefixes=['pool/store/pool/']\n", ""),

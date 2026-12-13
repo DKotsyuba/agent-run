@@ -13,6 +13,8 @@ pub mod batch_receipt;
 /// In-process producer lanes of the resident broker.
 pub mod broker_writer;
 pub mod capacity;
+/// Claude Code native subagent tracking (per-profile opt-in).
+mod claude_subagents;
 pub mod codex;
 mod cold_home;
 /// Durable command result handling shared by supervisor and engine runners.

@@ -146,7 +146,7 @@ pub fn load_journal(conn: &rusqlite::Connection, id: &AgentId) -> Result<Vec<Jou
         "SELECT seq,attempt_id,at,role,name,\
          CASE WHEN role IN ('tool_call','tool_result') THEN content END,\
          raw_ref,error,content_complete,turn_ref,parent_tool_ref \
-         FROM messages WHERE agent_id=? ORDER BY seq",
+         FROM messages WHERE agent_id=? AND subagent_id IS NULL ORDER BY seq",
     )?;
     let rows = statement
         .query_map([id.as_str()], |row| {

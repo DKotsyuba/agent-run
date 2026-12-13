@@ -41,6 +41,7 @@ fn profile(name: &str, write: bool, network: bool, reads: Vec<PathBuf>) -> Profi
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     }
 }
 

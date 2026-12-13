@@ -53,6 +53,7 @@ fn profile() -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: Default::default(),
+        subagents: false,
     }
 }
 
@@ -1981,4 +1982,133 @@ async fn memory_brief_rides_on_start_and_post_compaction_steer() {
             .iter()
             .all(|event| !event.to_string().contains("fixture fact"))
     );
+}
+
+/// Emits one spawned child thread inside the root turn: the spawn call, the
+/// child's start, message, usage and completed turn, all before the root turn
+/// completes. Events travel through the environment so the shell never
+/// interprets their payloads.
+fn subagent_plan() -> LaunchPlan {
+    let mut plan = fake_plan();
+    let events = [
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{
+            "type":"collabAgentToolCall","id":"spawn-1","tool":"spawnAgent",
+            "receiverThreadIds":["child"],"prompt":"review the diff"}}}),
+        json!({"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"thread",
+            "agentNickname":"reviewer","model":"fixture","reasoningEffort":"high"}}}),
+        json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"ct"}}}),
+        json!({"method":"item/completed","params":{"threadId":"child","turnId":"ct","item":{
+            "type":"agentMessage","id":"cm","text":"child says hi"}}}),
+        json!({"method":"thread/tokenUsage/updated","params":{"threadId":"child","turnId":"ct","tokenUsage":{
+            "total":{"inputTokens":40,"outputTokens":6,"totalTokens":46},
+            "last":{"inputTokens":40,"outputTokens":6,"totalTokens":46},
+            "modelContextWindow":1000}}}),
+        json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"ct","status":"completed",
+            "items":[{"type":"agentMessage","id":"cm","text":"child says hi"}]}}}),
+    ];
+    let mut names = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        let name = format!("SUB_EVENT_{index}");
+        plan.environment.insert(name.clone(), event.to_string());
+        names.push(format!("\"${name}\""));
+    }
+    let old = r#"printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"commandExecution"}}}';"#;
+    let script = plan.args[1].replace(old, &format!("printf '%s\\n' {}; {old}", names.join(" ")));
+    assert_ne!(script, plan.args[1]);
+    plan.args[1] = script;
+    plan
+}
+
+/// A spawned Codex child becomes a tracked subagent row with its task, final
+/// answer and usage; its messages are attributed to it and stay out of the
+/// root transcript.
+#[tokio::test]
+async fn codex_subagent_threads_are_tracked_apart_from_the_root() {
+    use agent_run_domain::subagents::{SubagentSelector, SubagentsRequest};
+    let fixture = common::Home::new();
+    let mut request = fixture.request();
+    request.workdir = PathBuf::from(scratch());
+    request.validate().expect("fixture request");
+    let (id, _) = fixture
+        .store()
+        .admit(&request, &fixture.config, &json!({}), None)
+        .expect("admit fixture");
+    let mut store = fixture.store();
+    let record = store.get(&id).expect("admitted row");
+    let attempt = format!("{id}:1");
+    store
+        .conn
+        .execute(
+            "INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active) VALUES(?,?,1,'running','{}',100,1)",
+            (attempt.as_str(), id.as_str()),
+        )
+        .unwrap();
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&fixture.path);
+    let mut persist = harness.supervisor(&fixture.path, prep, &id).await;
+    // Production binds the admitted attempt before the engine runs.
+    persist.bind_attempt(&attempt);
+    let app_home = fixture.path.join("codex-home");
+    fs::private_dir(&app_home).expect("owned Codex home");
+    let mut process = Process::spawn(&subagent_plan()).expect("fake app-server starts");
+
+    let result = codex::run(
+        &mut process,
+        &mut persist,
+        &record,
+        &record,
+        &runtime(fixture.path.join("runtime")),
+        &profile(),
+        &app_home,
+    )
+    .await
+    .expect("fake turn succeeds");
+    persist.flush().await.unwrap();
+    assert_eq!(result.outcome.status, Status::Succeeded);
+
+    let view = store
+        .subagents_view(&SubagentsRequest {
+            agent_id: id.clone(),
+            sequence: None,
+            include_history: false,
+            include_hidden: false,
+            limit: None,
+        })
+        .expect("subagents view");
+    assert_eq!(view.tracking, "codex_v1");
+    assert_eq!(view.items.len(), 1, "{view:?}");
+    let child = &view.items[0];
+    assert_eq!(child.parent_subagent_id, None);
+    assert_eq!(child.label.as_deref(), Some("reviewer"));
+    assert_eq!(child.status, "completed");
+    assert_eq!(child.turn_count, 1);
+    assert_eq!(child.task.as_deref(), Some("review the diff"));
+    assert_eq!(child.final_answer.as_deref(), Some("child says hi"));
+    assert_eq!(child.usage.as_ref().and_then(|u| u.total_tokens), Some(46));
+
+    let text = |page: &serde_json::Value| {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let root = store.transcript(&id, 0, 1000).expect("root page");
+    assert!(
+        !text(&root).iter().any(|c| c.contains("child says hi")),
+        "{root}"
+    );
+    let one = store
+        .transcript_subagents(
+            &id,
+            0,
+            1000,
+            false,
+            &SubagentSelector::One(child.subagent_id.clone()),
+        )
+        .expect("child page");
+    assert_eq!(text(&one), ["child says hi"], "{one}");
+    drop(process.input.take());
+    process.reap().await;
 }

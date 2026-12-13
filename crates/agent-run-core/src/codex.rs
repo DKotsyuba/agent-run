@@ -1,5 +1,7 @@
 /// Model-visible pending-handle evidence shared by fresh and resumed native turns.
 mod native_returns;
+/// Native subagent tracking and context-window samples.
+pub(crate) mod subagents;
 use crate::commands;
 use crate::{
     Result,
@@ -1101,6 +1103,7 @@ async fn run_inner(
     } else {
         grant.request()
     };
+    let mut compact_limit = None;
     if record.request.explicit_finish {
         // Runtime turn semantics belong above task/user text. Preserve the
         // effective configured developer policy; never override base instructions
@@ -1117,6 +1120,7 @@ async fn run_inner(
                     .await?
             }
         };
+        compact_limit = config_compact_limit(&configured);
         params["developerInstructions"] = json!(finish_developer_instructions(&configured)?);
         if record.parent_agent_id.is_some() {
             let policy = params["developerInstructions"]
@@ -1268,6 +1272,16 @@ async fn run_inner(
     }
     process
         .observing(store.runtime_session(&record.id, &tid))
+        .await?;
+    // Subagent tracking (codex_v1) starts with the root thread; the marker
+    // lets readers tell "none spawned" from "tracking unavailable".
+    let mut subagents = subagents::Tracker::new(&tid, compact_limit);
+    process
+        .observing(store.event(
+            &record.id,
+            agent_run_domain::subagents::TRACKING_EVENT,
+            &json!({"tracking": agent_run_domain::subagents::TRACKING_CODEX_V1}),
+        ))
         .await?;
     // The exact wire input (role preamble included) is what native history
     // must later show under this turn's id.
@@ -1896,6 +1910,15 @@ async fn run_inner(
             command_outputs.delta(process, &tid, p);
             continue;
         }
+        // Tracked subagent threads are journaled under their own rows; root
+        // events are only inspected (context samples, spawn facts).
+        let (consumed, actions) = subagents.observe(method, p, crate::domain::now());
+        if !actions.is_empty() {
+            subagents::apply(process, store, &record.id, &mut subagents, actions).await?;
+        }
+        if consumed {
+            continue;
+        }
         if p.get("threadId")
             .and_then(Value::as_str)
             .is_some_and(|id| id != tid)
@@ -2029,6 +2052,11 @@ async fn run_inner(
         if session.notification(&v)?.is_none() {
             record_native_event(process, store, &record.id, method, p).await?;
             continue;
+        }
+        let actions =
+            subagents.observe_root_context(Some(&turn_id), method, p, crate::domain::now());
+        if !actions.is_empty() {
+            subagents::apply(process, store, &record.id, &mut subagents, actions).await?;
         }
         match method {
             "item/agentMessage/delta" => {
@@ -2377,6 +2405,19 @@ async fn run_inner(
             _ => record_native_event(process, store, &record.id, method, p).await?,
         }
     }
+}
+
+/// Auto-compaction threshold from a `config/read` reply, when configured.
+fn config_compact_limit(config: &Value) -> Option<i64> {
+    [
+        "/config/model_auto_compact_token_limit",
+        "/model_auto_compact_token_limit",
+        "/config/modelAutoCompactTokenLimit",
+        "/modelAutoCompactTokenLimit",
+    ]
+    .iter()
+    .find_map(|path| config.pointer(path).and_then(Value::as_i64))
+    .filter(|limit| *limit > 0)
 }
 
 /// Append trusted completion semantics to the effective native developer
@@ -3160,16 +3201,6 @@ fn tool_name(item: &Value) -> Option<String> {
 /// store-side normalization can represent them as unavailable rather than zero.
 fn token_usage_event(total: &Value) -> Value {
     json!({"tokenUsage":{"total":total},"_source":"token_usage_updated"})
-}
-
-pub async fn query(process: &mut Process, method: &str) -> Result<Value> {
-    initialize(process).await?;
-    if method == "model/list" {
-        return Ok(json!({"data":models(process).await?}));
-    }
-    process
-        .rpc(method, json!({}), Duration::from_secs(20))
-        .await
 }
 
 /// Wake an idle thread with turn/start; otherwise reuse the existing steer

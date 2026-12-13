@@ -645,6 +645,7 @@ fn owner_configuration_preserves_restricted_and_ordinary_launches() {
         mcp: vec![],
         mcp_tools: BTreeMap::new(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let settings = BTreeMap::from_iter(
         native_owner::SETTINGS

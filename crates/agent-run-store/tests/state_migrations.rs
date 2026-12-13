@@ -2096,7 +2096,7 @@ fn migration_048_preserves_runtime_layout_and_allows_maintenance() {
             .is_err()
     );
     drop(conn);
-    assert_eq!(migrations::migrate(&path).unwrap(), 48);
+    assert_eq!(migrations::migrate(&path).unwrap(), VERSION);
     let conn = Connection::open(path).unwrap();
     let fields = conn
         .query_row(
@@ -2135,5 +2135,136 @@ fn migration_048_preserves_runtime_layout_and_allows_maintenance() {
             .unwrap(),
         1
     );
+    assert_eq!(schema_objects(&conn), fresh_schema_objects());
+}
+
+/// Schema 49 (0.39.6) upgrades a 0.39.5 (schema 48) store additively:
+/// historical messages keep their content with a NULL `subagent_id`, the
+/// subagent and context tables start empty, historical executions read as
+/// "tracking unavailable", and the closure trigger orphans a still-running
+/// row when its attempt finishes.
+#[test]
+fn migration_049_adds_subagent_tracking_to_a_v48_store() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("state.db");
+    let conn = build_fixture(&path, 48);
+    // The v48 fixture's running execution `…03` owns open attempt `att_03`.
+    conn.execute(
+        "INSERT INTO messages (agent_id, attempt_id, at, role, content) \
+         VALUES ('ag-20260101-000003-0000000003', 'att_03', 1.0, 'user', 'historical message')",
+        [],
+    )
+    .unwrap();
+    assert!(conn.prepare("SELECT subagent_id FROM messages").is_err());
+    let before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    assert_eq!(migrations::migrate(&path).unwrap(), VERSION);
+    let conn = Connection::open(&path).unwrap();
+    let (count, subagent, content): (i64, Option<String>, String) = conn
+        .query_row(
+            "SELECT COUNT(*),MAX(subagent_id),MAX(content) FROM messages \
+             WHERE agent_id='ag-20260101-000003-0000000003' AND content='historical message'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (count, subagent, content.as_str()),
+        (1, None, "historical message")
+    );
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, before);
+    for table in ["subagents", "context_samples"] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    let triggers: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN \
+             ('subagents_close_on_attempt','subagents_close_on_terminal')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(triggers, 2);
+    drop(conn);
+
+    let store = agent_run_store::fixture::open(home.path()).unwrap();
+    let id: agent_run_domain::domain::AgentId = "ag-20260101-000003-0000000003".parse().unwrap();
+    let summary = store.subagent_summary(&id).unwrap();
+    assert_eq!(
+        summary.tracking,
+        agent_run_domain::subagents::TRACKING_UNAVAILABLE
+    );
+    assert_eq!(summary.total, 0);
+    assert_eq!(store.root_context(&id).unwrap(), None);
+    assert_eq!(store.root_usage(&id).unwrap(), None);
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO subagents(id,agent_id,attempt_id,harness,native_ref,depth,kind,status,\
+         started_at,last_activity_at,updated_at) VALUES('sa-0a','ag-20260101-000003-0000000003',\
+         'att_03','claude','toolu_x',1,'spawn','running',2.0,2.0,2.0)",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE attempts SET finished_at=5.0 WHERE id='att_03'", [])
+        .unwrap();
+    let closed: (String, Option<String>, i64) = conn
+        .query_row(
+            "SELECT status,status_reason,terminal FROM subagents WHERE id='sa-0a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    // The fixture execution carries a cancel command, so the reason is `cancelled`.
+    assert_eq!(closed, ("orphaned".into(), Some("cancelled".into()), 1));
+}
+
+/// Upgrading schema 49 preserves root and child samples and their ID allocation.
+#[test]
+fn migration_050_preserves_context_samples_and_accepts_opencode() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("state.db");
+    let conn = build_fixture(&path, 49);
+    conn.execute_batch(
+        "INSERT INTO subagents(id,agent_id,attempt_id,harness,native_ref,depth,kind,status,
+           started_at,last_activity_at,updated_at)
+         VALUES('sa-0a','ag-20260101-000003-0000000003','att_03','claude','toolu_x',
+           1,'spawn','running',2,2,2);
+         INSERT INTO context_samples(seq,agent_id,attempt_id,subagent_id,at,kind,used_tokens,
+           window_tokens,compact_limit_tokens,pre_compaction_tokens,trigger,source) VALUES
+           (1,'ag-20260101-000003-0000000003','att_03',NULL,3,'compaction',NULL,1000,900,930,'auto','claude_compact_boundary'),
+           (2,'ag-20260101-000003-0000000003','att_03','sa-0a',4,'turn',50,1000,NULL,NULL,NULL,'claude_message_usage'),
+           (12,'ag-20260101-000003-0000000003','att_03',NULL,5,'turn',55,1000,NULL,NULL,NULL,'claude_message_usage');
+         DELETE FROM context_samples WHERE seq=12;",
+    ).unwrap();
+    let samples = |conn: &Connection| {
+        conn.query_row(
+            "SELECT json_group_array(json_array(seq,agent_id,attempt_id,subagent_id,at,kind,used_tokens,
+               window_tokens,compact_limit_tokens,pre_compaction_tokens,trigger,source))
+             FROM (SELECT * FROM context_samples ORDER BY seq)",
+            [],
+            |row| row.get::<_, String>(0),
+        ).unwrap()
+    };
+    let before = samples(&conn);
+    let insert = "INSERT INTO context_samples(agent_id,attempt_id,at,kind,used_tokens,source)
+                  VALUES('ag-20260101-000003-0000000003','att_03',6,'turn',100,'opencode_message_usage')";
+    assert!(conn.execute(insert, []).is_err());
+    drop(conn);
+
+    assert_eq!(migrations::migrate(&path).unwrap(), VERSION);
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(samples(&conn), before);
+    conn.execute(insert, []).unwrap();
+    assert_eq!(conn.last_insert_rowid(), 13);
     assert_eq!(schema_objects(&conn), fresh_schema_objects());
 }

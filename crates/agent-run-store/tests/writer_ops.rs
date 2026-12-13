@@ -48,18 +48,18 @@ fn cancel_envelope(kind: &str) -> WriteEnvelope {
     .unwrap()
 }
 
-/// The inventory has 127 active rows with stable, unique wire ids and
+/// The inventory has 129 active rows with stable, unique wire ids and
 /// unique snake-case names, and row 79 is internal-only. Removed rows keep
 /// their ids reserved: none decodes and none is reused.
 #[test]
 fn inventory_is_closed_with_stable_unique_ids() {
     let all = OpKindRef::all();
-    assert_eq!(all.len(), 127);
+    assert_eq!(all.len(), 129);
     let reserved = agent_run_store::ops::RESERVED_WIRE_IDS;
     for (index, kind) in all.iter().enumerate() {
         assert_eq!(
             kind.wire_id() as usize,
-            (1..=142)
+            (1..=144)
                 .filter(|id| !reserved.contains(&(*id as u16)))
                 .nth(index)
                 .unwrap()
@@ -109,7 +109,15 @@ fn inventory_is_closed_with_stable_unique_ids() {
         OpKindRef::from_wire_id(142),
         Some(OpKindRef::SettleWorkerWaits)
     );
-    assert_eq!(OpKindRef::from_wire_id(143), None);
+    assert_eq!(
+        OpKindRef::from_wire_id(143),
+        Some(OpKindRef::SubagentUpsert)
+    );
+    assert_eq!(
+        OpKindRef::from_wire_id(144),
+        Some(OpKindRef::RecordContextSample)
+    );
+    assert_eq!(OpKindRef::from_wire_id(145), None);
     for retired in [4, 5, 6, 7, 47, 48, 49, 50, 51, 54, 55, 58, 95, 103, 104] {
         assert!(reserved.contains(&retired));
         assert_eq!(OpKindRef::from_wire_id(retired), None);
@@ -145,7 +153,7 @@ fn inventory_is_closed_with_stable_unique_ids() {
         .map(|kind| kind.wire_id())
         .collect();
     assert_eq!(internal, vec![79]);
-    assert_eq!(all.iter().filter(|kind| kind.is_remote()).count(), 53);
+    assert_eq!(all.iter().filter(|kind| kind.is_remote()).count(), 55);
 }
 
 /// The static matrix confines worker rows to Worker, broker rows to Broker

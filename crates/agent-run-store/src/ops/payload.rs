@@ -855,6 +855,9 @@ pub enum JournalFragment {
         /// execution's own rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_ref: Option<String>,
+        /// Owning native subagent row (`sa-…`); absent for the root thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
     },
 }
 
@@ -1057,6 +1060,30 @@ pub struct RunStatsRow {
 pub struct PersistRunStats {
     /// Row.
     pub row: RunStatsRow,
+}
+
+/// 143 — insert or update one native subagent row (supervisor).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentUpsert {
+    /// Execution.
+    pub execution: AgentId,
+    /// Attempt that observed the subagent.
+    pub attempt: String,
+    /// Complete observed row state (boxed: it dwarfs the other operations).
+    pub record: Box<crate::subagents::SubagentRecord>,
+}
+
+/// 144 — append one context-window sample of the root or a subagent (supervisor).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordContextSample {
+    /// Execution.
+    pub execution: AgentId,
+    /// Attempt.
+    pub attempt: String,
+    /// Subagent; `None` is the root thread.
+    pub subagent: Option<String>,
+    /// Sample.
+    pub sample: crate::subagents::ContextSample,
 }
 
 /// 44 — register worker catalog proof (worker authority; preflighted).

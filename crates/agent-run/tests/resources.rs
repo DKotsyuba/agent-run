@@ -17,6 +17,7 @@ fn python_doc_topics_are_embedded_and_bounded() {
         "models",
         "releases",
         "migrations",
+        "subagents",
         "troubleshoot",
     ] {
         let text = agent_run::dispatch::doc(topic).expect("declared topic loads");

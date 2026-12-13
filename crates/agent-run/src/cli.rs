@@ -493,6 +493,27 @@ pub enum Command {
         /// Output format; defaults to text on a terminal, JSON otherwise.
         #[arg(long, value_enum)]
         format: Option<TranscriptFormat>,
+        /// Subagent rows: a subagent id from `subagents`, or `*` for every
+        /// row; omitted reads the root agent's rows only.
+        #[arg(long, conflicts_with = "native_history")]
+        subagent: Option<String>,
+    },
+    /// List the native subagents of an execution with usage and context use.
+    Subagents {
+        /// Stable agent id.
+        agent_id: AgentId,
+        /// One-based execution sequence; the latest when omitted.
+        #[arg(long)]
+        sequence: Option<u32>,
+        /// Include context-window history points.
+        #[arg(long)]
+        include_history: bool,
+        /// Include internal review/compact threads.
+        #[arg(long)]
+        include_hidden: bool,
+        /// Maximum items (1..=256).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Prints compact routing guidance for exact provider/profile/model filters.
     DelegationGuide {
@@ -1953,6 +1974,7 @@ fn client_command(command: &Command) -> bool {
             | Command::Status { .. }
             | Command::TranscriptExact { .. }
             | Command::InitialTask { .. }
+            | Command::Subagents { .. }
             | Command::HistoryPins {
                 command: HistoryPinsCommand::List { .. } | HistoryPinsCommand::Release { .. }
             }
@@ -2344,6 +2366,7 @@ struct TranscriptViewer {
     full: bool,
     native_history: Option<PathBuf>,
     format: Option<TranscriptFormat>,
+    subagent: Option<String>,
 }
 
 /// Renders the shared transcript view, retaining local pagination and Ctrl-C behavior.
@@ -2363,6 +2386,7 @@ async fn view_transcript(
         full,
         native_history,
         format,
+        subagent,
     } = options;
     let query = agent_run_domain::transcript::TranscriptQuery {
         cursor,
@@ -2370,6 +2394,7 @@ async fn view_transcript(
         view,
         tail_blocks,
         before_cursor,
+        subagent_id: subagent,
     };
     query.validate()?;
     if native_history.is_some()
@@ -2817,6 +2842,27 @@ async fn run_client_command(
             }
             (output)(&result)?;
         }
+        Command::Subagents {
+            agent_id,
+            sequence,
+            include_history,
+            include_hidden,
+            limit,
+        } => {
+            let request = agent_run_domain::subagents::SubagentsRequest {
+                agent_id,
+                sequence,
+                include_history,
+                include_hidden,
+                limit,
+            };
+            request.validate()?;
+            (output)(
+                &broker
+                    .call("subagents", serde_json::to_value(request)?)
+                    .await?,
+            )?;
+        }
         Command::InitialTask { spec } => {
             let text = if spec == "-" {
                 read_stdin(1024 * 1024)?
@@ -2979,6 +3025,7 @@ async fn run_client_command(
             full,
             native_history,
             format,
+            subagent,
         } => {
             let selection =
                 operator_transcript_selection(broker.as_ref(), &agent_id, run_id.as_ref()).await?;
@@ -3000,6 +3047,7 @@ async fn run_client_command(
                     full,
                     native_history,
                     format,
+                    subagent,
                 },
                 &output,
                 &text_output,
@@ -3272,6 +3320,7 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
             full,
             native_history,
             format,
+            subagent,
         } => {
             let id = dependencies
                 .service
@@ -3294,6 +3343,7 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
                     full,
                     native_history,
                     format,
+                    subagent,
                 },
                 &dependencies.output,
                 &dependencies.text_output,

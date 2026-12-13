@@ -53,6 +53,7 @@ fn profile_writing(write: bool) -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     }
 }
 

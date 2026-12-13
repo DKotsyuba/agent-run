@@ -163,6 +163,23 @@ fn resumed_token_usage(current: Option<&Value>, baseline: Option<&Value>, sessio
     }
 }
 
+/// Adds summed subagent counters to a root snapshot. A root counter the
+/// harness did not report stays unknown; a subagent counter nobody reported
+/// adds nothing.
+fn with_subagents(mut stats: Stats, added: [Option<i64>; 6]) -> Stats {
+    let add = |root: Option<f64>, sub: Option<i64>| match (root, sub) {
+        (Some(root), Some(sub)) => Some(root + sub as f64),
+        (root, _) => root,
+    };
+    stats.input_tokens = add(stats.input_tokens, added[0]);
+    stats.output_tokens = add(stats.output_tokens, added[1]);
+    stats.cache_read_tokens = add(stats.cache_read_tokens, added[2]);
+    stats.cache_write_tokens = add(stats.cache_write_tokens, added[3]);
+    stats.reasoning_tokens = add(stats.reasoning_tokens, added[4]);
+    stats.total_tokens = add(stats.total_tokens, added[5]);
+    stats
+}
+
 /// Parses relevant durable events in sequence order and retains each last payload.
 fn usage_events(
     tx: &rusqlite::Connection,
@@ -237,6 +254,12 @@ pub fn project(
         resumed_token_usage(current.as_ref(), baseline.as_ref(), session)
     } else {
         current.as_ref().map_or_else(empty, token_usage)
+    };
+    // Owner decision (Q2): tracked subagent usage counts in the combined
+    // execution totals; the root-only part stays derivable (`usage_root`).
+    let stats = match crate::subagents::added_usage(conn, id)? {
+        Some(added) => with_subagents(stats, added),
+        None => stats,
     };
     let (started_at, finished_at) = transition_times(conn, id)?;
     let duration_seconds = started_at

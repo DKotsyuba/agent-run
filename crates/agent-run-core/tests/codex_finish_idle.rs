@@ -129,6 +129,7 @@ async fn resume_inventory(
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: Default::default(),
+        subagents: false,
     };
     let grant =
         agent_run_core::codex::Grant::new(&runtime, &row.request, &role, &app_home).unwrap();
@@ -307,6 +308,7 @@ async fn codex_finish_observed_after_idle_settles_the_execution() {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: Default::default(),
+        subagents: false,
     };
     let grant =
         agent_run_core::codex::Grant::new(&runtime, &row.request, &role, &app_home).unwrap();

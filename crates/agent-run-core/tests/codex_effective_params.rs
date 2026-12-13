@@ -496,6 +496,7 @@ fn read_only_profile(read_roots: Vec<PathBuf>) -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     }
 }
 

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 /// Tools added after the frozen Python table: the guide read and native
 /// integration and observation reads, pinned separately.
-const ADDITIVE: [&str; 12] = [
+const ADDITIVE: [&str; 13] = [
     "delegation_guide",
     "rate",
     "agent_integration",
@@ -22,6 +22,7 @@ const ADDITIVE: [&str; 12] = [
     "batch_receipt",
     "transcript_exact",
     "initial_task",
+    "subagents",
 ];
 
 /// Frozen Python tools removed in 0.32.0 when quota presentation moved to
@@ -60,6 +61,7 @@ fn orchestrator_surface_excludes_socket_only_service_methods() {
             "delegation_guide",
             "start_batch",
             "rate",
+            "subagents",
         ]
     );
     let service = [
@@ -539,6 +541,8 @@ fn registry_matches_python_golden_field_by_field() {
             expected["inputSchema"]["properties"]["before_cursor"] = serde_json::json!({
                 "type":["integer","null"],"minimum":1
             });
+            // 0.39: the subagent row selector.
+            expected["inputSchema"]["properties"]["subagent_id"] = serde_json::json!({"type": ["string", "null"], "description": "Subagent selection: omitted reads root rows only; a subagent_id from the subagents tool reads that subagent's rows; \"*\" reads every row tagged with subagent_id."});
         }
         // Preserve the historical schema; research adds exactly one reviewed
         // constraint value to its existing request-side enum.

@@ -25,6 +25,8 @@ struct Fragment {
     message: MessageView,
     /// Original stored inline byte length, before bounded SQLite substring.
     stored_bytes: usize,
+    /// Owning subagent; rows of different threads never join.
+    subagent: Option<String>,
 }
 
 impl Fragment {
@@ -46,6 +48,7 @@ impl Fragment {
                 ..MessageView::default()
             },
             stored_bytes: row.get(11)?,
+            subagent: row.get(12)?,
         })
     }
 
@@ -55,6 +58,7 @@ impl Fragment {
         self.message.raw_ref.is_some()
             && self.execution == other.execution
             && self.attempt == other.attempt
+            && self.subagent == other.subagent
             && self.message.raw_ref == other.message.raw_ref
             && self.message.role == other.message.role
             && self.message.name == other.message.name
@@ -89,7 +93,7 @@ impl Fragment {
 }
 
 /// Selects bounded row content; native fields and internal ownership stay separate.
-const FIELDS: &str = "agent_id,attempt_id,seq,at,role,name,substr(content,1,65536),raw_ref,error,error_source,content_complete,length(CAST(content AS BLOB))";
+const FIELDS: &str = "agent_id,attempt_id,seq,at,role,name,substr(content,1,65536),raw_ref,error,error_source,content_complete,length(CAST(content AS BLOB)),subagent_id";
 
 /// Reads one adjacent row on the excluded side without loading its content.
 /// It supplies only identity/evidence for partial-block boundary decisions.
@@ -165,7 +169,7 @@ impl Store<'_> {
             return Ok(counts);
         }
         let mut statement = self.conn.prepare(
-            "SELECT agent_id,raw_ref,MIN(CASE WHEN role='tool_result' THEN error END),MAX(CASE WHEN role='tool_result' THEN error END),SUM(CASE WHEN role='tool_result' THEN 1 ELSE 0 END),COUNT(error) FROM messages WHERE agent_id IN (SELECT value FROM json_each(?1)) AND role IN ('tool_call','tool_result') GROUP BY agent_id,attempt_id,raw_ref"
+            "SELECT agent_id,raw_ref,MIN(CASE WHEN role='tool_result' THEN error END),MAX(CASE WHEN role='tool_result' THEN error END),SUM(CASE WHEN role='tool_result' THEN 1 ELSE 0 END),COUNT(error) FROM messages WHERE agent_id IN (SELECT value FROM json_each(?1)) AND role IN ('tool_call','tool_result') AND subagent_id IS NULL GROUP BY agent_id,attempt_id,raw_ref"
         )?;
         let ids = serde_json::to_string(&covered_ids)?;
         let mut rows = statement.query([ids])?;
@@ -209,20 +213,22 @@ impl Store<'_> {
         lineage: bool,
     ) -> Result<Value> {
         query.validate()?;
+        let subagents = query.selector()?;
         if query.view == TranscriptView::Raw {
-            return if lineage {
-                self.transcript_lineage(id, query.cursor, query.limit)
-            } else {
-                self.transcript(id, query.cursor, query.limit)
-            };
+            return self.transcript_subagents(id, query.cursor, query.limit, lineage, &subagents);
         }
         let record = self.get(id)?;
         let selected = if lineage { &record.root_agent_id } else { id };
-        let selection = if lineage {
-            "root_agent_id=?1"
-        } else {
-            "agent_id=?1"
-        };
+        let selection = format!(
+            "{} AND {}",
+            if lineage {
+                "root_agent_id=?1"
+            } else {
+                "agent_id=?1"
+            },
+            subagents.sql()
+        );
+        let selection = selection.as_str();
         let reverse = query.tail_blocks.is_some() || query.before_cursor.is_some();
         let cursor = if reverse {
             query.before_cursor.unwrap_or(i64::MAX)
@@ -316,6 +322,9 @@ impl Store<'_> {
                 message.partial_before = Some(false);
                 message.partial_after = Some(false);
                 message.starts_block = Some(true);
+                if subagents.tags() {
+                    message.subagent_id = Some(fragment.subagent.clone());
+                }
                 messages.push(message);
             }
             previous = Some(fragment);

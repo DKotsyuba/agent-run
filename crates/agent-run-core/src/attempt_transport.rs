@@ -20,20 +20,6 @@ pub(crate) struct PeerPin {
 }
 
 #[cfg(target_os = "linux")]
-fn clean_peer_environment(bytes: &[u8]) -> bool {
-    (bytes.is_empty() || bytes.last() == Some(&0))
-        && !bytes
-            .split(|b| *b == 0)
-            .any(|entry| entry.starts_with(b"LD_"))
-}
-#[cfg(target_os = "linux")]
-fn untraced(status: &str) -> bool {
-    let mut values = status
-        .lines()
-        .filter_map(|line| line.strip_prefix("TracerPid:"));
-    matches!((values.next(),values.next()),(Some(value),None) if value.trim()=="0")
-}
-#[cfg(target_os = "linux")]
 fn interpreter(path: &Path) -> bool {
     agent_run_config::provider_config::forbidden_interpreter(path)
 }
@@ -70,27 +56,8 @@ pub(crate) fn verify_peer(stream: &UnixStream, pin: &PeerPin) -> Result<()> {
     if path != pin.executable || interpreter(&path) {
         return Err(reject());
     }
-    let read_peer = || -> Result<()> {
-        let mut environment = Vec::new();
-        std::fs::File::open(format!("/proc/{pid}/environ"))
-            .map_err(|_| reject())?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut environment)
-            .map_err(|_| reject())?;
-        if environment.len() > 1024 * 1024 || !clean_peer_environment(&environment) {
-            return Err(reject());
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(format!("/proc/{pid}/status"))
-            .map_err(|_| reject())?
-            .take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| reject())?;
-        if bytes.len() > 65536 || !std::str::from_utf8(&bytes).ok().is_some_and(untraced) {
-            return Err(reject());
-        }
-        Ok(())
-    };
+    let read_peer =
+        || agent_run_platform::process::check_peer_environment(pid).map_err(|_| reject());
     read_peer()?;
     let link = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| reject())?;
     if link != path {
@@ -1197,14 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_proc_filters_reject_loader_and_tracer_evidence() {
-        assert!(clean_peer_environment(b"PATH=/fixture\0NAME=value\0"));
-        assert!(!clean_peer_environment(b"LD_PRELOAD=/fixture\0"));
-        assert!(!clean_peer_environment(b"LD_PRELOAD\0"));
-        assert!(!clean_peer_environment(b"LD_LIBRARY_PATH=\0"));
-        assert!(untraced("Name:\tx\nTracerPid:\t0\n"));
-        assert!(!untraced("TracerPid:\t42\n"));
-        assert!(!untraced("TracerPid:\t0\nTracerPid:\t0\n"));
+    fn peer_build_filters_reject_interpreters() {
         assert!(interpreter(Path::new("/usr/bin/python3.11")));
         assert!(interpreter(Path::new("/usr/bin/bash")));
         let python = Path::new("/usr/bin/python3");

@@ -285,6 +285,7 @@ pub fn profile(role: &ResolvedRolePlan) -> Profile {
             })
             .collect(),
         required_constraints: role.required_constraints.clone(),
+        subagents: role.subagents,
     };
     if role.worker_mcp {
         profile
@@ -1139,6 +1140,11 @@ fn claude_args(
     }
     if role.network {
         tools.extend(["WebFetch", "WebSearch"]);
+    }
+    // Native subagents are a frozen per-role opt-in; research roles refuse it
+    // at resolution and managed roles keep their own closed inventory.
+    if role.subagents && !research && sealed.harness == HarnessId::ClaudeCode {
+        tools.push("Agent");
     }
     let mut allowed = tools
         .iter()

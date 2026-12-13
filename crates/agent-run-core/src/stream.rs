@@ -118,6 +118,10 @@ pub fn plan_with_environment(
         if role.network {
             tools.extend(["WebFetch".into(), "WebSearch".into()]);
         }
+        // Native subagents are a per-profile opt-in of Claude Code roles.
+        if role.subagents && kind == Adapter::Claude {
+            tools.push("Agent".into());
+        }
         let mut allowed: Vec<String> = tools
             .iter()
             .map(|tool| {
@@ -642,6 +646,7 @@ fn result_failure_kind(subtype: &str, text: Option<&str>) -> &'static str {
 /// this is submission intent, not delivery proof. Cancellation observed after
 /// that commit prevents sending; a failed or partial input write closes stdin and is never
 /// retried. Legacy or unsupported input shapes carry no continuation proof.
+/// This entry point receives Claude Code processes from the harness selector.
 pub async fn run(
     process: &mut Process,
     store: &mut Persist,
@@ -649,7 +654,27 @@ pub async fn run(
     logical_record: &Record,
     initial_input: Option<&str>,
 ) -> Result<EngineResult> {
-    run_inner(process, store, record, logical_record, initial_input, None).await
+    run_inner(
+        process,
+        store,
+        record,
+        logical_record,
+        initial_input,
+        Adapter::Claude,
+        None,
+    )
+    .await
+}
+
+/// Runs a legacy stream with the adapter selected from its verified launch configuration.
+pub(crate) async fn run_legacy(
+    process: &mut Process,
+    store: &mut Persist,
+    record: &Record,
+    initial_input: Option<&str>,
+    adapter: Adapter,
+) -> Result<EngineResult> {
+    run_inner(process, store, record, record, initial_input, adapter, None).await
 }
 
 /// Managed entry point after the selector pins the Pool/worker executables.
@@ -672,6 +697,7 @@ pub(crate) async fn run_managed(
         record,
         logical_record,
         initial_input,
+        Adapter::Claude,
         Some((
             selection,
             config_digest,
@@ -893,6 +919,7 @@ async fn run_inner(
     record: &Record,
     logical_record: &Record,
     initial_input: Option<&str>,
+    adapter: Adapter,
     managed: Option<ManagedClaudeInputs<'_>>,
 ) -> Result<EngineResult> {
     if record.id != logical_record.id
@@ -1077,6 +1104,10 @@ async fn run_inner(
     let mut assistant_redactor = process.stream_redactor();
     let mut saw_delta = false;
     let mut saw_answer = false;
+    let mut root_context =
+        (adapter == Adapter::Claude).then(crate::claude_subagents::RootContext::default);
+    // Native subagents (claude_v1); idle unless the session offers `Agent`.
+    let mut subagents = crate::claude_subagents::Tracker::new();
     // Identity of the assistant message currently being streamed: the native
     // message id from `message_start`, or one producer-owned bounded fallback
     // when the engine omits ids. Every fragment and the completion tail of one
@@ -1126,6 +1157,14 @@ async fn run_inner(
                 process.input.take();
             }
             if closing_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+                if store.bound_attempt().is_some()
+                    && let Some(root_context) = root_context.as_mut()
+                    && let Some(sample) = root_context.flush(crate::domain::now())
+                {
+                    let _ = process
+                        .observing(store.context_sample(&record.id, None, sample))
+                        .await;
+                }
                 process
                     .observing(store.event(
                         &record.id,
@@ -1338,6 +1377,14 @@ async fn run_inner(
                 return Err(error);
             }
             Event::Eof => {
+                if store.bound_attempt().is_some()
+                    && let Some(root_context) = root_context.as_mut()
+                    && let Some(sample) = root_context.flush(crate::domain::now())
+                {
+                    let _ = process
+                        .observing(store.context_sample(&record.id, None, sample))
+                        .await;
+                }
                 process
                     .observing(flush_assistant(
                         store,
@@ -1598,7 +1645,23 @@ async fn run_inner(
             process
                 .observing(store.runtime_session(&record.id, s))
                 .await?;
+            if session.is_some()
+                && let Some(root_context) = root_context.as_mut()
+            {
+                *root_context = crate::claude_subagents::RootContext::default();
+            }
             session = Some(s.into());
+        }
+        // Root observations use the validated session, independently of child tracking.
+        if store.bound_attempt().is_some()
+            && frame_session.is_some()
+            && frame_session == session.as_deref()
+            && let Some(root_context) = root_context.as_mut()
+            && let Some(sample) = root_context.observe(&v, crate::domain::now())
+        {
+            let _ = process
+                .observing(store.context_sample(&record.id, None, sample))
+                .await;
         }
         if let (Some(expected_session), Some(input_id)) =
             (&record.resume_of_runtime_session_id, &initial_input_id)
@@ -1684,6 +1747,14 @@ async fn run_inner(
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let parent_tool = parent_tool.as_deref();
+        // Subagent rows are registered before their nested frames are journaled.
+        if store.bound_attempt().is_some() {
+            let actions = subagents.observe(&v, parent_tool, crate::domain::now());
+            if !actions.is_empty() {
+                crate::claude_subagents::apply(process, store, &record.id, &mut subagents, actions)
+                    .await?;
+            }
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
                 let event = &v["event"];

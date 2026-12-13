@@ -144,6 +144,8 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::FailServiceRestartResume
             | K::RefreshServiceRestart
             | K::ClaimServiceRestart
+            | K::SubagentUpsert
+            | K::RecordContextSample
     )
 }
 
@@ -204,6 +206,8 @@ pub(crate) fn remote_facts(op: &RemoteOp) -> Facts {
         R::PersistRecoveryObservation(op) => attempt(&op.execution, &op.attempt),
         R::FinishTerminal(op) => exec(&op.execution),
         R::PersistRunStats(op) => exec(&op.row.agent_id),
+        R::SubagentUpsert(op) => attempt(&op.execution, &op.attempt),
+        R::RecordContextSample(op) => attempt(&op.execution, &op.attempt),
         R::BindOrchestrator(op) => exec(&op.execution),
         R::BootstrapServiceProcess(op) => (None, None, Some(op.generation.clone())),
         R::ClaimServiceProcessIdentity(op) => (None, None, Some(op.generation.clone())),
@@ -565,6 +569,15 @@ pub(crate) fn run_remote(
             out(store.get(&op.execution)?.status.as_str())
         }
         R::PersistRunStats(op) => out(store.persist_run_stats(&op.row)?),
+        R::SubagentUpsert(op) => {
+            out(store.upsert_subagent(&op.execution, &op.attempt, &op.record)?)
+        }
+        R::RecordContextSample(op) => out(store.record_context_sample(
+            &op.execution,
+            &op.attempt,
+            op.subagent.as_deref(),
+            &op.sample,
+        )?),
         R::AllocateNextAttempt(op) => {
             let catalog = catalog_from(&op.catalog)?;
             let next = store.allocate_next_attempt(&op.execution, &catalog, &op.candidates)?;

@@ -178,6 +178,17 @@ pub struct AgentView {
     /// Latest-execution native invocation counts; historical coverage is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_counts: Option<ToolCountsView>,
+    /// Native subagent summary of this execution; `tracking` is
+    /// `unavailable` when no tracking evidence exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<crate::subagents::SubagentSummaryView>,
+    /// Latest observed context-window use of the root thread, independent of child tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::subagents::ContextView>,
+    /// Root-only token usage of an execution whose combined `usage`
+    /// includes subagents; absent when no subagent usage was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_root: Option<crate::subagents::SubagentUsageView>,
 }
 
 /// Observed native tool invocations of the latest execution only.
@@ -343,6 +354,10 @@ pub struct MessageView {
     /// Safe boundary flag, separating executions/attempts without exposing IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_block: Option<bool>,
+    /// Owning subagent of a row, present only when a subagent selector was
+    /// used; `null` there marks a root row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<Option<String>>,
 }
 
 /// Cursor page of transcript messages; `complete` does not imply a terminal agent.
