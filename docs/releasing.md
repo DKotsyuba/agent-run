@@ -149,7 +149,7 @@ controlled cancellation. SIGKILL or disk failure cannot guarantee a saved result
 
 ## Install or update a sealed runtime
 
-The primary public entry point is the [one-line installer](../README.md#install).
+The primary public entry point is the [one-line installer](setup.md#install).
 It uses gh, curl or wget for downloads and requires trusted gh and jq. It checks
 the exact annotated tag, external manifest, inventory, archive size/hash and
 GitHub attestation before extracting or executing the helper. Archive paths,

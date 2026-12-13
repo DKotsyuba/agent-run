@@ -39,6 +39,22 @@ evidence, process ownership, and secret safety are product requirements.
 - Release directories remain immutable and must pass manifest plus `COMPLETE`
   verification before pointer switching.
 
+## Start here
+
+- Read the [documentation map](docs/index.md), then the
+  [architecture](docs/architecture.md) and [runtime contract](docs/runtime-contract.md)
+  for the behavior you are changing.
+- Trace a command from [the CLI](crates/agent-run/src/cli.rs) or
+  [the transports](crates/agent-run/src/transport/) to the
+  [shared dispatcher](crates/agent-run-core/src/dispatch.rs). Check the public
+  registry in [assets/tools.json](assets/tools.json) and the [API reference](docs/api.md).
+- For storage, start with [sql/schema.sql](sql/schema.sql) and
+  [sql/migrations](sql/migrations/). For worker finish and idle, read
+  [worker completion](docs/worker-completion.md) and [process identity](docs/process-identity.md).
+- Use [recovery](docs/reliability-recovery.md), [Linux access](docs/linux-access-control.md)
+  and [the release runbook](docs/releasing.md) for operational changes.
+  The shared Linux unit lives in [scripts/systemd](scripts/systemd/).
+
 ## Layout
 
 | Path | Responsibility |
@@ -50,6 +66,7 @@ evidence, process ownership, and secret safety are product requirements.
 | `crates/agent-run-adapters` | Codex, Claude, and GLM adapters |
 | `crates/agent-run-core` | service, supervisor, capacity, delivery, doctor |
 | `crates/agent-run-platform` | process, filesystem, and artifact primitives |
+| `crates/sqlite-access` | SQLite connection and access primitives |
 | `xtask` | checks, archives, releases, deployment |
 | `assets/operator_guide` | embedded `agent-run doc` pages |
 | `docs` | public architecture and operations documentation |

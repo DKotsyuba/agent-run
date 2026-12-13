@@ -166,6 +166,12 @@ Watches observe the exact kernel incarnation and grant no process-control
 authority. Registration requires current ancestry or an exact supervisor
 capture from the same attempt. An optional output file must exist at admission.
 
+On Linux, report `target.pid_namespace_inode` with the PID. Obtain the inode
+using `stat -Lc %i /proc/self/ns/pid` in the same shell that reports the PID.
+A private command PID namespace ends with its init process. Keep that job in
+the foreground under an owned command session and retain its session ID. Use
+that session if registration returns `sandbox_pid_namespace_use_owned_command`.
+
 A verified exit can produce a bounded `agent-run/process-completed` notice in
 the same idle native session. The notice carries untrusted process data.
 Cancellation and accepted finish close the wake path. A successor can explicitly

@@ -52,6 +52,9 @@ agent ID and identifies whether the admission requested binding to this caller. 
 omitted from MCP responses. The operator socket and CLI expose `capabilities`
 and `answer_chunk`. Answer chunks are capped at 128 KiB before escaping.
 
+For chunked retrieval, use the SHA-256 of the sealed answer bytes. The worker
+finish receipt hashes the canonical finish request instead.
+
 An oversized verified `answer` instead returns bounded metadata, including its
 execution sequence and answer SHA-256, and links the existing local artifact
 when its managed path is recognizable. The file link requires host filesystem

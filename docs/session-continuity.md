@@ -40,6 +40,16 @@ These are the durable, checkable conditions of the legacy resume path
    per stale ancestor (`Error::Conflict` otherwise), and grant tampering in
    the recorded identity is an integrity refusal.
 
+## Shared-service ownership
+
+In a shared deployment, the account-owned launch worker verifies retained
+assets and native history before resume admission. Run keeps the frozen
+identity, idempotency and pre-spawn checks in force. For automatic account
+fallback, the supervisor asks the broker to verify current bindings and
+receives only policy decisions. Account homes, credentials and the broker's
+configuration remain private to their owners. See [Linux access
+control](linux-access-control.md).
+
 ## Account and history topology
 
 - Codex labelled login stores credentials in
