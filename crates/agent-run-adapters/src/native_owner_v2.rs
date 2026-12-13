@@ -112,38 +112,8 @@ fn verify_build(identity: &agent_run_platform::process::Identity, config: &Confi
         return Err(fail());
     }
     let before = agent_run_platform::process::kernel_incarnation(identity).map_err(|_| fail())?;
-    let peer_safe = || -> Result<()> {
-        let mut environment = Vec::new();
-        std::fs::File::open(format!("/proc/{}/environ", identity.pid))
-            .map_err(|_| fail())?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut environment)
-            .map_err(|_| fail())?;
-        if environment.len() > 1024 * 1024
-            || (!environment.is_empty() && environment.last() != Some(&0))
-            || environment
-                .split(|byte| *byte == 0)
-                .any(|entry| entry.starts_with(b"LD_"))
-        {
-            return Err(fail());
-        }
-        let mut status = Vec::new();
-        std::fs::File::open(format!("/proc/{}/status", identity.pid))
-            .map_err(|_| fail())?
-            .take(65537)
-            .read_to_end(&mut status)
-            .map_err(|_| fail())?;
-        let text = std::str::from_utf8(&status).map_err(|_| fail())?;
-        let mut tracers = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("TracerPid:"));
-        if status.len() > 65536
-            || !matches!((tracers.next(), tracers.next()), (Some(value), None) if value.trim() == "0")
-        {
-            return Err(fail());
-        }
-        Ok(())
-    };
+    let peer_safe =
+        || agent_run_platform::process::check_peer_environment(identity.pid).map_err(|_| fail());
     peer_safe()?;
     let path = agent_run_platform::process::executable(identity.pid).map_err(|_| fail())?;
     if path != *bridge_executable {
