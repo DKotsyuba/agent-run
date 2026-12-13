@@ -928,8 +928,8 @@ pub fn rollback(home: &Path, snapshot: &Path) -> Result<Value> {
     let config = home.join("config.toml");
     let check_config = |journal: &Value| -> Result<()> {
         let current = fs::sha256(&std::fs::read(&config)?);
-        if current != expect(&journal, "v1_config_sha256")
-            && current != expect(&journal, "v2_config_sha256")
+        if current != expect(journal, "v1_config_sha256")
+            && current != expect(journal, "v2_config_sha256")
         {
             return Err(invalid(
                 "config.toml changed after migration; rollback would discard it",

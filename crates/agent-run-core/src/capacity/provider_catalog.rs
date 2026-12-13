@@ -153,7 +153,7 @@ fn admitted_models(
     {
         return Err(invalid("provider filter names no configured provider"));
     }
-    check_model(&catalog, query.model.as_deref())?;
+    check_model(catalog, query.model.as_deref())?;
     let any = catalog
         .providers()
         .iter()
