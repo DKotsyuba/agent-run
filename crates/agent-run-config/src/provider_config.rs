@@ -621,7 +621,7 @@ pub struct WorkerTemp {
     pub trusted_groups: Vec<agent_run_platform::fs::TrustedGroup>,
 }
 
-/// Parsed v2 configuration with required legacy harnesses, optional OpenCode and arbitrary providers.
+/// Parsed v2 configuration with declared harnesses and arbitrary providers.
 ///
 /// The v1 `Config` remains the current consumer contract until its launch
 /// paths cut over. This type owns no mutable configuration cache or secrets.
@@ -677,8 +677,7 @@ pub struct ProviderConfig {
     /// Named nonsecret environment defaults.
     #[serde(default)]
     pub environments: BTreeMap<String, Environment>,
-    /// Codex and Claude Code declarations plus optional OpenCode; no
-    /// declarations with no providers is the explicitly empty catalog.
+    /// Execution harnesses declared by the operator. Every provider must reference one.
     #[serde(default)]
     pub harnesses: BTreeMap<HarnessId, HarnessConfig>,
     /// Arbitrary named providers, resolved against the account registry.
@@ -892,6 +891,9 @@ impl ProviderConfig {
     ///
     /// A file with neither harnesses nor providers is the explicitly empty
     /// catalog a fresh `init` writes: valid, with nothing to start or collect.
+    /// Otherwise at least one provider must be configured, every provider must
+    /// reference a declared harness, and every declared harness section is
+    /// validated independently.
     pub fn validate(&mut self, home: &Path) -> Result<()> {
         self.worker_wait.validate()?;
         self.memory_brief.validate()?;
@@ -1198,15 +1200,12 @@ impl ProviderConfig {
             }
             service.validate()?;
         }
-        let empty = self.harnesses.is_empty() && self.providers.is_empty();
-        if self.schema_version != 2
-            || (!empty
-                && (!self.harnesses.contains_key(&HarnessId::Codex)
-                    || !self.harnesses.contains_key(&HarnessId::ClaudeCode)
-                    || self.providers.is_empty()))
-        {
+        if self.schema_version != 2 {
+            return Err(invalid("unsupported config schema_version"));
+        }
+        if !self.harnesses.is_empty() && self.providers.is_empty() {
             return Err(invalid(
-                "v2 requires codex and claude-code harnesses and providers, or neither",
+                "v2 requires at least one provider when harnesses are declared",
             ));
         }
         // CodexBar is not a schema-2 source; its binary is migration input only.

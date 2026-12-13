@@ -1,8 +1,9 @@
 # Provider-aware harness materialization
 
-The new provider path has exactly two harness routes: Codex app-server and
-Claude Code stream mode. A provider id is configuration data, not an adapter
-kind. `glm` or any other named Claude-compatible provider uses the Claude
+Each provider selects one harness. This guide covers the Codex app-server
+and Claude Code stream routes. See [provider configuration](provider-config-v2.md)
+for OpenCode. A provider id is configuration data. A Claude-compatible provider
+such as `glm` uses the Claude
 Messages route with its configured endpoint, header style, and `native_model`
 alias. No new model-name registry is consulted.
 

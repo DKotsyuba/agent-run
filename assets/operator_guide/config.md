@@ -2,7 +2,8 @@
 
 Schema 2 separates native harnesses, named providers and global accounts.
 Configuration contains nonsecret references, never token values. Register each
-account before using its id in a provider binding.
+account before using its id in a provider binding. Declare only the harnesses
+your providers use. For example, the Codex provider below needs only Codex.
 
 Agent executions have no wall-clock limit. Start and resume accept no lifetime
 parameter; continuations may be resumed repeatedly. Cancellation, native completion
@@ -28,9 +29,6 @@ schema_version = 2
 fast_mode = false # set true to force Fast across this harness
 binary = "/absolute/path/to/codex"
 home = "/absolute/path/to/agent-run/codex"
-[harnesses.claude-code]
-binary = "/absolute/path/to/claude"
-home = "/absolute/path/to/agent-run/claude"
 
 [providers.codex]
 harness = "codex"
@@ -45,7 +43,7 @@ account = "acct-codex-native"
 ```
 
 Set `[worker_temp]` with `root = "/absolute/path/to/worker-temp"` and
-`harnesses = ["codex", "claude-code"]` to use an external per-agent temporary
+`harnesses = ["codex"]` to use an external per-agent temporary
 directory.
 Provision the physical root with worker write access. Use
 `trusted_owners` for additional trusted local accounts. Listing a group in

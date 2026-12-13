@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- Configure a single harness without installing the others. Doctor checks executables only for harnesses referenced by providers.
+
 ## 0.39.9
 
 - Avoid reporting a valid numeric Codex compaction limit as a plaintext secret in doctor.

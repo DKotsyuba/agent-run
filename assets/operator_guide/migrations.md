@@ -43,7 +43,7 @@ spill; migration does not build a whole-database string in Rust memory.
 
 This migration pairs schema-2 configuration with the current database schema.
 
-One mapping file names both harnesses and every global account by nonsecret
+One mapping file names the required harnesses and every global account by nonsecret
 reference; no credential value is read. Map each v1 runtime to provider,
 harness, connection, auth family, v2 limits source (with collector for `exec`),
 every historical model's native id, `global_account` for unlabelled requests,

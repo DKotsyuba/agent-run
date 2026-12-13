@@ -5,8 +5,12 @@ use crate::{
     config::{Auth, Config, Runtime},
     state,
 };
-use agent_run_config::{profiles, role_plan};
-use agent_run_domain::{domain::StartRequest, error::invalid};
+use agent_run_config::{
+    profiles,
+    provider_config::{HarnessConfig, ProviderConfig},
+    role_plan,
+};
+use agent_run_domain::{HarnessId, domain::StartRequest, error::invalid};
 use agent_run_platform::{
     keychain,
     process::{self, ProcessState},
@@ -379,16 +383,26 @@ fn tool_summary(name: String, binary: Option<&Path>, required: bool, probe: bool
     }
 }
 
-/// Checks every configured dependency; at most 16 version CLIs including Node
+/// Check each harness once, even when several providers share it.
+fn referenced_harnesses(
+    config: &ProviderConfig,
+) -> impl Iterator<Item = (&HarnessId, &HarnessConfig)> {
+    config.harnesses.iter().filter(|(id, _)| {
+        config
+            .providers
+            .values()
+            .any(|provider| provider.harness == **id)
+    })
+}
+
+/// Checks every active configured dependency (in schema 2, only harnesses
+/// referenced by configured providers); at most 16 version CLIs including Node
 /// are probed. The CLI applies its complete-report byte bound without dropping rows.
 /// Arbitrary MCP command interfaces are never executed speculatively.
-fn diagnostic_tools(
-    config: &Config,
-    v2: Option<&agent_run_config::provider_config::ProviderConfig>,
-) -> Vec<ToolSummary> {
+fn diagnostic_tools(config: &Config, v2: Option<&ProviderConfig>) -> Vec<ToolSummary> {
     let mut binaries = BTreeMap::new();
     if let Some(v2) = v2 {
-        for (name, harness) in &v2.harnesses {
+        for (name, harness) in referenced_harnesses(v2) {
             binaries.insert(
                 format!("harness:{}", name.as_str()),
                 harness.binary.as_path(),
@@ -562,7 +576,7 @@ pub fn run_with(home: &Path, dependencies: &Dependencies) -> Result<Report> {
     let config_path = report.home.join("config.toml");
     plaintext_secrets(&config_path, &mut report.findings);
     let (config, provider_config) = match (
-        agent_run_config::provider_config::ProviderConfig::load(&report.home),
+        ProviderConfig::load(&report.home),
         Config::load(&report.home),
     ) {
         (Ok((v2, _)), _) => (providers(&v2, &mut report.findings), Some(v2)),
@@ -725,12 +739,7 @@ pub fn run_with(home: &Path, dependencies: &Dependencies) -> Result<Report> {
 
 /// Reports cold/warm/unhealthy service state from a read-only connection and fresh PID evidence.
 /// Never launches a probe, starts a daemon, or emits command arguments, environment values or credentials.
-fn managed_services(
-    config: &agent_run_config::provider_config::ProviderConfig,
-    home: &Path,
-    at: f64,
-    findings: &mut Vec<Finding>,
-) {
+fn managed_services(config: &ProviderConfig, home: &Path, at: f64, findings: &mut Vec<Finding>) {
     let inspect = (|| -> Result<()> {
         let connection = rusqlite::Connection::open_with_flags(
             home.join("state.db"),
@@ -829,20 +838,16 @@ fn managed_services(
 }
 
 /// Checks the managed Codex Code Mode host the harness would spawn against
-/// its pin. Without a pin, managed Codex models that require Code Mode are
-/// refused at launch, which is reported as a warning.
-fn managed_codex_code_mode(
-    config: &agent_run_config::provider_config::ProviderConfig,
-    findings: &mut Vec<Finding>,
-) {
-    let (Some(settings), Some(codex)) = (
+/// its pin when at least one configured provider references Codex. Without a
+/// pin, managed Codex models that require Code Mode are refused at launch,
+/// which is reported as a warning.
+fn managed_codex_code_mode(config: &ProviderConfig, findings: &mut Vec<Finding>) {
+    let (Some(settings), Some((_, codex))) = (
         config
             .managed_attempt_binding
             .as_ref()
             .filter(|settings| settings.enabled),
-        config
-            .harnesses
-            .get(&agent_run_domain::catalog::HarnessId::Codex),
+        referenced_harnesses(config).find(|(id, _)| **id == HarnessId::Codex),
     ) else {
         return;
     };
@@ -877,11 +882,7 @@ fn managed_codex_code_mode(
 
 /// Checks every configured provider binding against a WAL-aware, read-only
 /// account snapshot without exposing credential references in findings.
-fn provider_bindings(
-    config: &agent_run_config::provider_config::ProviderConfig,
-    home: &Path,
-    findings: &mut Vec<Finding>,
-) {
+fn provider_bindings(config: &ProviderConfig, home: &Path, findings: &mut Vec<Finding>) {
     if config.providers.is_empty() {
         return;
     }
@@ -908,15 +909,12 @@ fn provider_bindings(
     }
 }
 
-/// Checks a valid schema-2 config: each harness executable, and an explicitly
-/// empty catalog reported as information (nothing can start yet), never as
-/// invalid configuration. Returns the shared controls for the remaining
-/// common checks.
-fn providers(
-    v2: &agent_run_config::provider_config::ProviderConfig,
-    findings: &mut Vec<Finding>,
-) -> Config {
-    for (id, harness) in &v2.harnesses {
+/// Checks a valid schema-2 config: each provider-referenced harness executable
+/// once, and an explicitly empty catalog reported as information (nothing can
+/// start yet), never as invalid configuration. Returns the shared controls for
+/// the remaining common checks.
+fn providers(v2: &ProviderConfig, findings: &mut Vec<Finding>) -> Config {
+    for (id, harness) in referenced_harnesses(v2) {
         if !executable(&harness.binary) {
             add(
                 findings,
@@ -2409,7 +2407,7 @@ mod tests {
             let pin = pin.map_or(String::new(), |pin| {
                 format!("codex_code_mode_host_sha256='{pin}'\n")
             });
-            let config = agent_run_config::provider_config::ProviderConfig::parse(
+            let config = ProviderConfig::parse(
                 &format!(
                     "schema_version=2\n[managed_attempt_binding]\nenabled=true\nrole_name='managed'\npool_server='agent-pool'\npool_executable_sha256='{}'\nbridge_hook_sha256='{}'\nhost_id='host'\n{pin}[harnesses.codex]\nbinary='{}'\nhome='{root}/codex'\n[harnesses.claude-code]\nbinary='/bin/true'\nhome='{root}/claude'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='gpt'\n[[providers.codex.bindings]]\nlabel='global'\naccount='acct'\n",
                     "a".repeat(64),
@@ -2449,7 +2447,7 @@ mod tests {
     fn service_diagnostics_are_read_only_and_secret_safe() {
         let home = tempfile::tempdir().unwrap();
         agent_run_store::fixture::initialize(home.path()).unwrap();
-        let config = agent_run_config::provider_config::ProviderConfig::parse(
+        let config = ProviderConfig::parse(
             r#"schema_version=2
 [services.hot]
 command="/bin/sleep"
@@ -3120,5 +3118,44 @@ claude_store = 'claude-agent-claude'
         );
         assert!(result.is_empty());
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// An unused binary must neither fail doctor nor appear in its tool probes.
+    #[test]
+    fn doctor_only_checks_provider_harnesses() {
+        let home = tempfile::tempdir().unwrap();
+        let text = r#"
+schema_version = 2
+[harnesses.codex]
+binary = "/missing/codex"
+home = "/example/codex"
+[harnesses.claude-code]
+binary = "/bin/true"
+home = "/example/claude"
+[providers.single]
+harness = "claude-code"
+connection = { kind = "native" }
+auth_family = "anthropic"
+limits_source = "none"
+bindings = []
+[[providers.single.models]]
+id = "test"
+"#;
+        let mut cfg = ProviderConfig::parse(text, home.path()).unwrap();
+        let mut findings = Vec::new();
+        let shared = providers(&cfg, &mut findings);
+        assert!(findings.is_empty());
+        let tools = diagnostic_tools(&shared, Some(&cfg));
+        assert!(tools.iter().any(|tool| tool.name == "harness:claude-code"));
+        assert!(!tools.iter().any(|tool| tool.name == "harness:codex"));
+
+        cfg.harnesses
+            .get_mut(&HarnessId::ClaudeCode)
+            .unwrap()
+            .binary = home.path().join("missing");
+        providers(&cfg, &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "harness_binary_missing");
+        assert_eq!(findings[0].component, "harness:claude-code");
     }
 }
