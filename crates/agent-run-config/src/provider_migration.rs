@@ -67,13 +67,13 @@ pub struct RuntimeMapping {
 
 /// The operator-authored migration mapping file (TOML) for [`plan_v1`].
 ///
-/// `harnesses` declares both v2 harnesses; `runtimes` maps every enabled v1
+/// `harnesses` declares the mapped v2 harnesses; `runtimes` maps every enabled v1
 /// runtime name to its explicit provider, accounts, native models and
 /// optional recommendation prose. Unknown keys are rejected.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationMapping {
-    /// The two native harness declarations of the new config.
+    /// Native harnesses referenced by the runtime mappings.
     pub harnesses: BTreeMap<HarnessId, HarnessConfig>,
     /// One explicit mapping per historical runtime name.
     pub runtimes: BTreeMap<String, RuntimeMapping>,

@@ -1,8 +1,12 @@
 # Provider configuration v2
 
-Schema v2 permits an empty catalog; configured providers require Codex and
-Claude Code declarations and may also use OpenCode. Agent Quota owns quota
-collection and calculations. The retained provider `limits_source` and
+Schema v2 accepts an empty catalog for a fresh installation. Otherwise,
+declare each harness referenced by a provider. You can run with only Codex,
+Claude Code or OpenCode. Several providers can share one harness. Run validates
+all declared settings, but `agent-run doctor` checks executable availability
+only for harnesses referenced by providers.
+
+Agent Quota owns quota collection and calculations. The retained provider `limits_source` and
 collector settings are legacy migration inputs, not the source of Run's new
 quota decisions.
 Provider ids are operator-chosen; names such as `codex-plus` and `glm` carry
@@ -108,6 +112,11 @@ resumes. Omit `otel` to keep default Codex behavior. Native settings cannot
 override the managed `[otel]` section.
 
 ### Provider configuration example
+
+For a Claude Code installation using only the example GLM provider, keep
+`schema_version`, `[harnesses.claude-code]` and the `[providers.glm]` section
+with its model and binding. Replace the sample endpoint and account details
+and omit the optional worker instructions file unless you have one.
 
 ```toml
 schema_version = 2

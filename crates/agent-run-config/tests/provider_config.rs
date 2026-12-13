@@ -502,8 +502,8 @@ fn frozen_collectors_keep_their_digest_without_reactivating_lua() {
     }
 }
 
-/// The optional OpenCode harness extends schema two without removing required
-/// legacy harnesses or changing provider/account identity semantics.
+/// OpenCode works alongside Codex and Claude Code without changing
+/// provider/account identity semantics.
 #[test]
 fn opencode_is_an_optional_third_native_harness() {
     use agent_run_domain::HarnessId;
@@ -909,5 +909,37 @@ account = "acct-glm"
         ),
     ] {
         assert!(ProviderConfig::parse(&format!("{base}{candidate}"), home).is_err());
+    }
+}
+
+/// Providers need only the harnesses they reference.
+#[test]
+fn single_harness_catalogs() {
+    let home = tempfile::tempdir().unwrap();
+    let parse = |text: &str| ProviderConfig::parse(text, home.path());
+    assert!(parse("schema_version = 2").unwrap().harnesses.is_empty());
+    for (harness, family, model) in [
+        ("claude-code", "anthropic", "claude"),
+        ("codex", "openai", "gpt"),
+        ("opencode", "opencode", "opencode/big-pickle"),
+    ] {
+        let engine = format!("[harnesses.{harness}]\nbinary='/bin/true'\nhome='/example/home'\n");
+        let provider = format!(
+            r#"[providers.only]
+harness = "{harness}"
+connection = {{ kind = "native" }}
+auth_family = "{family}"
+limits_source = "none"
+bindings = []
+[[providers.only.models]]
+id = "test"
+native_model = "{model}"
+"#
+        );
+        let schema = "schema_version = 2\n";
+        let cfg = parse(&format!("{schema}{engine}{provider}")).unwrap();
+        assert_eq!(cfg.harnesses.len(), 1);
+        assert!(parse(&format!("{schema}{engine}")).is_err());
+        assert!(parse(&format!("{schema}{provider}")).is_err());
     }
 }
