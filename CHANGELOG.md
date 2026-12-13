@@ -4,6 +4,12 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.39.8
+
+- Fix offline rollback when the source and target stores have the same application rows. Rollback verifies the SQLite schema and can restore schema 49 from a verified 0.39.7 migration snapshot with its original applied record.
+- Share the role projection between the model catalog and delegation guide. Guide recommendations use Quota pace and local eligibility, while admission reads Quota again when starting work.
+- Remove retired provider-capacity and Codex version probes. Share the Linux peer environment and tracer checks between Run transports and cover owner-effect receipts with a fixture shared with Bridge.
+
 ## 0.39.7
 
 - Root context observations are exposed through `list_agents`, `status` and `subagents` for Codex, Claude Code and OpenCode, independently of native child tracking. A completed Codex execution can use its retained root-thread token observation when a typed sample is unavailable. The context window and percentage stay unknown when the harness did not provide a matching limit.
