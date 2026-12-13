@@ -130,6 +130,24 @@ pub fn catalog_at(
         None
     };
     let catalog = resolve(config, store)?;
+    let admitted = admitted_models(&catalog, config, home, query)?;
+    Ok(render_catalog(
+        &catalog,
+        revision,
+        query,
+        &admitted,
+        |_, _| false,
+    ))
+}
+
+/// Resolves eligible roles once per offering. Provider/model filters affect
+/// display only, so hidden tier rows still participate in recommendations.
+fn admitted_models(
+    catalog: &ProviderCatalog,
+    config: &ProviderConfig,
+    home: &Path,
+    query: &ModelsQuery,
+) -> Result<tier_guide::Admitted> {
     if let Some(provider) = &query.provider
         && catalog.provider(&provider.parse()?).is_none()
     {
@@ -164,6 +182,30 @@ pub fn catalog_at(
             Err(_) => {}
         }
     }
+    let mut admitted = tier_guide::Admitted::new();
+    for definition in catalog.providers() {
+        for offering in &definition.models {
+            let profiles: Vec<String> = roles
+                .iter()
+                .filter(|role| admissible(config, definition, offering, role))
+                .map(|role| role.name.clone())
+                .collect();
+            if query.profile.is_none() || profiles.len() == roles.len() {
+                admitted.insert((definition.id.to_string(), offering.id.clone()), profiles);
+            }
+        }
+    }
+    Ok(admitted)
+}
+
+/// Renders the visible catalog rows from the shared role projection.
+fn render_catalog(
+    catalog: &ProviderCatalog,
+    revision: &str,
+    query: &ModelsQuery,
+    admitted: &tier_guide::Admitted,
+    mut credit_backed: impl FnMut(&ProviderDefinition, &ProviderModel) -> bool,
+) -> Value {
     let mut providers = Vec::new();
     for definition in catalog.providers() {
         if query
@@ -182,24 +224,23 @@ pub fn catalog_at(
             {
                 continue;
             }
-            let admissible: Vec<&str> = roles
-                .iter()
-                .filter(|role| admissible(config, definition, offering, role))
-                .map(|role| role.name.as_str())
-                .collect();
-            // A profile filter keeps only offerings every named role admits.
-            if query.profile.is_some() && admissible.len() != roles.len() {
+            let Some(profiles) = admitted.get(&(definition.id.to_string(), offering.id.clone()))
+            else {
                 continue;
-            }
-            models.push(json!({
+            };
+            let mut model = json!({
                 "model": offering.id,
                 "native_model": offering.native_model,
                 "params": offering.params,
                 "allowed_params": offering.allowed_params,
                 "restrictions": offering.restrictions,
                 "recommendations": offering.recommendations,
-                "profiles": admissible,
-            }));
+                "profiles": profiles,
+            });
+            if credit_backed(definition, offering) {
+                model["credit_backed"] = json!(true);
+            }
+            models.push(model);
         }
         if models.is_empty() {
             continue;
@@ -213,19 +254,19 @@ pub fn catalog_at(
             "models": models,
         }));
     }
-    Ok(json!({
+    json!({
         "schema_version": 2,
         "config_revision": revision,
         "providers": providers,
-    }))
+    })
 }
 
 /// Renders the account-free guide with optional notes for eligible Codex credit fallbacks
 /// and, when the configuration lists tier rows, per-tier "use now" rows by Quota pace.
 ///
-/// `pace` is one pace read: with usable data every tier row is evaluated through
-/// the same local candidate order a start uses; otherwise the guide keeps today's
-/// shape plus one unavailable notice and makes no "use now" claim.
+/// Tier recommendations combine Quota pace with local binding and cooldown rules.
+/// Without usable pace evidence the guide makes no "use now" claim. A start
+/// makes its own admission decision from a fresh Quota read.
 pub fn delegation_guide_at(
     store: &Store,
     home: &Path,
@@ -264,53 +305,35 @@ pub fn delegation_guide_with_clock(
     } else {
         None
     };
-    let mut guide = catalog_at(store, home, config, revision, query)?;
     let catalog = resolve(config, store)?;
-    if let Some(snapshot) = snapshot {
-        for provider in guide["providers"].as_array_mut().into_iter().flatten() {
-            let id = provider["provider"].as_str().unwrap_or_default().parse()?;
-            let Some(definition) = catalog.provider(&id) else {
-                continue;
-            };
-            if !quota_adapter::supports_credits(definition.harness, &definition.connection) {
-                continue;
-            }
-            for model in provider["models"].as_array_mut().into_iter().flatten() {
-                let name = model["model"].as_str().unwrap_or_default();
-                let available = match pace {
-                    pace_adapter::PaceRead::Available(pace) => Some(pace.as_ref()),
-                    _ => None,
-                };
-                let output = quota_adapter::admission_candidates_at(
-                    store,
-                    &catalog,
-                    &id,
-                    name,
-                    None,
-                    &BTreeSet::new(),
-                    Some(snapshot),
-                    available,
-                    at,
-                );
-                if output.is_ok_and(|output| !output.credit_backed.is_empty()) {
-                    model["credit_backed"] = json!(true);
-                }
-            }
-        }
-    }
-    // Admission under the profile filter alone: provider and model filters only
-    // hide rows, never change which rows an evaluated tier contains.
-    let whole = if query.provider.is_some() || query.model.is_some() {
-        let profile_only = ModelsQuery {
-            provider: None,
-            model: None,
-            profile: query.profile.clone(),
-        };
-        catalog_at(store, home, config, revision, &profile_only)?
-    } else {
-        guide.clone()
+    let admitted = admitted_models(&catalog, config, home, query)?;
+    let available = match pace {
+        pace_adapter::PaceRead::Available(pace) => Some(pace.as_ref()),
+        _ => None,
     };
-    let admitted = admitted_models(&whole);
+    let guide = render_catalog(
+        &catalog,
+        revision,
+        query,
+        &admitted,
+        |definition, offering| {
+            snapshot.is_some_and(|snapshot| {
+                quota_adapter::supports_credits(definition.harness, &definition.connection)
+                    && quota_adapter::admission_candidates_at(
+                        store,
+                        &catalog,
+                        &definition.id,
+                        &offering.id,
+                        None,
+                        &BTreeSet::new(),
+                        Some(snapshot),
+                        available,
+                        at,
+                    )
+                    .is_ok_and(|output| !output.credit_backed.is_empty())
+            })
+        },
+    );
     let tiers = tier_guide::build(&tier_guide::TierInput {
         store,
         catalog: &catalog,
@@ -323,29 +346,4 @@ pub fn delegation_guide_with_clock(
         &guide,
         &serde_json::to_value(&tiers)?,
     )?))
-}
-
-/// Maps each launchable `(provider, model)` of a catalog projection to its admissible profiles.
-fn admitted_models(catalog: &Value) -> tier_guide::Admitted {
-    let mut admitted = tier_guide::Admitted::new();
-    for provider in catalog["providers"].as_array().into_iter().flatten() {
-        let provider_id = provider["provider"].as_str().unwrap_or_default();
-        for model in provider["models"].as_array().into_iter().flatten() {
-            let profiles = model["profiles"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            admitted.insert(
-                (
-                    provider_id.to_owned(),
-                    model["model"].as_str().unwrap_or_default().to_owned(),
-                ),
-                profiles,
-            );
-        }
-    }
-    admitted
 }
