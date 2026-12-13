@@ -37,6 +37,49 @@ pub struct KernelIncarnation {
     pub start_ticks: u64,
 }
 
+#[cfg(target_os = "linux")]
+fn clean_peer_environment(bytes: &[u8]) -> bool {
+    (bytes.is_empty() || bytes.last() == Some(&0))
+        && !bytes
+            .split(|b| *b == 0)
+            .any(|entry| entry.starts_with(b"LD_"))
+}
+#[cfg(target_os = "linux")]
+fn untraced(status: &str) -> bool {
+    let mut values = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("TracerPid:"));
+    matches!((values.next(),values.next()),(Some(value),None) if value.trim()=="0")
+}
+/// Checks the bounded Linux environment and tracing evidence for an identified peer.
+/// Returns only a verdict. The caller must fence the process identity and authorize the route.
+#[cfg(target_os = "linux")]
+pub fn check_peer_environment(pid: i32) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            "peer environment could not be verified",
+        )
+    };
+    let mut environment = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/environ"))?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut environment)?;
+    if environment.len() > 1024 * 1024 || !clean_peer_environment(&environment) {
+        return Err(invalid());
+    }
+    let mut status = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/status"))?
+        .take(65537)
+        .read_to_end(&mut status)?;
+    if status.len() > 65536 || !std::str::from_utf8(&status).ok().is_some_and(untraced) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Inspect the owned leader twice, requiring the same live generation and
 /// local PID namespace throughout. Never inspect the process environment.
 #[cfg(target_os = "linux")]
@@ -1430,6 +1473,19 @@ impl OwnedProcess {
 }
 #[cfg(test)]
 mod tests {
+    /// Duplicated or unverifiable procfs facts must never qualify a peer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn peer_proc_filters_reject_loader_and_tracer_evidence() {
+        assert!(clean_peer_environment(b"PATH=/fixture\0NAME=value\0"));
+        assert!(!clean_peer_environment(b"LD_PRELOAD=/fixture\0"));
+        assert!(!clean_peer_environment(b"LD_PRELOAD\0"));
+        assert!(!clean_peer_environment(b"LD_LIBRARY_PATH=\0"));
+        assert!(untraced("Name:\tx\nTracerPid:\t0\n"));
+        assert!(!untraced("TracerPid:\t42\n"));
+        assert!(!untraced("TracerPid:\t0\nTracerPid:\t0\n"));
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]
