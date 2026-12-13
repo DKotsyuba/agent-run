@@ -1044,9 +1044,9 @@ fn add(
     }
 }
 
-/// Detects secret-looking assignments without preserving values, excluding only
-/// successfully parsed/validated Bridge credential-file references; invalid
-/// references and other token fields remain findings. No credential is read.
+/// Reports secret-looking assignments without exposing their values. Exempts
+/// validated Bridge references and the integer Codex compaction setting only
+/// at their parsed locations. No credential file is read.
 fn plaintext_secrets(path: &Path, findings: &mut Vec<Finding>) {
     /// Parser-owned source location of the actual credential reference, ignoring unrelated config.
     #[derive(serde::Deserialize)]
@@ -1068,10 +1068,23 @@ fn plaintext_secrets(path: &Path, findings: &mut Vec<Finding>) {
         /// Separate observer credential reference, with the same span-only exemption.
         observation_token_file: Option<toml::Spanned<String>>,
     }
+    /// Projection of schema-2 harnesses for the Codex compaction setting.
+    #[derive(serde::Deserialize)]
+    struct HarnessLocations {
+        harnesses: BTreeMap<String, NativeSettingsLocation>,
+    }
+    /// Native settings retain source spans to match the actual assignment.
+    #[derive(serde::Deserialize)]
+    struct NativeSettingsLocation {
+        #[serde(default)]
+        native_settings: BTreeMap<String, toml::Spanned<toml::Value>>,
+    }
+    const CODEX_COMPACTION_LIMIT: &str = "model_auto_compact_token_limit";
+
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
-    let bridge_references = toml::from_str::<toml::Value>(&text)
+    let mut safe_assignments = toml::from_str::<toml::Value>(&text)
         .ok()
         .and_then(|document| {
             let bridge = document.get("delivery")?.get("bridge")?.clone();
@@ -1095,6 +1108,19 @@ fn plaintext_secrets(path: &Path, findings: &mut Vec<Finding>) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let compaction_limit = toml::from_str::<HarnessLocations>(&text)
+        .ok()
+        .and_then(|location| {
+            let limit = location
+                .harnesses
+                .get("codex")?
+                .native_settings
+                .get(CODEX_COMPACTION_LIMIT)?;
+            limit.get_ref().as_integer()?;
+            Some(limit.span())
+        });
+    safe_assignments.extend(compaction_limit.map(|span| (CODEX_COMPACTION_LIMIT, span)));
+
     let mut byte_offset = 0;
     for (index, line) in text.split_inclusive('\n').take(10_000).enumerate() {
         let start = byte_offset;
@@ -1102,7 +1128,7 @@ fn plaintext_secrets(path: &Path, findings: &mut Vec<Finding>) {
         let key = line
             .split_once('=')
             .map(|(key, _)| key.trim().to_ascii_lowercase());
-        if bridge_references.iter().any(|(name, span)| {
+        if safe_assignments.iter().any(|(name, span)| {
             span.start >= start && span.end <= byte_offset && key.as_deref() == Some(*name)
         }) {
             continue;
@@ -2047,6 +2073,44 @@ mod tests {
         );
         assert_eq!(owner_effect_capacity_status(0, 0), CheckStatus::Warning);
     }
+    /// A Codex compaction count is exempt at its typed source location only.
+    #[test]
+    fn codex_compaction_limit_is_exempt_only_as_an_integer_native_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[harnesses.codex.native_settings]\n\
+             model_auto_compact_token_limit = 600_000 # number of model tokens\n\
+             api_key = 'inline-secret'\n\
+             [harnesses.claude-code.native_settings]\n\
+             model_auto_compact_token_limit = 600_000\n",
+        )
+        .unwrap();
+        let mut findings = Vec::new();
+        super::plaintext_secrets(&config, &mut findings);
+        let components: Vec<_> = findings
+            .iter()
+            .map(|finding| finding.component.as_str())
+            .collect();
+        assert_eq!(components, ["config:3", "config:5"]);
+
+        for value in ["'inline-secret'", "'unterminated"] {
+            std::fs::write(
+                &config,
+                format!(
+                    "[harnesses.codex.native_settings]\nmodel_auto_compact_token_limit = {value}\n"
+                ),
+            )
+            .unwrap();
+            let mut findings = Vec::new();
+            super::plaintext_secrets(&config, &mut findings);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code, "plaintext_secret_config");
+            assert_eq!(findings[0].component, "config:2");
+        }
+    }
+
     /// Only a validated Bridge path is a reference; malformed/relative/inline fields remain findings.
     #[test]
     fn bridge_token_file_reference_is_not_plaintext_secret() {
@@ -2324,16 +2388,22 @@ mod tests {
         assert_eq!(version, after_version);
     }
 
-    /// Cold services are normal, missing ownership is an error, and diagnostics never expose commands or write state.
+    /// Matches the configured host pin against the installed package fixture.
     #[cfg(unix)]
     #[test]
     fn managed_codex_code_mode_host_is_reported_against_its_pin() {
+        use std::os::unix::fs::PermissionsExt;
+
         let home = tempfile::tempdir().unwrap();
         let package = home.path().canonicalize().unwrap().join("package");
         std::fs::create_dir_all(package.join("bin")).unwrap();
         std::fs::write(package.join("codex-package.json"), "{}").unwrap();
-        std::fs::write(package.join("bin/codex"), b"\x7fELF codex").unwrap();
-        std::fs::write(package.join("bin/codex-code-mode-host"), b"\x7fELF host").unwrap();
+        let binary = package.join("bin/codex");
+        let host = package.join("bin/codex-code-mode-host");
+        std::fs::write(&binary, b"\x7fELF codex").unwrap();
+        std::fs::write(&host, b"\x7fELF host").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
         let digest = agent_run_platform::fs::sha256(b"\x7fELF host");
         let codes = |pin: Option<&str>| {
             let pin = pin.map_or(String::new(), |pin| {
@@ -2374,6 +2444,7 @@ mod tests {
         );
     }
 
+    /// Reports cold services and missing ownership without exposing commands or writing state.
     #[test]
     fn service_diagnostics_are_read_only_and_secret_safe() {
         let home = tempfile::tempdir().unwrap();

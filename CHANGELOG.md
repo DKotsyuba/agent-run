@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- Avoid reporting a valid numeric Codex compaction limit as a plaintext secret in doctor.
+
 ## 0.39.8
 
 - Fix offline rollback when the source and target stores have the same application rows. Rollback verifies the SQLite schema and can restore schema 49 from a verified 0.39.7 migration snapshot with its original applied record.
