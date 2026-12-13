@@ -16,8 +16,9 @@ its answer and completion evidence locally.
 
 Choose a release with a native archive for Apple-silicon macOS or x86-64 Linux.
 The installer needs `curl`, GitHub CLI (`gh`), `jq`, `tar`, `ps` and a SHA-256
-utility. See the [setup guide](docs/setup.md#install) for release availability,
-private downloads and version pinning.
+utility. Sign in once with `gh auth login`, even for public downloads. The
+installer uses GitHub CLI to verify the release. See the [setup guide](docs/setup.md#install)
+for version pinning and platform availability.
 
 ```bash
 curl -fsSL https://github.com/DKotsyuba/agent-run/releases/latest/download/install.sh | sh

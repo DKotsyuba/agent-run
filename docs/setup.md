@@ -11,7 +11,11 @@ glibc environment. Keychain and launchd integration remain macOS-only.
 
 ## Install
 
-Use the same command for a fresh installation or an update:
+Install GitHub CLI with attestation support, then run `gh auth status`. If you
+are signed out, run `gh auth login` first. The installer uses GitHub CLI for
+release metadata and provenance even when downloading a public archive with curl.
+
+Stop any running broker before updating. For a fresh install or an update:
 
 ```bash
 curl -fsSL https://github.com/DKotsyuba/agent-run/releases/latest/download/install.sh | sh
@@ -32,8 +36,7 @@ The current bootstrap requires trusted `gh`, `jq`, `tar`, `ps` and a SHA-256 uti
 `curl` and `wget` can download the entrypoint or payload, but GitHub CLI still
 verifies the expected repository, workflow, annotated tag and full source commit
 against the payload's attestation before the installation helper executes.
-Private downloads require an existing GitHub CLI authentication; the installer
-does not install tools or sign in automatically.
+The installer does not install tools or sign in automatically.
 
 The one-line command executes GitHub's current bootstrap over HTTPS. For a
 reviewable entrypoint, download `install.sh` from an exact release tag and inspect
