@@ -481,6 +481,7 @@ done
             mcp: vec![server.id.clone()],
             mcp_tools: BTreeMap::from([(server.id.clone(), vec!["alpha".into()])]),
             required_constraints: BTreeSet::new(),
+            subagents: false,
         };
         ProviderLaunchPlan {
             launch: LaunchPlan {
@@ -500,6 +501,7 @@ done
                 write: false, network: false, allow_external_read_roots: false, read_roots: vec![],
                 skills: vec![], mcp: vec![server], required_constraints: BTreeSet::new(),
                 auth_mode: "native".into(), auth_reference: None, config_revision: "test".into(),
+                subagents: false,
             },
             runtime: serde_json::from_value(json!({
                 "enabled":true,"adapter":"claude","binary":"/bin/false","home":root,"models":["fixture"]

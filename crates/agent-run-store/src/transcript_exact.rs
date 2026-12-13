@@ -45,6 +45,8 @@ struct Message {
     error: Option<bool>,
     error_source: Option<String>,
     content_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent_id: Option<String>,
 }
 
 /// Fixed payload-free abort reason. Prior pages remain historical, never a complete export.
@@ -97,11 +99,13 @@ pub fn read_in_snapshot(
     let id = status
         .selected_execution(0)
         .ok_or_else(|| aborted("exact transcript execution missing"))?;
+    let subagents = request.selector()?;
+    let rows = subagents.sql();
     let cursor = sequence(&request.cursor)?;
     let upper = match request.upper_seq.as_deref() {
         Some(value) => sequence(value)?,
         None => conn.query_row(
-            "SELECT COALESCE(MAX(seq),0) FROM messages WHERE agent_id=?",
+            &format!("SELECT COALESCE(MAX(seq),0) FROM messages WHERE agent_id=? AND {rows}"),
             [id.as_str()],
             |row| row.get::<_, i64>(0),
         )?,
@@ -110,7 +114,9 @@ pub fn read_in_snapshot(
     for boundary in [cursor, upper] {
         if boundary > 0
             && !conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND seq=?2)",
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND seq=?2 AND {rows})"
+                ),
                 params![id.as_str(), boundary],
                 |row| row.get::<_, bool>(0),
             )?
@@ -132,12 +138,12 @@ pub fn read_in_snapshot(
     };
     // First inspect only scalar size/evidence columns; do not allocate oversized text.
     let metadata: Option<(i64, Option<i64>, bool)> = conn.query_row(
-        "SELECT seq,content_complete,typeof(content)='text' AND length(CAST(content AS BLOB))<=?4 AND \
+        &format!("SELECT seq,content_complete,typeof(content)='text' AND length(CAST(content AS BLOB))<=?4 AND \
         typeof(role)='text' AND length(CAST(role AS BLOB))<=?5 AND \
         (name IS NULL OR (typeof(name)='text' AND length(CAST(name AS BLOB))<=?5)) AND \
         (raw_ref IS NULL OR (typeof(raw_ref)='text' AND length(CAST(raw_ref AS BLOB))<=?5)) AND \
         (error_source IS NULL OR (typeof(error_source)='text' AND length(CAST(error_source AS BLOB))<=?5)) \
-        FROM messages WHERE agent_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq LIMIT 1",
+        FROM messages WHERE agent_id=?1 AND seq>?2 AND seq<=?3 AND {rows} ORDER BY seq LIMIT 1"),
         params![id.as_str(),cursor,upper,MAX_MESSAGE_BYTES as i64,MAX_METADATA_BYTES as i64],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     if let Some((seq, complete, bounded)) = metadata {
@@ -149,9 +155,10 @@ pub fn read_in_snapshot(
                 "exact transcript source exceeds budget or has invalid types",
             ));
         }
-        let message = conn.query_row("SELECT at,role,name,content,raw_ref,error,error_source FROM messages WHERE agent_id=?1 AND seq=?2",
+        let message = conn.query_row("SELECT at,role,name,content,raw_ref,error,error_source,subagent_id FROM messages WHERE agent_id=?1 AND seq=?2",
             params![id.as_str(),seq], |row| Ok(Message { seq: seq.to_string(), at: row.get(0)?, role: row.get(1)?, name: row.get(2)?, content: row.get(3)?,
-                raw_ref: row.get(4)?, error: row.get(5)?, error_source: row.get(6)?, content_complete: true }))?;
+                raw_ref: row.get(4)?, error: row.get(5)?, error_source: row.get(6)?, content_complete: true,
+                subagent_id: if subagents.tags() { row.get(7)? } else { None } }))?;
         if !message.at.is_finite() || message.at < 0.0 {
             return Err(aborted("exact transcript timestamp is invalid"));
         }

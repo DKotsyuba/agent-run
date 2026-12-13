@@ -58,6 +58,15 @@ pub struct TranscriptExactRequest {
     )]
     /// Required complete-message digest for nonzero offsets; absent at offset zero.
     pub expected_sha256: Option<Sha256Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// Subagent selection: absent reads root rows, an id that subagent's rows
+    /// and `"*"` every row (subagent rows carry `subagent_id`). Keep it
+    /// identical across the continuation calls of one export.
+    pub subagent_id: Option<String>,
 }
 
 /// Optional fields may be omitted, but explicit null is not a continuation token.
@@ -106,7 +115,13 @@ impl TranscriptExactRequest {
         {
             return Err(invalid("invalid exact transcript continuation"));
         }
+        self.selector()?;
         Ok(())
+    }
+
+    /// The validated subagent row selection.
+    pub fn selector(&self) -> Result<crate::subagents::SubagentSelector> {
+        crate::subagents::SubagentSelector::parse(self.subagent_id.as_deref())
     }
 }
 

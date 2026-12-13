@@ -176,6 +176,11 @@ impl Store<'_> {
                 ));
             }
         }
+        if restart.is_none()
+            && let Some(refusal) = crate::subagents::running_refusal(&tx, attempt)?
+        {
+            return Err(invalid(refusal));
+        }
         tx.execute("UPDATE worker_lifecycle SET idle_seconds=idle_seconds+CASE WHEN phase='idle' THEN MAX(0,?-transition_at) ELSE 0 END, \
             phase='closing',transition_at=?,finish_json=?,finish_sha256=?,accepted_at=? \
             WHERE attempt_id=? AND finish_json IS NULL",params![at,at,payload,digest,at,attempt])?;

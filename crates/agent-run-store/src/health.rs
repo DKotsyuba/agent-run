@@ -704,7 +704,7 @@ impl Store<'_> {
         policy: WaitPolicy,
     ) -> Result<(i64, u64, Vec<Value>, Option<f64>)> {
         let progress=self.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM messages WHERE agent_id=? AND attempt_id=? AND role IN ('tool_call','tool_result') AND name NOT GLOB '*health_reply'",params![run.as_str(),attempt],|r|r.get(0))?;
-        let mut statement=self.conn.prepare("SELECT MIN(seq),MIN(name) FROM messages WHERE agent_id=? AND attempt_id=? AND role IN ('tool_call','tool_result') AND (name IS NULL OR name NOT GLOB '*health_reply') AND raw_ref IS NOT NULL GROUP BY raw_ref HAVING SUM(role='tool_call')>0 AND SUM(role='tool_result')=0 ORDER BY MIN(seq)")?;
+        let mut statement=self.conn.prepare("SELECT MIN(seq),MIN(name) FROM messages WHERE agent_id=? AND attempt_id=? AND role IN ('tool_call','tool_result') AND (name IS NULL OR name NOT GLOB '*health_reply') AND raw_ref IS NOT NULL AND subagent_id IS NULL GROUP BY raw_ref HAVING SUM(role='tool_call')>0 AND SUM(role='tool_result')=0 ORDER BY MIN(seq)")?;
         let mut rows = statement.query(params![run.as_str(), attempt])?;
         let mut pending = 0_u64;
         let mut sources = Vec::new();
@@ -766,7 +766,7 @@ impl Store<'_> {
     /// Recovery requires complete native ownership observation and the actual
     /// connected worker catalog, not just a configured tool name or process pid.
     fn health_observation_ready(&self, run: &AgentId, attempt: &str) -> Result<bool> {
-        let covered: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND attempt_id=?2 AND kind='native_tool_observer_v1') AND NOT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND attempt_id=?2 AND kind='native_tool_coverage_gap_v1') AND NOT EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND attempt_id=?2 AND role='tool_call' AND raw_ref IS NULL)", params![run.as_str(),attempt], |r|r.get(0))?;
+        let covered: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND attempt_id=?2 AND kind='native_tool_observer_v1') AND NOT EXISTS(SELECT 1 FROM events WHERE agent_id=?1 AND attempt_id=?2 AND kind='native_tool_coverage_gap_v1') AND NOT EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND attempt_id=?2 AND role='tool_call' AND raw_ref IS NULL AND subagent_id IS NULL)", params![run.as_str(),attempt], |r|r.get(0))?;
         Ok(covered && self.health_catalog_ready(attempt)?)
     }
 

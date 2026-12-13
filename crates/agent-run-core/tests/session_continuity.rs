@@ -68,6 +68,7 @@ fn identity(home: &common::Home, request: &StartRequest, write_override: Option<
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     let policy = policy::evaluate(&request.runtime, runtime, &profile);
     serde_json::to_value(LaunchIdentity {

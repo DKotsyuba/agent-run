@@ -16,6 +16,7 @@ topic for this index.
 | releases | sealed release build/switch/retention under standalone/releases |
 | migrations | PRAGMA user_version, numbered SQL deltas, pre-backup, refusal cases |
 | storage | shared managed assets, `storage status`/`compact`/`recover`, collection rules |
+| subagents | native subagent tree, root finish waiting, context-window use, combined usage |
 | troubleshoot | doctor first, failure_kind vocabulary, quota honesty, orphan check |
 
 Read `config` first. Valid changes are loaded at request boundaries and by the

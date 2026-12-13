@@ -46,6 +46,10 @@ pub struct TranscriptQuery {
     /// Exclusive upper sequence for an older block page; requires blocks.
     #[serde(default)]
     pub before_cursor: Option<i64>,
+    /// Subagent selection: absent reads root rows only, an id reads that
+    /// subagent's rows and `"*"` reads every row tagged with its subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
 }
 
 /// Returns the shared historical transcript page-size default.
@@ -62,6 +66,7 @@ impl Default for TranscriptQuery {
             view: TranscriptView::Raw,
             tail_blocks: None,
             before_cursor: None,
+            subagent_id: None,
         }
     }
 }
@@ -87,7 +92,13 @@ impl TranscriptQuery {
                 "tail_blocks/before_cursor require blocks, valid bounds and cursor zero",
             ));
         }
+        self.selector()?;
         Ok(())
+    }
+
+    /// The validated subagent row selection of this query.
+    pub fn selector(&self) -> Result<crate::subagents::SubagentSelector> {
+        crate::subagents::SubagentSelector::parse(self.subagent_id.as_deref())
     }
 }
 

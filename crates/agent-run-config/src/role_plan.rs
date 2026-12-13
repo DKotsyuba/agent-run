@@ -95,6 +95,9 @@ pub struct ResolvedRolePlan {
     /// Frozen first-party worker channel. Absent in historical payloads, which
     /// must not gain tools when restored; newly resolved roles enable it.
     pub worker_mcp: bool,
+    /// Frozen Claude Code subagent opt-in (`Agent` tool). Absent in
+    /// historical payloads and omitted while false, so their digests hold.
+    pub subagents: bool,
     pub required_constraints: BTreeSet<Constraint>,
     pub auth_mode: String,
     pub auth_reference: Option<String>,
@@ -165,6 +168,9 @@ fn canonical_payload(plan: &ResolvedRolePlan) -> Value {
     if plan.worker_mcp {
         payload["worker_mcp"] = json!(true);
     }
+    if plan.subagents {
+        payload["subagents"] = json!(true);
+    }
     payload
 }
 
@@ -207,8 +213,16 @@ impl ResolvedRolePlan {
             "auth",
             "config_revision",
         ];
+        let subagents = match payload.get("subagents") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            _ => return Err(invalid("resolved role subagents must be true or absent")),
+        };
         if worker_mcp {
             keys.push("worker_mcp");
+        }
+        if subagents {
+            keys.push("subagents");
         }
         let document = exact_object(payload, &keys, "resolved role")?;
 
@@ -462,6 +476,7 @@ impl ResolvedRolePlan {
             skills,
             mcp: servers,
             worker_mcp,
+            subagents,
             required_constraints: constraints,
             auth_mode,
             auth_reference,
@@ -474,6 +489,7 @@ impl ResolvedRolePlan {
                 || !plan.read_roots.is_empty()
                 || !plan.mcp.is_empty()
                 || !plan.worker_mcp
+                || plan.subagents
                 || plan.skills.iter().any(|skill| skill.id != "role-research"))
         {
             return Err(invalid(
@@ -672,6 +688,7 @@ pub fn resolve_role_plan_with_sources(
         skills,
         mcp: servers,
         worker_mcp: true,
+        subagents: profile.subagents,
         required_constraints: profile.required_constraints.clone(),
         auth_mode: auth_mode.to_string(),
         auth_reference: auth_reference.map(str::to_string),

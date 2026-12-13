@@ -254,6 +254,8 @@ inventory! {
     140 MaintainRuntimeHome "maintain_runtime_home" L B n;
     141 DeclareWorkerWait "declare_worker_wait" L N y;
     142 SettleWorkerWaits "settle_worker_waits" L B n;
+    143 SubagentUpsert "subagent_upsert" R N n;
+    144 RecordContextSample "record_context_sample" R B n;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -403,6 +405,8 @@ op! {
     RemoveRuntimeLayout => bool;
     MaintainRuntimeHome => bool;
     CaptureIncident => bool;
+    SubagentUpsert => bool;
+    RecordContextSample => bool;
 }
 
 /// Declares one tagged operation enum over a list of payload structs.
@@ -495,6 +499,8 @@ op_enum! {
         RecordContextReceipt,
         PrepareRuntimeLayout,
         CommitRuntimeLayout,
+        SubagentUpsert,
+        RecordContextSample,
     }
 }
 
@@ -605,6 +611,7 @@ impl OpKindRef {
             | Self::ObservedCommandResult
             | Self::AllocateNextAttempt
             | Self::ProviderHistory => 2 * MIB,
+            Self::SubagentUpsert => MIB,
             Self::EnqueueCommand => 260 * KIB,
             Self::FinishTerminal => 512 * KIB,
             Self::RecordQuotaSnapshot
@@ -684,7 +691,9 @@ impl OpKindRef {
             | Self::ObservedCommandResult
             | Self::EnqueueNativeWake
             | Self::WorkerTurn
-            | Self::ObserveWorkerFinishReceipt => supervisor,
+            | Self::ObserveWorkerFinishReceipt
+            | Self::SubagentUpsert
+            | Self::RecordContextSample => supervisor,
             Self::AppendJournal
             | Self::CompleteTerminalCommands
             | Self::PersistRecoveryObservation

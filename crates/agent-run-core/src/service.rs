@@ -3326,6 +3326,7 @@ pub(crate) fn current_policy_permits(
     if (role.write && !now_role.write)
         || (role.network && !now_role.network)
         || (role.allow_external_read_roots && !now_role.allow_external_read_roots)
+        || (role.subagents && !now_role.subagents)
         || !role
             .read_roots
             .iter()
@@ -3371,6 +3372,7 @@ pub(crate) fn current_policy_permits(
             })
             .collect(),
         required_constraints: role.required_constraints.clone(),
+        subagents: role.subagents,
     };
     if policy::evaluate(authority.provider.as_str(), &runtime, &frozen_profile)
         .admit()

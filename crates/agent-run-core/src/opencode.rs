@@ -12,6 +12,7 @@ use agent_run_adapters::{
     provider::ProviderLaunchPlan,
 };
 use agent_run_domain::error::invalid;
+use agent_run_store::subagents::ContextSample;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
@@ -415,6 +416,75 @@ fn usage(current: &Value, baseline: &Value) -> Value {
         "output_tokens_details":{"thinking_tokens":delta("/tokens/reasoning")}},"total_cost_usd":delta("/cost")})
 }
 
+/// Reads the normalized usage of a completed root model step. The v2 message
+/// projector copies the step's counters, with uncached input and visible output
+/// separate from cache reads, cache writes and reasoning (including Z.ai Chat).
+fn context_sample(
+    message: &Value,
+    model: &Value,
+    window_tokens: Option<i64>,
+) -> Option<ContextSample> {
+    if message["type"] != "assistant" || !message["error"].is_null() {
+        return None;
+    }
+    let completed_ms = message.pointer("/time/completed")?.as_u64()?;
+    let tokens = &message["tokens"];
+    let used = [
+        "/input",
+        "/output",
+        "/reasoning",
+        "/cache/read",
+        "/cache/write",
+    ]
+    .into_iter()
+    .try_fold(0i64, |sum, field| {
+        let count = tokens.pointer(field)?.as_i64()?;
+        sum.checked_add(count).filter(|_| count >= 0)
+    })?;
+    // OpenCode's normalization can emit all zeroes when usage was unavailable.
+    if used == 0 {
+        return None;
+    }
+    let window_tokens = window_tokens.filter(|_| {
+        ["id", "providerID"]
+            .into_iter()
+            .all(|field| message["model"][field] == model[field])
+    });
+    Some(ContextSample {
+        at: completed_ms as f64 / 1000.0,
+        kind: "turn".into(),
+        used_tokens: Some(used),
+        window_tokens,
+        compact_limit_tokens: None,
+        pre_compaction_tokens: None,
+        trigger: None,
+        source: "opencode_message_usage".into(),
+    })
+}
+
+/// Projects once per completed assistant row in the owned root timeline.
+/// A resumed execution skips inherited rows, and an incomplete row can settle
+/// in a later snapshot.
+fn context_samples(
+    rows: &[Value],
+    baseline: &BTreeSet<String>,
+    seen: &mut BTreeSet<String>,
+    model: &Value,
+    window_tokens: Option<i64>,
+) -> Vec<ContextSample> {
+    rows.iter()
+        .filter_map(|row| {
+            let id = identifier(&row["id"]).ok()?;
+            if baseline.contains(id) || seen.contains(id) {
+                return None;
+            }
+            let sample = context_sample(row, model, window_tokens)?;
+            seen.insert(id.to_owned());
+            Some(sample)
+        })
+        .collect()
+}
+
 /// Requires this exact admitted input and text; v2 otherwise reuses an existing
 /// user ID without comparing a newly supplied payload. No uncertain send is replayed.
 fn input_ack(result: &Value, session: &str, id: &str, text: &str) -> bool {
@@ -582,11 +652,12 @@ fn grant_echo(grants: &[Value], frozen: &[Value]) -> bool {
 /// `model` is the validated providerID/id pair and optional exact variant.
 /// Only metadata GETs repeat: no session, prompt, inference or fallback is admitted.
 /// Malformed catalogs and disabled offerings fail immediately; absence may settle.
+/// The returned window is the native offering's advertised total context limit, if present.
 async fn verify_model(
     client: &Client,
     model: &Value,
     deadline: tokio::time::Instant,
-) -> Result<()> {
+) -> Result<Option<i64>> {
     tokio::time::timeout_at(deadline, async {
         loop {
             let models = client
@@ -611,7 +682,10 @@ async fn verify_model(
                         "OpenCode model does not offer the requested effort variant",
                     ));
                 }
-                return Ok(());
+                return Ok(offering
+                    .pointer("/limit/context")
+                    .and_then(Value::as_i64)
+                    .filter(|window| *window > 0));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -821,7 +895,7 @@ async fn run_native(
     }
     let model =
         opencode::model_with_effort(&plan.native_model, mapped, record.request.effort.as_deref())?;
-    process
+    let window_tokens = process
         .observing(verify_model(
             &client,
             &model,
@@ -914,6 +988,7 @@ async fn run_native(
     let mut native_owner = process.native_owner.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
     let mut seen = BTreeMap::new();
+    let mut seen_context = BTreeSet::new();
     let mut idle = false;
     let mut last_idle = initial
         .pointer("/time/idle")
@@ -1137,6 +1212,13 @@ async fn run_native(
             let current = data(&current);
             verify_session(current, &initial)?;
             let failure = reconcile(process, store, record, &rows, &baseline, &mut seen).await?;
+            for sample in
+                context_samples(&rows, &baseline, &mut seen_context, &model, window_tokens)
+            {
+                process
+                    .observing(store.context_sample(&record.id, None, sample))
+                    .await?;
+            }
 
             let observed_idle = current
                 .pointer("/time/idle")
@@ -1255,16 +1337,17 @@ mod tests {
     async fn cold_catalog_settles_before_model_admission() {
         let model = json!({"id":"minimax-m3.1-flash-free","providerID":"opencode"});
         let (client, server) = scripted_client(vec![
-            ("/api/model", 200, json!({"data":[{"id":"retired-model","providerID":"opencode","enabled":true}]})),
-            ("/api/model", 200, json!({"data":[{"id":"minimax-m3.1-flash-free","providerID":"opencode","enabled":true}]})),
+            ("/api/model", 200, json!({"data":[{"id":"minimax-m3.1-flash-free","providerID":"other","enabled":true,"limit":{"context":99999}}]})),
+            ("/api/model", 200, json!({"data":[{"id":"minimax-m3.1-flash-free","providerID":"opencode","enabled":true,"limit":{"context":12345,"input":10000,"output":2100}}]})),
         ]).await;
-        verify_model(
+        let window = verify_model(
             &client,
             &model,
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await
         .unwrap();
+        assert_eq!(window, Some(12_345));
         assert_eq!(server.await.unwrap().len(), 2);
     }
 
@@ -1279,7 +1362,8 @@ mod tests {
             let model = opencode::model_with_effort(native, true, Some(effort)).unwrap();
             assert_eq!(model["variant"], effort);
             let body = json!({"data":[{"id":"glm-5.4","providerID":"zai-coding-plan",
-                "enabled":true,"variants":[{"id":"high","settings":{"reasoningEffort":"high"}}]}]});
+                "enabled":true,"variants":[{"id":"high","settings":{"reasoningEffort":"high"}}],
+                "limit":{"input":4096,"output":1024}}]});
             let (client, server) = scripted_client(vec![("/api/model", 200, body)]).await;
             let result = verify_model(
                 &client,
@@ -1288,6 +1372,9 @@ mod tests {
             )
             .await;
             assert_eq!(result.is_ok(), permitted);
+            if permitted {
+                assert_eq!(result.unwrap(), None);
+            }
             assert_eq!(server.await.unwrap().len(), 1);
         }
     }
@@ -1691,6 +1778,86 @@ mod tests {
         assert!(usage(&before, &after)["usage"]["input_tokens"].is_null());
         assert!(usage(&json!({}), &before)["usage"]["output_tokens"].is_null());
     }
+
+    /// Fixture with the normalized v2 assistant fields projected for a Z.ai model step.
+    fn context_message(id: &str, completed_ms: u64) -> Value {
+        json!({
+            "id": id, "type": "assistant", "time": {"completed": completed_ms},
+            "model": {"id": "glm-5.4", "providerID": "zai-coding-plan", "variant": "high"},
+            "content": [],
+            "tokens": {"input": 300, "output": 20, "reasoning": 35, "cache": {"read": 1200, "write": 9}}
+        })
+    }
+
+    /// Repeated snapshots emit just the new model steps, with historical rows
+    /// excluded and usage allowed to decrease after a later model pass.
+    #[test]
+    fn context_samples_follow_completed_root_model_steps_once() {
+        let before = context_message("msg_before", 1000);
+        let first = context_message("msg_one", 2000);
+        let mut next = context_message("msg_two", 3200);
+        let complete = next.clone();
+        next["time"]["completed"] = Value::Null;
+        let baseline = BTreeSet::from(["msg_before".to_owned()]);
+        let mut seen = BTreeSet::new();
+        let admitted = &first["model"];
+        let first_snapshot = [before.clone(), first.clone(), next];
+        let samples = context_samples(&first_snapshot, &baseline, &mut seen, admitted, Some(5000));
+        assert_eq!(samples.len(), 1);
+        let sample = &samples[0];
+        assert_eq!(sample.at, 2.0);
+        assert_eq!(sample.kind, "turn");
+        assert_eq!(sample.source, "opencode_message_usage");
+        assert_eq!(sample.used_tokens, Some(1564));
+        assert_eq!(sample.window_tokens, Some(5000));
+        assert_eq!(sample.compact_limit_tokens, None);
+
+        let mut next = complete;
+        next["tokens"] = json!({"input":20,"output":5,"reasoning":1,"cache":{"read":0,"write":0}});
+        let second_snapshot = [before, first.clone(), next];
+        let samples = context_samples(&second_snapshot, &baseline, &mut seen, admitted, Some(5000));
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].at, 3.2);
+        assert_eq!(samples[0].used_tokens, Some(26));
+        assert!(
+            context_samples(&second_snapshot, &baseline, &mut seen, admitted, Some(5000))
+                .is_empty()
+        );
+    }
+
+    /// Missing, malformed or unmeasured usage never becomes a context total.
+    /// A valid total can stand on its own when a window is unavailable.
+    #[test]
+    fn context_sample_requires_measured_usage_and_binds_window_to_model() {
+        let message = context_message("msg_one", 2000);
+        let admitted = &message["model"];
+        for tokens in [
+            json!(null),
+            json!({"input":1,"output":0,"reasoning":0,"cache":{"read":0}}),
+            json!({"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":-1}}),
+            json!({"input":1.5,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}),
+            json!({"input":i64::MAX,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}),
+            json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}),
+        ] {
+            let mut invalid = message.clone();
+            invalid["tokens"] = tokens;
+            assert!(context_sample(&invalid, admitted, Some(5000)).is_none());
+        }
+        let mut failed = message.clone();
+        failed["error"] = json!({"type":"provider_failed"});
+        assert!(context_sample(&failed, admitted, Some(5000)).is_none());
+        let mut compacted = message.clone();
+        compacted["type"] = json!("compaction");
+        assert!(context_sample(&compacted, admitted, Some(5000)).is_none());
+        let mut foreign = message.clone();
+        foreign["model"]["providerID"] = json!("other");
+        for (row, window) in [(&message, None), (&foreign, Some(5000))] {
+            let sample = context_sample(row, admitted, window).unwrap();
+            assert_eq!(sample.used_tokens, Some(1564));
+            assert_eq!(sample.window_tokens, None);
+        }
+    }
+
     /// Reused IDs do not acknowledge a different native payload or foreign session.
     #[test]
     fn input_receipt_requires_owned_id_and_exact_payload() {

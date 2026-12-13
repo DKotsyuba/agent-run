@@ -60,6 +60,7 @@ fn profile() -> Profile {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     }
 }
 

@@ -153,6 +153,7 @@ printf '%s\n' "$unexpected" > unexpected.json
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: Default::default(),
+        subagents: false,
     };
     let (script, environment) = if codex_mode {
         let grant =

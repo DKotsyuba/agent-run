@@ -182,6 +182,9 @@ fn python_view_dtos_keep_field_order_and_nulls() {
         usage: None,
         usage_cumulative: None,
         tool_counts: None,
+        subagents: None,
+        context: None,
+        usage_root: None,
     };
     let page = AgentPage {
         items: vec![view],

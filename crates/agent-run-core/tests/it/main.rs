@@ -15,6 +15,8 @@ mod claude_initial_proof;
 mod claude_result_native;
 #[path = "../claude_stream_identity.rs"]
 mod claude_stream_identity;
+#[path = "../claude_subagents.rs"]
+mod claude_subagents;
 #[path = "../codex_adapter_prepare.rs"]
 mod codex_adapter_prepare;
 #[path = "../codex_app_server.rs"]

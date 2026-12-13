@@ -470,3 +470,37 @@ Review.\n";
         .into()
     );
 }
+
+/// `subagents = true` is a canonical-only opt-in for native Claude Code
+/// subagents: absent means off and stays out of the serialized profile
+/// (historical snapshots keep their bytes), a legacy profile cannot set it,
+/// and a restricted research role refuses it.
+#[test]
+fn subagents_opt_in_is_canonical_and_off_by_default() {
+    let home = common::Home::new();
+    let request = home.request();
+    let role = |extra: &str| {
+        format!(
+            "+++\nrevision = \"1\"\nwrite = false\nnetwork = false\nallow_external_read_roots = true\nskills = []\nmcp = []\nrequired_constraints = []\n{extra}+++\nReview.\n"
+        )
+    };
+    let default = profiles::parse(&role(""), &request).unwrap();
+    assert!(!default.subagents);
+    assert!(
+        serde_json::to_value(&default)
+            .unwrap()
+            .get("subagents")
+            .is_none()
+    );
+    let opted = profiles::parse(&role("subagents = true\n"), &request).unwrap();
+    assert!(opted.subagents);
+    assert_eq!(serde_json::to_value(&opted).unwrap()["subagents"], true);
+    let legacy = profiles::parse("+++\nsubagents = true\n+++\nReview.\n", &request).unwrap_err();
+    assert!(legacy.to_string().contains("revision"));
+    let research = profiles::parse(
+        "+++\nrevision = \"1\"\nwrite = false\nnetwork = true\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = [\"research_tools_only\"]\nsubagents = true\n+++\nResearch.\n",
+        &request,
+    )
+    .unwrap_err();
+    assert!(research.to_string().contains("subagents"), "{research}");
+}

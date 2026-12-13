@@ -56,6 +56,7 @@ fn validation_inputs() -> (StartRequest, Profile) {
         mcp: vec![],
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     (request, profile)
 }

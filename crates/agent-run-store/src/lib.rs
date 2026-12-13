@@ -56,6 +56,8 @@ pub mod service_restart;
 pub mod status;
 /// Persistent database identity and optional request scope checks.
 pub mod store_identity;
+/// Native subagent rows and context-window samples.
+pub mod subagents;
 /// Supervisor bootstrap, ownership and service-executor identity units.
 mod supervisor_units;
 /// Work metrics v1 and tool timing over an execution's journal.
@@ -74,6 +76,7 @@ pub mod worker_finish;
 pub mod worker_wait;
 /// Writer lease, fences, nested write scopes and read-only handles.
 pub mod writer;
+use agent_run_domain::subagents::SubagentSelector;
 use agent_run_domain::{
     Error, Result,
     catalog::{AccountId, PhysicalQuotaKey},
@@ -1488,12 +1491,25 @@ impl Store<'_> {
     }
     /// Read a bounded page for one exact execution, preserving global cursors.
     pub fn transcript(&self, id: &AgentId, cursor: i64, limit: usize) -> Result<Value> {
-        self.transcript_selected(id, cursor, limit, false, false)
+        self.transcript_selected(id, cursor, limit, false, false, &SubagentSelector::Root)
     }
 
     /// Read retained messages across the logical agent's complete lineage.
     pub fn transcript_lineage(&self, id: &AgentId, cursor: i64, limit: usize) -> Result<Value> {
-        self.transcript_selected(id, cursor, limit, true, false)
+        self.transcript_selected(id, cursor, limit, true, false, &SubagentSelector::Root)
+    }
+
+    /// Raw page of one execution or its lineage with an explicit subagent
+    /// row selection (root rows only, one subagent or every row tagged).
+    pub fn transcript_subagents(
+        &self,
+        id: &AgentId,
+        cursor: i64,
+        limit: usize,
+        lineage: bool,
+        selector: &SubagentSelector,
+    ) -> Result<Value> {
+        self.transcript_selected(id, cursor, limit, lineage, false, selector)
     }
 
     /// Read exact-execution raw rows with opaque attempt-boundary booleans for
@@ -1503,7 +1519,7 @@ impl Store<'_> {
     /// global sequence and `limit` is 1..=1000 rows, bounded by page bytes.
     /// Validation/SQLite errors propagate; no journal or native file is written.
     pub fn transcript_recovery(&self, id: &AgentId, cursor: i64, limit: usize) -> Result<Value> {
-        self.transcript_selected(id, cursor, limit, false, true)
+        self.transcript_selected(id, cursor, limit, false, true, &SubagentSelector::Root)
     }
 
     /// Share cursor validation and byte limits for exact and lineage transcripts.
@@ -1517,6 +1533,7 @@ impl Store<'_> {
         limit: usize,
         lineage: bool,
         recovery: bool,
+        subagents: &SubagentSelector,
     ) -> Result<Value> {
         let row = self.get(id)?;
         if cursor < 0 || limit == 0 || limit > 1000 {
@@ -1527,6 +1544,7 @@ impl Store<'_> {
         } else {
             ("agent_id=?1", id)
         };
+        let selection = format!("{selection} AND {}", subagents.sql());
         // Internal ownership-and-identity key; execution ids never leave this
         // method and only decide where a safe block boundary starts.
         type RowKey = (
@@ -1549,7 +1567,7 @@ impl Store<'_> {
                 ))
             },
         ).optional()?;
-        let mut stmt = self.conn.prepare(&format!("SELECT seq,at,role,name,content,raw_ref,error,error_source,content_complete,agent_id,attempt_id FROM messages WHERE {selection} AND seq>?2 ORDER BY seq LIMIT ?3"))?;
+        let mut stmt = self.conn.prepare(&format!("SELECT seq,at,role,name,content,raw_ref,error,error_source,content_complete,agent_id,attempt_id,subagent_id FROM messages WHERE {selection} AND seq>?2 ORDER BY seq LIMIT ?3"))?;
         let mut rows = stmt.query(params![selected.as_str(), cursor, limit as i64 + 1])?;
         let mut messages = Vec::new();
         let mut bytes = 0;
@@ -1581,6 +1599,10 @@ impl Store<'_> {
             messages.push(json!({"starts_block":starts_block,"seq":row.get::<_,i64>(0)?,"at":row.get::<_,f64>(1)?,"role":row.get::<_,String>(2)?,"name":row.get::<_,Option<String>>(3)?,"content":content,"raw_ref":row.get::<_,Option<String>>(5)?,"error":row.get::<_,Option<bool>>(6)?,"error_source":row.get::<_,Option<String>>(7)?,"content_complete":row.get::<_,Option<bool>>(8)?}));
             if recovery {
                 messages.last_mut().expect("inserted row")["scope_start"] = json!(scope_start);
+            }
+            if subagents.tags() {
+                messages.last_mut().expect("inserted row")["subagent_id"] =
+                    json!(row.get::<_, Option<String>>(11)?);
             }
         }
         let next = if more {

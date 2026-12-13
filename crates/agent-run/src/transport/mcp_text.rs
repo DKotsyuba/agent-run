@@ -658,6 +658,10 @@ pub fn success_result_with_request(
         return initial_task_result(value)
             .unwrap_or_else(|_| error_result("RuntimeError", "invalid initial task response"));
     }
+    if tool == "subagents" {
+        return subagents_result(value)
+            .unwrap_or_else(|_| error_result("RuntimeError", "invalid subagents response"));
+    }
     if tool == "status" {
         return status_result(value)
             .unwrap_or_else(|_| error_result("RuntimeError", "invalid status response"));
@@ -763,6 +767,73 @@ fn batch_receipt_result(value: &Value) -> Result<CallToolResult> {
     Ok(result)
 }
 
+/// Renders the typed `subagents` view: one summary line per subagent in
+/// text and the view in structuredContent. Task and final-answer text are cut
+/// to 2 KiB each (marked incomplete) and history is dropped if the result
+/// would still exceed the wire budget; `transcript {subagent_id}` reads more.
+fn subagents_result(value: &Value) -> Result<CallToolResult> {
+    const TEXT: usize = 2048;
+    let mut view: agent_run_domain::subagents::SubagentsView =
+        serde_json::from_value(value.clone()).map_err(|_| shape_error())?;
+    if view.version != 1 {
+        return Err(shape_error());
+    }
+    let cut = |text: &mut Option<String>, complete: &mut Option<bool>| {
+        if let Some(body) = text
+            && body.len() > TEXT
+        {
+            body.truncate(body.floor_char_boundary(TEXT));
+            *complete = Some(false);
+        }
+    };
+    for item in &mut view.items {
+        cut(&mut item.task, &mut item.task_complete);
+        cut(&mut item.final_answer, &mut item.final_answer_complete);
+    }
+    let mut lines = vec![format!(
+        "agent-run subagents: sequence {}, tracking {}, {} item(s){}; full view in structuredContent.",
+        view.sequence,
+        view.tracking,
+        view.items.len(),
+        if view.truncated { ", truncated" } else { "" }
+    )];
+    for item in view.items.iter().take(64) {
+        let tokens = item
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.total_tokens)
+            .map_or_else(|| "-".into(), |total| total.to_string());
+        lines.push(format!(
+            "{}{} {} {} [{}] tokens={tokens}",
+            "  ".repeat(usize::from(item.depth.saturating_sub(1)).min(8)),
+            item.subagent_id,
+            label_within(item.label.as_deref().unwrap_or(&item.kind), 64),
+            item.status,
+            item.model
+                .as_deref()
+                .map_or_else(String::new, |m| label_within(m, 64)),
+        ));
+    }
+    for attempt in 0..2 {
+        let mut result = CallToolResult::success(vec![ContentBlock::text(lines.join("\n"))]);
+        result.structured_content = Some(serde_json::to_value(&view)?);
+        let mut wire = BoundedWriter {
+            bytes: Vec::new(),
+            limit: MAX_RESULT_WIRE_BYTES,
+        };
+        if serde_json::to_writer(&mut wire, &result).is_ok() {
+            return Ok(result);
+        }
+        if attempt == 0 {
+            view.root.context_history = None;
+            for item in &mut view.items {
+                item.context_history = None;
+            }
+        }
+    }
+    Err(shape_error())
+}
+
 /// Preserves exact message bytes exclusively in structuredContent, without rendering
 /// or truncating untrusted transcript text. A fixed label keeps envelope cost bounded.
 fn transcript_exact_result(value: &Value) -> Result<CallToolResult> {
@@ -778,6 +849,7 @@ fn transcript_exact_result(value: &Value) -> Result<CallToolResult> {
         expected_sha256: (output.offset != 0)
             .then(|| output.message.as_ref().map(|chunk| chunk.sha256.clone()))
             .flatten(),
+        subagent_id: None,
     };
     output.validate_for(&request)?;
     let mut result = CallToolResult::success(vec![ContentBlock::text(

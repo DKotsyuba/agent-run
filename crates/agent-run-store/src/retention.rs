@@ -863,7 +863,11 @@ impl Store<'_> {
                 [],
             )?;
         }
+        // Subagent rows and context samples expire with their execution,
+        // after its messages and before attempts (D6).
         for table in [
+            "context_samples",
+            "subagents",
             "attempts",
             "run_stats",
             "agent_service_gates",

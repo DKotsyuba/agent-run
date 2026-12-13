@@ -208,6 +208,11 @@ impl Store<'_> {
             usage,
             usage_cumulative: Some(usage_cumulative),
             tool_counts: Some(self.tool_counts(&record.id)?),
+            subagents: Some(self.subagent_summary(&record.id)?).filter(|summary| {
+                summary.tracking != agent_run_domain::subagents::TRACKING_UNAVAILABLE
+            }),
+            context: self.root_context(&record.id)?,
+            usage_root: self.root_usage(&record.id)?,
         })
     }
 

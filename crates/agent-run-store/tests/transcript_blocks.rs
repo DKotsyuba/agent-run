@@ -36,6 +36,7 @@ fn forward(cursor: i64, limit: usize) -> TranscriptQuery {
         view: TranscriptView::Blocks,
         tail_blocks: None,
         before_cursor: None,
+        subagent_id: None,
     }
 }
 

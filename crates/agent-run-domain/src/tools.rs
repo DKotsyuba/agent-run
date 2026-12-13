@@ -293,7 +293,7 @@ impl ToolDefinition {
                 MachineCode::IOError,
                 MachineCode::StorageError,
             ],
-            "list_agents" | "transcript" => &[
+            "list_agents" | "transcript" | "subagents" => &[
                 MachineCode::ValidationError,
                 MachineCode::AgentNotFound,
                 MachineCode::IOError,
@@ -444,6 +444,10 @@ fn argument_default(tool: &str, argument: &str) -> Option<ArgumentDefault> {
         ("transcript", "tail_blocks") | ("transcript", "before_cursor") => {
             Some(ArgumentDefault::Null)
         }
+        ("transcript", "subagent_id") | ("subagents", "sequence" | "limit") => {
+            Some(ArgumentDefault::Null)
+        }
+        ("subagents", "include_history" | "include_hidden") => Some(ArgumentDefault::Bool(false)),
         _ => None,
     }
 }

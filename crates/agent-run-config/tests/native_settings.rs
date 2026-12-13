@@ -183,6 +183,7 @@ fn role_fixture() -> ResolvedRolePlan {
         auth_mode: "global".into(),
         auth_reference: None,
         config_revision: "c".repeat(64),
+        subagents: false,
     }
 }
 

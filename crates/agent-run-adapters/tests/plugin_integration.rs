@@ -88,6 +88,7 @@ fn request_profile(
         mcp,
         mcp_tools: Default::default(),
         required_constraints: BTreeSet::new(),
+        subagents: false,
     };
     (request, profile)
 }

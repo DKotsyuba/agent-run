@@ -362,6 +362,13 @@
             "null"
           ],
           "minimum": 1
+        },
+        "subagent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Subagent selection: omitted reads root rows only; a subagent_id from the subagents tool reads that subagent's rows; \"*\" reads every row tagged with subagent_id."
         }
       },
       "required": [
@@ -934,6 +941,55 @@
     "resultShape": null,
     "annotations": {
       "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "subagents",
+    "description": "Read the native subagents an execution spawned (Codex; Claude Code roles that opt in with subagents = true), depth-first with parent links: label, model, effort, history (fresh/forked), status, timing, task, final answer, usage and context-window use, plus the root thread's context. sequence selects an execution (latest when omitted); include_history adds context_history points (at most 512 per thread, compactions kept); include_hidden adds internal review/compact threads. tracking is \"codex_v1\", \"claude_v1\" or \"unavailable\" (no tracking evidence). Read a subagent's transcript with transcript {subagent_id}. Native thread ids are never exposed.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent_id"
+      ],
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Stable agent ID returned by start; remains unchanged across resumes."
+        },
+        "sequence": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "include_history": {
+          "type": "boolean",
+          "default": false
+        },
+        "include_hidden": {
+          "type": "boolean",
+          "default": false
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 256
+        }
+      }
+    },
+    "outputSchema": null,
+    "resultShape": null,
+    "annotations": {
+      "readOnlyHint": true,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -1700,6 +1756,10 @@
       "expected_sha256": {
         "type": "string",
         "pattern": "^[0-9a-f]{64}$"
+      },
+      "subagent_id": {
+        "type": "string",
+        "description": "Subagent selection: omitted exports root rows only; a subagent_id from the subagents tool exports that subagent's rows; \"*\" exports every row, subagent rows tagged with subagent_id. Keep it identical across one export's continuation calls."
       }
     },
     "required": [

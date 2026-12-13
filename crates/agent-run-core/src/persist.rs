@@ -440,6 +440,9 @@ pub struct Persist {
     /// When the current attempt's finish launch-secret context was last
     /// (re)sent to the broker; `None` while no context is installed.
     finish_guard_sent: Option<std::time::Instant>,
+    /// Claude Code nested rows: parent `Agent` tool-use id -> tracked
+    /// subagent handle, so their transcript rows carry `subagent_id`.
+    subagent_parents: std::collections::BTreeMap<String, String>,
 }
 
 /// The payload of one observed command result, kept until its evidence is
@@ -515,6 +518,7 @@ impl Persist {
             recoveries: Vec::new(),
             recovery_seq: 0,
             finish_guard_sent: None,
+            subagent_parents: std::collections::BTreeMap::new(),
         })
     }
 
@@ -552,7 +556,19 @@ impl Persist {
 
     /// Attributes later journal rows and session records to `attempt`.
     pub fn bind_attempt(&mut self, attempt: &str) {
+        if self.attempt.as_deref() != Some(attempt) {
+            self.subagent_parents.clear();
+        }
         self.attempt = Some(attempt.to_owned());
+    }
+
+    /// Attributes later transcript rows nested under the native tool call
+    /// `parent_ref` to the tracked subagent `subagent` of the bound attempt.
+    pub fn map_subagent_parent(&mut self, parent_ref: &str, subagent: &str) {
+        if self.attempt.is_some() {
+            self.subagent_parents
+                .insert(parent_ref.to_owned(), subagent.to_owned());
+        }
     }
 
     /// The attempt later rows are attributed to.
@@ -832,10 +848,54 @@ impl Persist {
                 end -= 1;
             }
             self.own(id)?;
-            let fragment = agent_run_store::journal::with_turn_ref(
+            let mut fragment = agent_run_store::journal::with_turn_ref(
                 self.message_fragment(id, role, &remaining[..end], name, raw_ref, error)?,
                 turn_ref,
                 parent_ref,
+            );
+            if let Some(subagent) = parent_ref
+                .and_then(|parent| self.subagent_parents.get(parent))
+                .filter(|_| self.attempt.is_some())
+            {
+                fragment = agent_run_store::journal::with_subagent(fragment, subagent);
+            }
+            self.push(fragment).await?;
+            remaining = &remaining[end..];
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Buffers native subagent transcript text in bounded chunks, each row
+    /// attributed to the subagent row `subagent` of the bound attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn journal_subagent(
+        &mut self,
+        id: &AgentId,
+        subagent: &str,
+        role: &str,
+        text: &str,
+        name: Option<&str>,
+        raw_ref: Option<&str>,
+        error: Option<(bool, &str)>,
+    ) -> Result<()> {
+        self.own(id)?;
+        if self.attempt.is_none() {
+            return Err(Error::Validation(
+                "subagent transcript requires a bound attempt".into(),
+            ));
+        }
+        let mut remaining = text;
+        loop {
+            let mut end = remaining.len().min(16 * 1024);
+            while !remaining.is_char_boundary(end) {
+                end -= 1;
+            }
+            let fragment = agent_run_store::journal::with_subagent(
+                self.message_fragment(id, role, &remaining[..end], name, raw_ref, error)?,
+                subagent,
             );
             self.push(fragment).await?;
             remaining = &remaining[end..];
@@ -844,6 +904,47 @@ impl Persist {
             }
         }
         Ok(())
+    }
+
+    /// Writes one native subagent row snapshot of the bound attempt; `false`
+    /// when the row is already closed.
+    pub async fn subagent_upsert(
+        &mut self,
+        id: &AgentId,
+        record: agent_run_store::subagents::SubagentRecord,
+    ) -> Result<bool> {
+        self.own(id)?;
+        let attempt = self
+            .attempt
+            .clone()
+            .ok_or_else(|| Error::Validation("subagent rows require a bound attempt".into()))?;
+        self.critical(ops::SubagentUpsert {
+            execution: id.clone(),
+            attempt,
+            record: Box::new(record),
+        })
+        .await
+    }
+
+    /// Appends one context-window sample of the root (`None`) or a subagent.
+    pub async fn context_sample(
+        &mut self,
+        id: &AgentId,
+        subagent: Option<String>,
+        sample: agent_run_store::subagents::ContextSample,
+    ) -> Result<bool> {
+        self.own(id)?;
+        let attempt = self
+            .attempt
+            .clone()
+            .ok_or_else(|| Error::Validation("context samples require a bound attempt".into()))?;
+        self.critical(ops::RecordContextSample {
+            execution: id.clone(),
+            attempt,
+            subagent,
+            sample,
+        })
+        .await
     }
 
     /// Prepares a transcript fragment using this execution's artifact policy.
