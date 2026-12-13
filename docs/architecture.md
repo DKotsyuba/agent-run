@@ -53,8 +53,11 @@ verifies; it does not silently rebuild from changed live assets. See
 
 ## Admission and supervision
 
-`start` validates the request and commits a `starting` row before process
-creation. The broker starts the hidden `_supervisor` command as a detached
+`start` preflights the adapter and native launch grants before committing a
+`starting` row. Unsupported combinations fail synchronously with a typed
+error. Execution repeats launch checks against the frozen inputs and mutable
+state. An admitted job can still fail if a binary, account or service becomes
+unavailable. The broker starts the hidden `_supervisor` command as a detached
 session leader, then requires three bounded bootstrap steps:
 
 1. the child reports its exact PID;
@@ -87,8 +90,9 @@ recovery must verify current database and native ownership. See
 [sqlite-contention.md](sqlite-contention.md).
 
 Provider and legacy executions have no wall-clock limit. Preparation and account
-switches do not consume an overall time budget. Native completion, failure or
-explicit cancellation ends execution; silence only provides diagnostic evidence.
+switches do not consume an overall time budget. With explicit completion, a native turn end leaves the run idle. A worker
+finish, failure or explicit cancellation can end execution. See
+[worker completion](worker-completion.md) for the legacy completion path.
 Success requires a verified answer plus completion and cleanup evidence; exit
 code alone is never enough. Operational bounds remain on startup ownership,
 transport I/O, collector commands, service probes and cleanup.
@@ -228,12 +232,12 @@ For shared brokers, configure each owner's Bridge stores in `config.toml`.
 registration_socket = "/path/to/bridge/registration.sock"
 core_socket = "/path/to/bridge/core.sock"
 token_file = "/path/to/protected/delivery-token"
-host_id = "dobi"
+host_id = "example-host"
 claude_store = "claude-agent-claude"
 codex_store = "codex-agent-codex"
 
 [delivery.bridge.stores]
-1000 = { claude-code = "claude-pluto", codex = "codex-pluto" }
+1000 = { claude-code = "claude-user", codex = "codex-user" }
 1001 = { claude-code = "claude-agent-codex", codex = "codex-agent-codex" }
 1002 = { claude-code = "claude-agent-claude", codex = "codex-agent-claude" }
 ```

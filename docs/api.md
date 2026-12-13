@@ -12,7 +12,7 @@ broker routes are not in operator discovery and require the current
 run/attempt capability on every call.
 
 The legacy cooperative pool methods (`start_pool`, `pool_post`, `pool_replace`,
-`pool`, `list_pools`) and the worker `pool_*` tools were removed in 0.32.0;
+`pool`, `list_pools`) and the matching legacy worker tools were removed in 0.32.0;
 the socket answers them as unknown methods (`-32601`). Agent Pool owns groups.
 Old pool rows remain readable only through read-only SQL; see
 `agent-run doc completion`.
@@ -212,7 +212,7 @@ Discover the authoritative surface at runtime:
 ### Task-record facts (`resume.reason`, `start.replaces`, `rate`)
 
 These three inputs qualify executions for task statistics
-([task-records.md](task-records.md), [task-records-run.md](task-records-run.md)).
+([task-records contract](task-records.md)).
 CLI, MCP and the operator socket share one schema for each of them.
 
 - `resume.reason` (CLI `--reason`) is optional: `rework`, `follow_up` or
@@ -463,6 +463,26 @@ channels, and status-preserving presentation fallback are documented in
 `cargo xtask contract export` and checked against both live registries;
 `schemas/mcp-registration.json` describes commands and environment names
 without registering anything with a host.
+
+### Connect an MCP client
+
+Start the broker before registering the stdio frontend. For a client that
+accepts a command and argument array, configure this server entry with your
+actual binary and broker home paths.
+
+```json
+{"command":"/absolute/path/to/agent-run","args":["--home","/absolute/path/to/agent-run-home","mcp"]}
+```
+
+Open the server's tools and call `delegation_guide` before submitting work.
+A socket client can check reachability with the following newline-terminated
+JSON-RPC request and use `tools` for discovery.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}
+```
+
+A ready broker returns `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`.
 
 ### Transport surfaces
 
