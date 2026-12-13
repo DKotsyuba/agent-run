@@ -501,6 +501,132 @@ fn v2_schema_48_upgrades_to_subagent_schema_offline_and_rolls_back() {
     assert_eq!(history(&home.root), before_history);
 }
 
+/// Schema 50 expands a CHECK constraint without changing any stored row when
+/// context samples are empty. Rollback must restore the actual schema anyway.
+#[test]
+fn v2_schema_49_rollback_restores_constraints_with_identical_rows() {
+    let home = Home::v2();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/baseline/db/current-v49.sqlite"),
+        home.root.join("state.db"),
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(home.root.join("state.db")).unwrap();
+    conn.execute_batch("UPDATE agents SET status='succeeded'; INSERT INTO provider_accounts(account_id,auth_family,secret_ref,status,created_at,updated_at) VALUES ('acct-existing','anthropic','env:EXISTING_KEY','enabled',0,0);").unwrap();
+    // Empty after retention, with a retained sequence high-water mark.
+    conn.execute(
+        "INSERT INTO sqlite_sequence (name,seq) VALUES ('context_samples',41)",
+        [],
+    )
+    .unwrap();
+    let count: u64 = conn
+        .query_row("SELECT COUNT(*) FROM context_samples", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(conn);
+    seal(&home.root.join("old-release"), 49);
+    let definition = || {
+        rusqlite::Connection::open_with_flags(
+            home.root.join("state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='context_samples'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let original_definition = definition();
+    let original_rows = application_rows(&home.root);
+    let config = fs::read(home.root.join("target.toml")).unwrap();
+    fs::write(home.root.join("config.toml"), &config).unwrap();
+
+    let (ok, applied) = run(
+        &home.root,
+        &[
+            "config",
+            "migrate",
+            "--target-config",
+            &home.path("target.toml"),
+            "--apply",
+            "--from-release",
+            &home.path("old-release"),
+        ],
+        false,
+    );
+    assert!(ok, "{applied}");
+    assert_eq!(version(&home.root), 50);
+    assert!(definition().contains("opencode_message_usage"));
+    assert_eq!(application_rows(&home.root), original_rows);
+    let snapshot = applied["snapshot"].as_str().unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(Path::new(snapshot).join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        manifest["state_content_sha256"],
+        applied["record"]["state_content_sha256"]
+    );
+
+    // Exercise the applied-record format written by the installed 0.39.7.
+    let applied_path = Path::new(snapshot).with_extension("applied.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&applied_path).unwrap()).unwrap();
+    assert!(
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("state_schema_sha256")
+            .is_some()
+    );
+    let original_mode = fs::metadata(&applied_path).unwrap().permissions();
+    fs::set_permissions(&applied_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&applied_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::set_permissions(&applied_path, original_mode).unwrap();
+
+    let (ok, rollback) = run(
+        &home.root,
+        &["config", "rollback", "--snapshot", snapshot],
+        false,
+    );
+    assert!(ok, "{rollback}");
+    assert_eq!(rollback["state_schema_version"], 49);
+    assert_eq!(version(&home.root), 49);
+    assert_eq!(definition(), original_definition);
+    assert_eq!(application_rows(&home.root), original_rows);
+    assert_eq!(fs::read(home.root.join("config.toml")).unwrap(), config);
+}
+
+/// DDL changes within the target version are distinct from an untouched target.
+#[test]
+fn rollback_preserves_target_schema_edits() {
+    let home = Home::new();
+    home.finish_agents();
+    let (ok, applied) = home.apply("mapping.toml", false);
+    assert!(ok, "{applied}");
+    let snapshot = applied["snapshot"].as_str().unwrap();
+    let db = home.root.join("state.db");
+    let config = fs::read(home.root.join("config.toml")).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("CREATE INDEX third_party_status ON agents(status)", [])
+        .unwrap();
+    let before = sha(&db);
+    let (ok, rollback) = run(
+        &home.root,
+        &["config", "rollback", "--snapshot", snapshot],
+        false,
+    );
+    assert!(
+        !ok && rollback.to_string().contains("definitions changed"),
+        "{rollback}"
+    );
+    assert_eq!(sha(&db), before);
+    assert_eq!(fs::read(home.root.join("config.toml")).unwrap(), config);
+    assert!(!home.root.join("migrations/in-progress.json").exists());
+}
+
 /// Missing account references and a live service-manager lock refuse before changing the source pair.
 #[test]
 fn v2_migration_refuses_invalid_target_and_live_manager() {
@@ -1061,6 +1187,30 @@ impl Drop for Paused {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// An edit after the rollback precheck must refuse before switching the database.
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn rollback_preserves_a_config_edit_after_precheck() {
+    let home = Home::new();
+    home.finish_agents();
+    let (ok, applied) = home.apply("mapping.toml", false);
+    assert!(ok, "{applied}");
+    let snapshot = applied["snapshot"].as_str().unwrap();
+    let mut paused = Paused::spawn(
+        &home,
+        "rollback_checked",
+        &["config", "rollback", "--snapshot", snapshot],
+    );
+    let edit = b"# unrelated edit after precheck
+schema_version = 2
+";
+    fs::write(home.root.join("config.toml"), edit).unwrap();
+    assert!(!paused.finish());
+    assert_eq!(fs::read(home.root.join("config.toml")).unwrap(), edit);
+    assert_eq!(i64::from(version(&home.root)), agent_run_store::VERSION);
+    assert!(!home.root.join("migrations/in-progress.json").exists());
 }
 
 /// A process killed between the database and config steps (or between the
