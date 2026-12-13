@@ -3130,7 +3130,7 @@ schema_version = 2
 binary = "/missing/codex"
 home = "/example/codex"
 [harnesses.claude-code]
-binary = "/bin/true"
+binary = "/bin/sh"
 home = "/example/claude"
 [providers.single]
 harness = "claude-code"
