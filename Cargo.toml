@@ -32,7 +32,7 @@ curve25519-dalek = { version = "=5.1.0", default-features = false }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 fs2 = "0.4"
 libc = "0.2"
-minijinja = { version = "=2.24.0", default-features = false, features = ["serde", "fuel"] }
+minijinja = { version = "=3.1.0", default-features = false, features = ["serde", "fuel"] }
 regex = "1.11"
 reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls"] }
 rusqlite = { version = "=0.41.1", features = ["bundled", "backup", "functions", "hooks", "fallible_uint"] }
