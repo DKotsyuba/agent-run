@@ -15,6 +15,8 @@ pub mod launchd;
 pub mod migrate;
 /// Exclusive offline authority over a home's database.
 pub mod offline;
+/// Opt-in Bridge Pull v1 producer behind `hook bridge-pull`.
+mod pull;
 mod restart;
 pub mod storage_admin;
 pub mod system;

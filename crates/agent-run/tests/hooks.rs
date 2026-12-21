@@ -2,7 +2,7 @@
 use crate::test_broker;
 
 use agent_run::{
-    cli::{Bind, Cli, Command, Context, Hook, HookTransport},
+    cli::{Bind, Cli, Command, Context, Hook, HookBind, HookTransport},
     config::Config,
     domain::StartRequest,
 };
@@ -116,7 +116,7 @@ fn python_context_cli_and_hook_parser_accept_only_host_transports() {
     let hook = Cli::try_parse_from(["agent-run", "hook", "bind", "--transport", "codex_queue"])
         .expect("Python-compatible hook parser");
     assert!(
-        matches!(hook.command, Command::Hook { command: Hook::Bind(HookTransport { transport }) } if transport == "codex_queue")
+        matches!(hook.command, Command::Hook { command: Hook::Bind(HookBind { transport: HookTransport { transport }, .. }) } if transport == "codex_queue")
     );
     assert!(Cli::try_parse_from(["agent-run", "hook", "context", "--transport", "other"]).is_err());
 }
