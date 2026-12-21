@@ -165,3 +165,23 @@ async fn python_hook_context_injects_once_then_returns_an_empty_object() {
     );
     assert_eq!(second, json!({}));
 }
+
+/// Pull hooks accept only Codex and Claude transports and refuse opencode strictly.
+#[test]
+fn pull_hook_cli_refuses_unsupported_transport() {
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_agent-run"))
+        .args(["hook", "bridge-pull", "--transport", "opencode"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("pull hook CLI parser");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).expect("strict CLI error JSON");
+    assert_eq!(error["error"]["type"], "ValidationError");
+    let message = error["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("opencode"), "{message}");
+    assert!(
+        message.contains("codex_queue") && message.contains("claude_uds"),
+        "{message}"
+    );
+}

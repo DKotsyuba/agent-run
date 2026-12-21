@@ -9,6 +9,10 @@ use agent_run_core::{
     storage_wire::{self as wire, Message},
 };
 use agent_run_domain::storage::{NotEnqueuedReason, SubmitResult};
+use bridge_sdk::pull::{
+    PullActor, PullCookie, PullCookieUpdate, PullEvent, PullLastDelivered, PullMode, PullProtocol,
+    PullReplyV1, PullRequestV1, PullStatus, decode_pull_reply, encode_pull_request,
+};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -771,4 +775,507 @@ async fn native_context_result_delivery_probe() {
     drop(store);
     std::fs::write(home.as_path().join("native-probe.json"), serde_json::to_vec_pretty(&json!({"agent_id":id, "transport":transport, "intent":intent, "custody_receipt":receipt, "native_acceptance":"requires independent receiver evidence"})).unwrap()).unwrap();
     broker.stop().await;
+}
+
+/// Builds one synthetic Pull v1 request; `native` stays opaque to the codec.
+fn pull_request(
+    mode: PullMode,
+    event: &str,
+    role: &str,
+    transport: &str,
+    session: &str,
+    context_gen: u64,
+    native: Value,
+) -> PullRequestV1 {
+    let (prefix, harness) = match transport {
+        "codex_queue" => ("local/codex/codex-main", "codex"),
+        "claude_uds" => ("local/claude-code/claude-main", "claude-code"),
+        other => panic!("unsupported synthetic transport {other}"),
+    };
+    PullRequestV1 {
+        protocol: PullProtocol::V1,
+        request_id: "pull-cli-test".into(),
+        mode,
+        deadline_ms: 5000,
+        max_bytes: 16384,
+        event: PullEvent {
+            name: event.into(),
+            source: None,
+        },
+        actor: PullActor {
+            address: format!("{prefix}/{session}"),
+            harness: harness.into(),
+            role: role.into(),
+            context_gen,
+        },
+        last_delivered: None,
+        native: native.as_object().expect("native object").clone(),
+    }
+}
+
+/// Builds one UserPromptSubmit Pull request for a synthetic session.
+fn context_request(transport: &str, session: &str, context_gen: u64) -> PullRequestV1 {
+    pull_request(
+        PullMode::Deliver,
+        "UserPromptSubmit",
+        "root",
+        transport,
+        session,
+        context_gen,
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": session}),
+    )
+}
+
+/// Builds one PostToolUse Pull request with a tool selector and response.
+fn bind_request(
+    transport: &str,
+    mode: PullMode,
+    session: &str,
+    turn_id: Option<&str>,
+    tool_name: &str,
+    tool_response: Value,
+) -> PullRequestV1 {
+    let mut native = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": session,
+        "tool_name": tool_name,
+        "tool_response": tool_response,
+    });
+    if let Some(turn_id) = turn_id {
+        native["turn_id"] = json!(turn_id);
+    }
+    pull_request(mode, "PostToolUse", "root", transport, session, 1, native)
+}
+
+/// Runs one real Pull hook process and validates its single LF-terminated reply.
+async fn pull(
+    args: &[&str],
+    transport: Option<&str>,
+    request: &PullRequestV1,
+) -> (PullReplyV1, Value) {
+    let mut command = tokio::process::Command::new(binary());
+    command
+        .env_remove("AGENT_RUN_HOME")
+        .args(args)
+        .args(["hook", "bridge-pull"]);
+    if let Some(transport) = transport {
+        command.args(["--transport", transport]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut line = encode_pull_request(request).unwrap();
+    line.push(b'\n');
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&line).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
+        .await
+        .expect("pull hook must be bounded")
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "pull failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::str::from_utf8(&output.stdout).expect("UTF-8 pull reply");
+    let line = text
+        .strip_suffix('\n')
+        .expect("one LF-terminated pull reply line");
+    assert!(!line.contains('\n'), "reply must be one line");
+    let wire: Value = serde_json::from_str(line).expect("JSON pull reply");
+    let reply = decode_pull_reply(line.as_bytes(), request).expect("valid Pull v1 reply");
+    (reply, wire)
+}
+
+/// Returns the only item kind and text of a one-item Pull reply.
+fn pull_item(reply: &PullReplyV1) -> (&str, &str) {
+    assert_eq!(reply.items.len(), 1, "expected one pull item");
+    (reply.items[0].kind.as_str(), reply.items[0].text.as_str())
+}
+
+/// Treats a replacement cookie as opaque: nonempty, bounded and control-free.
+fn replaced_cookie(reply: &PullReplyV1) -> String {
+    let PullCookieUpdate::Replace(cookie) = &reply.cookie else {
+        panic!("expected replacement cookie, got {:?}", reply.cookie);
+    };
+    let value = cookie.as_str().to_owned();
+    assert!(!value.is_empty() && value.len() <= 2048, "cookie bounds");
+    assert!(!value.chars().any(char::is_control), "cookie controls");
+    value
+}
+
+/// Builds one Bridge last-delivered state around a stored opaque cookie.
+fn last_delivered(cookie: &str, same_context: bool) -> Option<PullLastDelivered> {
+    Some(PullLastDelivered {
+        cookie: Some(PullCookie::new(cookie).unwrap()),
+        same_context,
+    })
+}
+
+/// Asserts one ok context item naming the active agents within the hard limit.
+fn assert_context(reply: &PullReplyV1, agents: &[&str]) {
+    assert!(reply.status == PullStatus::Ok && reply.diag.code == "ok");
+    let (kind, text) = pull_item(reply);
+    assert_eq!(kind, "run.context");
+    assert!(
+        text.starts_with(&format!("Active agents ({})", agents.len())),
+        "{text}"
+    );
+    for agent in agents {
+        assert!(text.contains(agent), "{text}");
+    }
+    assert!(text.chars().count() <= 2500, "{text}");
+}
+
+/// Asserts one binding reply and returns its item text.
+fn assert_binding(reply: &PullReplyV1, kind: &str, code: &str, bound: u64, errors: u64) -> String {
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Ok, code)
+    );
+    assert_eq!(reply.diag.counters.get("bound"), Some(&bound));
+    assert_eq!(reply.diag.counters.get("errors"), Some(&errors));
+    assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+    let (item_kind, text) = pull_item(reply);
+    assert_eq!(item_kind, kind);
+    assert!(!text.is_empty(), "{kind} must carry text");
+    text.to_owned()
+}
+
+/// Reads one execution's persisted positive sequence receipt.
+fn agent_sequence(home: &Path, agent: &str) -> u64 {
+    let store = agent_run_store::Store::open(home).unwrap();
+    let sequence: i64 = store
+        .conn
+        .query_row("SELECT sequence FROM agents WHERE id=?", [agent], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    u64::try_from(sequence).unwrap()
+}
+
+/// Reads one execution's binding and matching orchestrator session facts.
+fn binding_state(home: &Path, agent: &str, session: &str) -> (bool, Vec<(String, Option<String>)>) {
+    let store = agent_run_store::Store::open(home).unwrap();
+    let bound: i64 = store
+        .conn
+        .query_row(
+            "SELECT orchestrator_session_id IS NOT NULL FROM agents WHERE id=?",
+            [agent],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut statement = store
+        .conn
+        .prepare("SELECT transport, external_turn_id FROM orchestrator_sessions WHERE external_session_id=? ORDER BY created_at")
+        .unwrap();
+    let rows = statement
+        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<(String, Option<String>)>, _>>()
+        .unwrap();
+    (bound != 0, rows)
+}
+
+/// Expected generated agent label for a fixture admitted by [`active`].
+fn fixture_label(agent: &str) -> String {
+    agent_run_domain::agent_label(&agent_run_domain::display(None, agent), "review", agent)
+}
+
+/// Request checks follow transport, role, event, native, session and tool order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_request_checks_follow_documented_order() {
+    use PullStatus::{Empty, Unavailable};
+    let home = home().await;
+    let cli = ["--home", home.path().to_str().unwrap()];
+    let s = "context-probe";
+    let ctx = json!({"hook_event_name": "UserPromptSubmit", "session_id": s});
+    let post = |tool: Value, response: Option<Value>| {
+        let mut native =
+            json!({"hook_event_name": "PostToolUse", "session_id": s, "tool_name": tool});
+        if let Some(response) = response {
+            native["tool_response"] = response;
+        }
+        native
+    };
+    let r = |actor: &str, event: &str, role: &str, native: Value| {
+        pull_request(PullMode::Deliver, event, role, actor, s, 1, native)
+    };
+    #[rustfmt::skip]
+    let cases = [
+        ("codex_queue", r("claude_uds", "UserPromptSubmit", "root", ctx.clone()), Unavailable, "harness_mismatch"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "worker", ctx.clone()), Empty, "not_root"),
+        ("codex_queue", r("codex_queue", "SessionStart", "root", json!({"hook_event_name": "SessionStart", "session_id": s})), Empty, "unsupported_event"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "root", json!({"hook_event_name": "PostToolUse", "session_id": s})), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "root", json!({"hook_event_name": "UserPromptSubmit"})), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "root", json!({"hook_event_name": "UserPromptSubmit", "session_id": "  "})), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "root", json!({"hook_event_name": "UserPromptSubmit", "session_id": 5})), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "root", json!({"hook_event_name": "UserPromptSubmit", "session_id": "other"})), Unavailable, "session_mismatch"),
+        ("codex_queue", r("codex_queue", "UserPromptSubmit", "root", json!({"hook_event_name": "UserPromptSubmit", "session_id": s, "turn_id": 7})), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "PostToolUse", "root", json!({"hook_event_name": "PostToolUse", "session_id": s, "tool_response": {}})), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "PostToolUse", "root", post(json!(5), Some(json!({})))), Unavailable, "invalid_native"),
+        ("codex_queue", r("codex_queue", "PostToolUse", "root", post(json!("mcp__agent-run__bind"), Some(json!({})))), Empty, "not_applicable"),
+        ("codex_queue", r("codex_queue", "PostToolUse", "root", post(json!("mcp__agent-run__start"), None)), Unavailable, "invalid_native"),
+    ];
+    for (index, (transport, mut request, status, code)) in cases.into_iter().enumerate() {
+        request.request_id = format!("pull-check-{index}");
+        let (reply, wire) = pull(&cli, Some(transport), &request).await;
+        assert_eq!((reply.status, reply.diag.code.as_str()), (status, code));
+        assert!(reply.items.is_empty() && wire.get("items").is_none());
+        if status == Unavailable {
+            assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+            assert!(wire.get("cookie").is_none());
+        }
+    }
+}
+
+/// Active context is shadow-safe, changed-only and uses an opaque cookie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_context_reports_changed_only_opaque_cookie() {
+    for transport in ["codex_queue", "claude_uds"] {
+        let home = home().await;
+        let id = active(home.path(), Some(transport));
+        let cli = ["--home", home.path().to_str().unwrap()];
+        let flag = (transport != "codex_queue").then_some(transport);
+        let mut request = context_request(transport, "context-probe", 7);
+        request.mode = PullMode::Shadow;
+        let shadow = pull(&cli, flag, &request).await.0;
+        assert_context(&shadow, &[&id]);
+        let cookie = replaced_cookie(&shadow);
+        request.mode = PullMode::Deliver;
+        let deliver = pull(&cli, flag, &request).await.0;
+        assert_context(&deliver, &[&id]);
+        assert_eq!(replaced_cookie(&deliver), cookie);
+
+        let mut repeat = request.clone();
+        repeat.last_delivered = last_delivered(&cookie, true);
+        let (reply, wire) = pull(&cli, flag, &repeat).await;
+        assert_eq!(
+            (reply.status, reply.diag.code.as_str()),
+            (PullStatus::Empty, "unchanged")
+        );
+        assert!(
+            reply.items.is_empty()
+                && reply.cookie == PullCookieUpdate::Keep
+                && wire.get("cookie").is_none()
+        );
+        let mut stale = repeat.clone();
+        stale.last_delivered.as_mut().unwrap().same_context = false;
+        let reply = pull(&cli, flag, &stale).await.0;
+        assert_context(&reply, &[&id]);
+        replaced_cookie(&reply);
+
+        let mut next = request.clone();
+        next.actor.context_gen = 8;
+        next.last_delivered = last_delivered(&cookie, false);
+        let reply = pull(&cli, flag, &next).await.0;
+        assert_context(&reply, &[&id]);
+        let next_cookie = replaced_cookie(&reply);
+        let second = active(home.path(), Some(transport));
+        next.last_delivered = last_delivered(&next_cookie, true);
+        let reply = pull(&cli, flag, &next).await.0;
+        assert_context(&reply, &[&id, &second]);
+        assert_ne!(replaced_cookie(&reply), next_cookie);
+
+        let mut tiny = request;
+        tiny.max_bytes = 1;
+        let (reply, wire) = pull(&cli, flag, &tiny).await;
+        assert_eq!(
+            (reply.status, reply.diag.code.as_str(), reply.cookie),
+            (PullStatus::Unavailable, "too_large", PullCookieUpdate::Keep)
+        );
+        assert!(wire.get("cookie").is_none());
+    }
+    let home = home().await;
+    let cli = ["--home", home.path().to_str().unwrap()];
+    let mut empty = context_request("codex_queue", "empty-probe", 2);
+    let (reply, wire) = pull(&cli, None, &empty).await;
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Empty, "no_context")
+    );
+    assert!(reply.cookie == PullCookieUpdate::Keep && wire.get("cookie").is_none());
+    empty.last_delivered = last_delivered("stale-context-cookie", true);
+    let (reply, wire) = pull(&cli, None, &empty).await;
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Empty, "no_context")
+    );
+    assert_eq!(reply.cookie, PullCookieUpdate::Clear);
+    assert_eq!(wire.get("cookie"), Some(&Value::Null));
+}
+
+/// Shadow bind resolves the exact sequence read-only before deliver mutates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_shadow_then_deliver_bind_preserves_exact_sequence() {
+    let home = home().await;
+    let id = active(home.path(), None);
+    let sequence = agent_sequence(home.path(), &id);
+    let broker = test_broker::TestBroker::start(home.path()).await;
+    let cli = ["--home", home.path().to_str().unwrap()];
+    let session = "bind-probe";
+    let expected = format!(
+        "agent-run: agent {} is bound; its completion will be delivered to this chat.",
+        fixture_label(&id)
+    );
+    let request = |sequence: u64, mode: PullMode| {
+        bind_request(
+            "codex_queue",
+            mode,
+            session,
+            Some("turn-exact"),
+            "mcp__agent-run__start",
+            json!({"agent_id": &id, "sequence": sequence}),
+        )
+    };
+    let wrong = request(sequence + 1, PullMode::Shadow);
+    let reply = pull(&cli, Some("codex_queue"), &wrong).await.0;
+    assert_binding(&reply, "run.bind_error", "bind_failed", 0, 1);
+    assert_eq!(
+        binding_state(home.path(), &id, session),
+        (false, Vec::new())
+    );
+    let valid = request(sequence, PullMode::Shadow);
+    let shadow = pull(&cli, Some("codex_queue"), &valid).await.0;
+    assert_eq!(assert_binding(&shadow, "run.bind", "bound", 1, 0), expected);
+    assert_eq!(
+        binding_state(home.path(), &id, session),
+        (false, Vec::new())
+    );
+    let mut deliver_request = valid;
+    deliver_request.mode = PullMode::Deliver;
+    let deliver = pull(&cli, Some("codex_queue"), &deliver_request).await.0;
+    assert_eq!(
+        assert_binding(&deliver, "run.bind", "bound", 1, 0),
+        expected
+    );
+    let (bound, rows) = binding_state(home.path(), &id, session);
+    assert!(bound);
+    assert_eq!(
+        rows,
+        vec![("codex_queue".into(), Some("turn-exact".into()))]
+    );
+    broker.stop().await;
+}
+
+/// Batch binding joins confirmations, skips empty jobs and preserves turn ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_batch_bind_joins_confirmations_and_preserves_turn_id() {
+    let home = home().await;
+    let first = active(home.path(), None);
+    let second = active(home.path(), None);
+    let broker = test_broker::TestBroker::start(home.path()).await;
+    let cli = ["--home", home.path().to_str().unwrap()];
+    let session = "batch-probe";
+    let request = bind_request(
+        "claude_uds",
+        PullMode::Deliver,
+        session,
+        Some("turn-batch"),
+        "mcp__agent_run__start_batch",
+        json!({"jobs": [
+            {"agent_id": &first, "sequence": agent_sequence(home.path(), &first)},
+            {"comment": "no agent id"},
+            {"agent_id": &second, "sequence": agent_sequence(home.path(), &second)},
+        ]}),
+    );
+    let expected = [fixture_label(&first), fixture_label(&second)]
+        .map(|label| {
+            format!(
+                "agent-run: agent {label} is bound; its completion will be delivered to this chat."
+            )
+        })
+        .join("\n");
+    let reply = pull(&cli, Some("claude_uds"), &request).await.0;
+    assert_eq!(assert_binding(&reply, "run.bind", "bound", 2, 0), expected);
+    for id in [&first, &second] {
+        let (bound, rows) = binding_state(home.path(), id, session);
+        assert!(bound, "{id}");
+        assert_eq!(rows, vec![("claude_uds".into(), Some("turn-batch".into()))]);
+    }
+    let empty = bind_request(
+        "claude_uds",
+        PullMode::Deliver,
+        session,
+        Some("turn-batch"),
+        "mcp__agent_run__start_batch",
+        json!({"accepted": false}),
+    );
+    let (reply, wire) = pull(&cli, Some("claude_uds"), &empty).await;
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Empty, "no_binding")
+    );
+    assert!(reply.items.is_empty() && reply.cookie == PullCookieUpdate::Keep);
+    assert!(wire.get("cookie").is_none());
+    broker.stop().await;
+}
+
+/// Operator mode forwards pull modes and the Bridge caveat through the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_broker_mode_forwards_context_and_shadow_binding() {
+    use std::os::unix::fs::MetadataExt;
+    let home = home().await;
+    let context_id = active(home.path(), Some("claude_uds"));
+    let bind_id = active(home.path(), None);
+    let sequence = agent_sequence(home.path(), &bind_id);
+    let home_path = home.path().to_owned();
+    let server = tokio::spawn(async move { agent_run::transport::socket::serve(&home_path).await });
+    let socket = home.path().join("api.sock");
+    let client = agent_run::transport::socket::BrokerClient::new(socket.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.call("ping", None).await.is_err() {
+            assert!(!server.is_finished(), "fixture broker exited before ping");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let uid = std::fs::metadata(home.path()).unwrap().uid().to_string();
+    let socket = socket.to_str().unwrap().to_owned();
+    let args = ["--broker-socket", &socket, "--broker-uid", &uid];
+    let context = context_request("claude_uds", "context-probe", 5);
+    let reply = pull(&args, Some("claude_uds"), &context).await.0;
+    assert_context(&reply, &[&context_id]);
+    replaced_cookie(&reply);
+
+    let session = "bind-probe";
+    let mut bind = bind_request(
+        "claude_uds",
+        PullMode::Shadow,
+        session,
+        Some("turn-broker"),
+        "mcp__agent_run__resume",
+        json!({"agent_id": &bind_id, "sequence": sequence}),
+    );
+    let expected = format!(
+        "agent-run: agent {} is bound; Bridge notifications are not configured.",
+        fixture_label(&bind_id)
+    );
+    let shadow = pull(&args, Some("claude_uds"), &bind).await.0;
+    assert_eq!(assert_binding(&shadow, "run.bind", "bound", 1, 0), expected);
+    assert_eq!(
+        binding_state(home.path(), &bind_id, session),
+        (false, Vec::new())
+    );
+    bind.mode = PullMode::Deliver;
+    let deliver = pull(&args, Some("claude_uds"), &bind).await.0;
+    assert_eq!(
+        assert_binding(&deliver, "run.bind", "bound", 1, 0),
+        expected
+    );
+    let (bound, rows) = binding_state(home.path(), &bind_id, session);
+    assert!(bound);
+    assert_eq!(
+        rows,
+        vec![("claude_uds".into(), Some("turn-broker".into()))]
+    );
+    server.abort();
+    let _ = server.await;
 }
