@@ -98,6 +98,7 @@ pub(super) fn intent(
 
 /// Convert a frozen intention to the sole supported publication policy.
 /// Message/KeepAll with the frozen expiry and any legacy ordering metadata.
+/// Relative `ttl_ms` stays absent so historical wire bytes and fingerprints are unchanged.
 fn params(intent: &BridgeIntent) -> std::result::Result<PublishParams, ClientError> {
     let mut metadata = Metadata::default();
     if let Some(predecessor) = &intent.predecessor {
@@ -114,6 +115,7 @@ fn params(intent: &BridgeIntent) -> std::result::Result<PublishParams, ClientErr
         policy: Policy::KeepAll,
         metadata,
         expires_at_ms: intent.expires_at_ms,
+        ttl_ms: None,
         delivery_scope_key: None,
         urgent: intent.urgent,
     })
@@ -518,6 +520,13 @@ mod tests {
             let before = now_ms();
             let frozen = intent(&claim, &config, None).unwrap();
             let original = params(&frozen).unwrap();
+            assert_eq!(original.ttl_ms, None);
+            assert!(
+                serde_json::to_value(&original)
+                    .unwrap()
+                    .get("ttl_ms")
+                    .is_none()
+            );
             let ttl_ms = 7 * 24 * 60 * 60 * 1_000;
             if expires {
                 assert!(
