@@ -1716,3 +1716,112 @@ async fn pull_cli_machine_receipt_refusals_and_shadow_restart() {
         .unwrap();
     assert_eq!(recipients, 0, "shadow restart recorded a recipient");
 }
+
+/// Cross-binary Pull bind contract: the Bridge ignored test rejects missing and
+/// uncertain receipts, then binds this unbound agent through an exact
+/// `mcp__agent-run__start` structuredContent receipt and prints its pass marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BRIDGE_TEST_IT pointing at the Bridge integration test binary"]
+async fn real_run_bind_via_pull() {
+    let bridge = std::env::var_os("BRIDGE_TEST_IT")
+        .map(PathBuf::from)
+        .expect("BRIDGE_TEST_IT must name the Bridge integration test binary");
+    assert!(bridge.is_absolute(), "BRIDGE_TEST_IT must be absolute");
+    let home = home().await;
+    let id = active(home.path(), None);
+    let uncertain = active(home.path(), None);
+    assert_ne!(id, uncertain, "fixture agents must be distinct");
+    let broker = test_broker::TestBroker::start(home.path()).await;
+    let sequence = agent_sequence(home.path(), &id);
+    assert!(sequence > 0, "synthetic agent sequence must be positive");
+    let run = std::fs::canonicalize(binary()).expect("tested agent-run binary");
+    let run_home = std::fs::canonicalize(home.path()).expect("synthetic Run home");
+    let child = tokio::process::Command::new(&bridge)
+        .args([
+            "--ignored",
+            "--exact",
+            "native::real_run_bind_via_pull",
+            "--nocapture",
+        ])
+        .env("BRIDGE_TEST_RUN", &run)
+        .env("BRIDGE_TEST_RUN_HOME", &run_home)
+        .env("BRIDGE_TEST_RUN_SESSION", "context-probe")
+        .env("BRIDGE_TEST_RUN_AGENT", &id)
+        .env("BRIDGE_TEST_RUN_UNCERTAIN_AGENT", &uncertain)
+        .env("BRIDGE_TEST_RUN_HARNESS", "codex")
+        .env("BRIDGE_TEST_RUN_SEQUENCE", sequence.to_string())
+        .env_remove("AGENT_RUN_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn Bridge Pull bind test");
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("Bridge Pull bind test must be bounded")
+        .expect("Bridge Pull bind test output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Bridge Pull bind test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("BRIDGE_RUN_BIND_PASS"),
+        "Bridge Pull bind test did not print BRIDGE_RUN_BIND_PASS\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let (bound, sessions) = binding_state(home.path(), &id, "context-probe");
+    assert!(bound, "expected persisted binding to the host session");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].0, "codex_queue");
+    let store = agent_run_store::Store::open(home.path()).unwrap();
+    let session_id: String = store
+        .conn
+        .query_row(
+            "SELECT id FROM orchestrator_sessions WHERE external_session_id='context-probe'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let agent_session: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT orchestrator_session_id FROM agents WHERE id=?",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(agent_session.as_deref(), Some(session_id.as_str()));
+    let uncertain_session: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT orchestrator_session_id FROM agents WHERE id=?",
+            [&uncertain],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        uncertain_session.is_none(),
+        "uncertain receipt must not bind its agent"
+    );
+    assert!(
+        !binding_state(home.path(), &uncertain, "context-probe").0,
+        "uncertain agent must remain unbound"
+    );
+    let total_sessions: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM orchestrator_sessions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let deliveries: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM deliveries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(total_sessions, 1, "binding must create one session effect");
+    assert_eq!(deliveries, 0, "running binding must not create a delivery");
+    broker.stop().await;
+}
