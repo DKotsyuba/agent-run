@@ -376,6 +376,9 @@ struct Empty {}
 struct HookRequest {
     payload: Value,
     transport: String,
+    /// Opt-in Bridge pull selection; absent on every legacy hook call.
+    #[serde(default)]
+    pull: Option<crate::hooks::pull::PullParams>,
 }
 
 /// Private CLI request to begin one planned service restart.
@@ -501,6 +504,19 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
         "_hook_context" => {
             let hook: HookRequest = args(raw)?;
             let normalized = crate::hooks::bind::normalize(&hook.payload, false, &hook.transport)?;
+            if let Some(pull) = hook.pull {
+                let reminded = pull
+                    .reminded
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect();
+                return Ok(serde_json::to_value(crate::hooks::context::read_for_pull(
+                    &service.home,
+                    &normalized.reference,
+                    &reminded,
+                    None,
+                )?)?);
+            }
             let context =
                 crate::hooks::context::build_for_hook(&service.home, &normalized.reference, None)
                     .await?;
@@ -512,6 +528,9 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
         }
         "_hook_bind" => {
             let hook: HookRequest = args(raw)?;
+            if let Some(pull) = &hook.pull {
+                return pull_bind(service, &hook.payload, &hook.transport, pull.shadow()).await;
+            }
             if let Some((restart_id, reference)) =
                 crate::hooks::bind::restart_waiter(&hook.payload, &hook.transport)?
             {
@@ -519,7 +538,7 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
                     .remember_service_restart_caller(restart_id, reference)
                     .await?;
                 return Ok(
-                    json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"agent-run: restart wait recorded; retry after the restart notice."}}),
+                    json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":crate::hooks::bind::RESTART_RECORDED}}),
                 );
             }
             let (bound, failures) = match crate::hooks::bind::run_batch_hook(
@@ -539,35 +558,14 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
                             &hook.transport,
                             None,
                             Some(service),
+                            false,
                         )
                         .await?,
                     ],
                     vec![],
                 ),
             };
-            let configured = agent_run_config::provider_config::ProviderConfig::load(&service.home)
-                .map(|(config, _)| config.delivery.bridge.is_some())
-                .or_else(|_| {
-                    crate::config::Config::load(&service.home)
-                        .map(|config| config.delivery.bridge.is_some())
-                });
-            let messages = bound
-                .iter()
-                .map(|bound| match &configured {
-                    Ok(true) => bound.message(),
-                    other => {
-                        let detail = if other.is_ok() {
-                            "Bridge notifications are not configured"
-                        } else {
-                            "Bridge notification configuration could not be verified"
-                        };
-                        format!(
-                            "agent-run: agent {} is bound; {detail}.",
-                            bound.agent_label()
-                        )
-                    }
-                })
-                .collect::<Vec<_>>();
+            let messages = bind_messages(&service.home, &bound);
             Ok(crate::hooks::bind::hook_output(&messages, &failures))
         }
         agent_run_domain::pool_chat::CATALOG_METHOD => service.pool_chat_catalog(args(raw)?).await,
@@ -984,6 +982,65 @@ async fn worker_tool_call(
             Ok(serde_json::to_value(receipt)?)
         }
     }
+}
+
+/// Broker confirmations for bound executions, naming an absent or unverifiable
+/// Bridge notification configuration instead of promising delivery.
+fn bind_messages(home: &std::path::Path, bound: &[crate::hooks::bind::BindResult]) -> Vec<String> {
+    let configured = agent_run_config::provider_config::ProviderConfig::load(home)
+        .map(|(config, _)| config.delivery.bridge.is_some())
+        .or_else(|_| {
+            crate::config::Config::load(home).map(|config| config.delivery.bridge.is_some())
+        });
+    bound
+        .iter()
+        .map(|bound| match &configured {
+            Ok(true) => bound.message(),
+            other => {
+                let detail = if other.is_ok() {
+                    "Bridge notifications are not configured"
+                } else {
+                    "Bridge notification configuration could not be verified"
+                };
+                format!(
+                    "agent-run: agent {} is bound; {detail}.",
+                    bound.agent_label()
+                )
+            }
+        })
+        .collect()
+}
+
+/// Serves one Bridge pull `_hook_bind` over the projected selectors.
+///
+/// Records a restart caller or binds through the verified connection in
+/// deliver mode; `shadow` performs only reads and returns the same outcome
+/// shape. Per-execution failures become loud entries; a restart record
+/// failure propagates so the caller answers it as unavailable.
+async fn pull_bind(
+    service: &Service,
+    payload: &Value,
+    transport: &str,
+    shadow: bool,
+) -> Result<Value> {
+    if let Some((restart_id, reference)) = crate::hooks::bind::restart_waiter(payload, transport)? {
+        if !shadow {
+            service
+                .remember_service_restart_caller(restart_id, reference)
+                .await?;
+        }
+        return Ok(serde_json::to_value(crate::hooks::pull::BindOutcome {
+            messages: vec![crate::hooks::bind::RESTART_RECORDED.into()],
+            failures: vec![],
+        })?);
+    }
+    let (bound, failures) =
+        crate::hooks::pull::bind_outcome(&service.home, payload, transport, Some(service), shadow)
+            .await?;
+    Ok(serde_json::to_value(crate::hooks::pull::BindOutcome {
+        messages: bind_messages(&service.home, &bound),
+        failures,
+    })?)
 }
 
 /// Worker authority of one authenticated tool call (rows 44-46 accept no other).
