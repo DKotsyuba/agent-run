@@ -339,7 +339,9 @@ pub fn reminded_ids(request: &PullRequestV1, reference: &OrchestratorRef) -> Vec
 /// resumed, replaced or outside the 48-hour window). Once
 /// [`context::MAX_PULL_REMINDED`] ids are recorded, further reminders are
 /// withheld instead of evicting ids, so no execution is named twice per
-/// stored cookie. A read failure is logged and answered `unavailable`; text
+/// stored cookie. Cookie updates keep an unchanged cookie, except that an
+/// emitted reply always replaces a cookie Bridge reports outside the current
+/// context (`same_context` false), so Bridge re-acknowledges the new epoch. A read failure is logged and answered `unavailable`; text
 /// above the request's `max_bytes` is `unavailable` rather than truncated.
 pub fn context_answer(
     request: &PullRequestV1,
@@ -405,8 +407,17 @@ pub fn context_answer(
         .as_ref()
         .and_then(|last| last.cookie.as_ref())
         .map(PullCookie::as_str);
+    // An emitted reply re-acknowledges its cookie whenever Bridge reports the
+    // stored one outside the current context, even with identical bytes;
+    // keeping it would leave the epoch stale and re-send the block forever.
+    let acknowledged = request
+        .last_delivered
+        .as_ref()
+        .is_some_and(|last| last.same_context);
     let cookie = match (old, next) {
-        (old, Some(next)) if old == Some(next.as_str()) => PullCookieUpdate::Keep,
+        (old, Some(next)) if old == Some(next.as_str()) && (text.is_empty() || acknowledged) => {
+            PullCookieUpdate::Keep
+        }
         (_, Some(next)) => match PullCookie::new(next) {
             Ok(cookie) => PullCookieUpdate::Replace(cookie),
             Err(_) => return PullAnswer::unavailable("invalid_cookie"),
@@ -775,6 +786,65 @@ mod tests {
             ..chat
         };
         assert!(reminded(&same, &other).is_empty());
+    }
+
+    /// Regression: a stored cookie with the current generation number but
+    /// `same_context` false re-sends the active block and re-acknowledges the
+    /// identical cookie, after which the acknowledged cookie stays unchanged.
+    #[test]
+    fn stale_epoch_with_identical_cookie_is_reacknowledged_once() {
+        let chat = chat();
+        let session = session_digest(&chat);
+        let native = json!({"session_id":"chat-1"});
+        let cookie = format!("run.context.v1:{session}:3:{KEY}:");
+        let last = |same: bool| Some(json!({"cookie":cookie,"same_context":same}));
+        let stale = request("UserPromptSubmit", "root", native.clone(), last(false));
+        let answer = context_answer(&stale, &chat, Ok(view(true, None, &[])));
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Ok, "ok")
+        );
+        assert_eq!(answer.items[0].text.as_str(), "Active agents (1): x");
+        assert_eq!(
+            answer.cookie,
+            PullCookieUpdate::Replace(PullCookie::new(cookie.clone()).unwrap())
+        );
+        let acknowledged = request("UserPromptSubmit", "root", native.clone(), last(true));
+        let answer = context_answer(&acknowledged, &chat, Ok(view(true, None, &[])));
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Empty, "unchanged")
+        );
+        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        // Suppressed, failed and budget-dropped stale replies still keep it.
+        let answer = context_answer(&stale, &chat, Ok(view(false, None, &[ID_A])));
+        assert_eq!(answer.status, PullStatus::Empty);
+        let answer = context_answer(&stale, &chat, Err(Error::Runtime("synthetic".into())));
+        assert_eq!(
+            (answer.status, answer.cookie),
+            (PullStatus::Unavailable, PullCookieUpdate::Keep)
+        );
+        let mut small = stale.clone();
+        small.max_bytes = 4;
+        let answer = context_answer(&small, &chat, Ok(view(true, None, &[])));
+        assert_eq!(
+            (answer.status, answer.cookie),
+            (PullStatus::Unavailable, PullCookieUpdate::Keep)
+        );
+        // A stale epoch whose identical cookie only names reminded ids: the
+        // reminder is not repeated and nothing is emitted, so it is kept.
+        let reminded = format!("run.context.v1:{session}:3:-:{ID_A}");
+        let stale = request(
+            "UserPromptSubmit",
+            "root",
+            native,
+            Some(json!({"cookie":reminded,"same_context":false})),
+        );
+        let answer = context_answer(&stale, &chat, Ok(view(false, None, &[ID_A])));
+        assert_eq!(
+            (answer.status, answer.cookie),
+            (PullStatus::Empty, PullCookieUpdate::Keep)
+        );
     }
 
     /// A long unrated list fills the bounded cookie once; later reminders are
