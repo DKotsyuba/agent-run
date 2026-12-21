@@ -1431,3 +1431,53 @@ async fn pull_cli_old_schema_refuses_without_migration_or_artifacts() {
     }
     assert!(!home.path().join("logs").exists());
 }
+
+/// Cross-binary Pull context contract: the Bridge ignored test runs the tested
+/// Run binary against this synthetic home and prints its pass marker only after
+/// receiving the active agent ID in the first context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BRIDGE_TEST_IT pointing at the Bridge integration test binary"]
+async fn real_run_cli_context_via_pull() {
+    let bridge = std::env::var_os("BRIDGE_TEST_IT")
+        .map(PathBuf::from)
+        .expect("BRIDGE_TEST_IT must name the Bridge integration test binary");
+    assert!(bridge.is_absolute(), "BRIDGE_TEST_IT must be absolute");
+    let home = home().await;
+    let id = active(home.path(), Some("codex_queue"));
+    let run = std::fs::canonicalize(binary()).expect("tested agent-run binary");
+    let run_home = std::fs::canonicalize(home.path()).expect("synthetic Run home");
+    let child = tokio::process::Command::new(&bridge)
+        .args([
+            "--ignored",
+            "--exact",
+            "native::real_run_cli_context_via_pull",
+            "--nocapture",
+        ])
+        .env("BRIDGE_TEST_RUN", &run)
+        .env("BRIDGE_TEST_RUN_HOME", &run_home)
+        .env("BRIDGE_TEST_RUN_SESSION", "context-probe")
+        .env("BRIDGE_TEST_RUN_AGENT", &id)
+        .env("BRIDGE_TEST_RUN_HARNESS", "codex")
+        .env_remove("AGENT_RUN_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn Bridge Pull context test");
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("Bridge Pull context test must be bounded")
+        .expect("Bridge Pull context test output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Bridge Pull context test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("BRIDGE_RUN_CONTEXT_PASS"),
+        "Bridge Pull context test did not print BRIDGE_RUN_CONTEXT_PASS\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
