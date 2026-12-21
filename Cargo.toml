@@ -22,7 +22,7 @@ publish = false
 
 [workspace.dependencies]
 # Agent Bridge SDK with the Pull v1 protocol.
-bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "1bb6afa062d43de88c6780ba6ca500bbf692884d" }
+bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "901460838842fd0daa569f0d5c1063454f8431b5" }
 # Stack-wide naming rule (adjective + noun from a stable ID); see docs/api.md.
 agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "e9363cfea62b7930267d64bd30245969fb9a88d7" } # tag names-v0.1.0
 jsonschema = { version = "=0.33.0", default-features = false }
