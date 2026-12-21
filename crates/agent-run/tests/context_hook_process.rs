@@ -1279,3 +1279,155 @@ async fn pull_cli_broker_mode_forwards_context_and_shadow_binding() {
     server.abort();
     let _ = server.await;
 }
+
+/// Runs one real Pull hook process without asserting its exit status.
+async fn pull_output(home: &Path, request: &PullRequestV1) -> Output {
+    let mut child = tokio::process::Command::new(binary())
+        .env_remove("AGENT_RUN_HOME")
+        .args(["--home", home.to_str().unwrap(), "hook", "bridge-pull"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut line = encode_pull_request(request).unwrap();
+    line.push(b'\n');
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&line).await.unwrap();
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
+        .await
+        .expect("pull hook must be bounded")
+        .unwrap()
+}
+
+/// Shadow, refused, deliver-context and deliver-bind pulls of one session.
+fn cold_requests(session: &str) -> Vec<(PullRequestV1, PullStatus, &'static str)> {
+    let receipt = json!({"agent_id":"ag-20261221-120000-aaaaaaaaaa","sequence":1});
+    let mut shadow = context_request("codex_queue", session, 1);
+    shadow.mode = PullMode::Shadow;
+    let refused = pull_request(
+        PullMode::Shadow,
+        "UserPromptSubmit",
+        "worker",
+        "codex_queue",
+        session,
+        1,
+        json!({"hook_event_name":"UserPromptSubmit","session_id":session}),
+    );
+    vec![
+        (refused, PullStatus::Empty, "not_root"),
+        (shadow, PullStatus::Unavailable, "context_unavailable"),
+        (
+            context_request("codex_queue", session, 1),
+            PullStatus::Unavailable,
+            "context_unavailable",
+        ),
+        (
+            bind_request(
+                "codex_queue",
+                PullMode::Shadow,
+                session,
+                None,
+                "mcp__agent_run__start",
+                receipt.clone(),
+            ),
+            PullStatus::Ok,
+            "bind_failed",
+        ),
+        (
+            bind_request(
+                "codex_queue",
+                PullMode::Deliver,
+                session,
+                None,
+                "mcp__agent_run__start",
+                receipt,
+            ),
+            PullStatus::Ok,
+            "bind_failed",
+        ),
+    ]
+}
+
+/// Lists every path below `root` with its byte length, sorted.
+fn tree(root: &Path) -> Vec<(PathBuf, u64)> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+            entries.push((entry.path(), meta.len()));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// A cold (absent) home answers every pull, including shadow and refused
+/// actors and deliver attempts, without creating the home, logs or a store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_cold_home_creates_no_artifacts() {
+    let parent = tempfile::tempdir().unwrap();
+    let home = parent.path().join("cold-home");
+    for (index, (mut request, status, code)) in cold_requests("cold-probe").into_iter().enumerate()
+    {
+        request.request_id = format!("cold-{index}");
+        let output = pull_output(&home, &request).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .strip_suffix('\n')
+            .expect("one reply line");
+        let reply = decode_pull_reply(line.as_bytes(), &request).expect("valid reply");
+        assert_eq!((reply.status, reply.diag.code.as_str()), (status, code));
+        assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+        assert!(!home.exists(), "pull {index} created the cold home");
+    }
+    assert_eq!(tree(parent.path()), vec![]);
+}
+
+/// An older-schema home is refused before decoding: no reply, no migration,
+/// no log file and no other new or changed file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_old_schema_refuses_without_migration_or_artifacts() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/baseline/db/current-v48.sqlite"),
+        home.path().join("state.db"),
+    )
+    .unwrap();
+    std::fs::write(home.path().join("config.toml"), format!(
+        "schema_version=1\n[runtimes.mock]\nenabled=true\nadapter='claude'\nbinary='/usr/bin/true'\nhome={:?}\nmodels=['fixture']\nlimits_source='none'\n", home.path().join("runtime")
+    )).unwrap();
+    let before = tree(home.path());
+    let database = std::fs::read(home.path().join("state.db")).unwrap();
+    for (index, (mut request, _, _)) in cold_requests("old-probe").into_iter().enumerate() {
+        request.request_id = format!("old-{index}");
+        let output = pull_output(home.path(), &request).await;
+        assert_ne!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty(), "no reply line for an old store");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("migration_required"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(tree(home.path()), before, "pull {index} changed the home");
+        assert_eq!(
+            std::fs::read(home.path().join("state.db")).unwrap(),
+            database
+        );
+    }
+    assert!(!home.path().join("logs").exists());
+}

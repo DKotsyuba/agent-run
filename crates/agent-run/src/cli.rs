@@ -1914,6 +1914,7 @@ pub fn log_context_failure(home: Option<&Path>, error: &Error) {
 /// socket broker. An explicit operator socket bypasses all local state and
 /// logging, and refuses commands that require local facilities. Long-lived API
 /// and supervisor processes select their own component log before initialization.
+/// `hook bridge-pull` never initializes file logging.
 pub async fn run(cli: Cli) -> Result<i32> {
     if cli.broker_uid.is_some() && cli.broker_socket.is_none() {
         return Err(invalid("--broker-uid requires --broker-socket"));
@@ -1976,8 +1977,18 @@ pub async fn run(cli: Cli) -> Result<i32> {
     };
     // A system supervisor selects its account-private logging home only
     // after authenticating and validating its frozen launch identity.
-    if !matches!(&cli.command, Command::Supervisor { .. })
-        || std::env::var_os("AGENT_RUN_SYSTEM_WRITER_SOCKET").is_none()
+    // A Bridge pull answers before its actor is checked, including shadow and
+    // refused requests, so it never creates log files; its closed diagnostics
+    // stay on stderr.
+    let bridge_pull = matches!(
+        &cli.command,
+        Command::Hook {
+            command: Hook::BridgePull(_)
+        }
+    );
+    if !bridge_pull
+        && (!matches!(&cli.command, Command::Supervisor { .. })
+            || std::env::var_os("AGENT_RUN_SYSTEM_WRITER_SOCKET").is_none())
     {
         agent_run_core::logging::configure(&home, component);
     }
