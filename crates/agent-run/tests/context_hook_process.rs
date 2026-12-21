@@ -1481,3 +1481,238 @@ async fn real_run_cli_context_via_pull() {
         "Bridge Pull context test did not print BRIDGE_RUN_CONTEXT_PASS\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+/// Asserts the mixed batch answer binds two distinct agents once and preserves
+/// the failed sibling index.
+fn assert_mixed_batch(reply: &PullReplyV1, first: &str, second: &str, failed_index: usize) {
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Ok, "bind_failed")
+    );
+    assert_eq!(reply.diag.counters.get("bound"), Some(&2));
+    assert_eq!(reply.diag.counters.get("errors"), Some(&1));
+    assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+    assert_eq!(reply.items.len(), 2);
+    let bind = reply
+        .items
+        .iter()
+        .find(|item| item.kind.as_str() == "run.bind")
+        .expect("bind item");
+    let error = reply
+        .items
+        .iter()
+        .find(|item| item.kind.as_str() == "run.bind_error")
+        .expect("error item");
+    let expected = [fixture_label(first), fixture_label(second)]
+        .map(|label| {
+            format!(
+                "agent-run: agent {label} is bound; its completion will be delivered to this chat."
+            )
+        })
+        .join("\n");
+    assert_eq!(bind.text.as_str(), expected);
+    assert!(
+        error
+            .text
+            .as_str()
+            .contains(&format!("batch job {failed_index}")),
+        "{}",
+        error.text.as_str()
+    );
+}
+
+/// Exact PostToolUse tool filter accepts both Run spellings and refuses
+/// near-misses; accepted tools refuse a missing selector without binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_post_tool_use_exact_tool_filter() {
+    let home = home().await;
+    let cli = ["--home", home.path().to_str().unwrap()];
+    #[rustfmt::skip]
+    let tools = [
+        ("mcp__agent-run__start", true),
+        ("mcp__agent_run__start", true),
+        ("mcp__agent-run__resume", true),
+        ("mcp__agent_run__resume", true),
+        ("mcp__agent-run__start_batch", true),
+        ("mcp__agent_run__start_batch", true),
+        ("mcp__agent__start", false),
+        ("mcp__agent-run__start ", false),
+        ("mcp__agent_run__resume2", false),
+        ("mcp__agent-run__Start", false),
+        (" mcp__agent-run__start", false),
+        ("mcp__agent_run__start_batch_", false),
+    ];
+    for (tool, accepted) in tools {
+        let request = bind_request(
+            "codex_queue",
+            PullMode::Shadow,
+            "tool-filter",
+            None,
+            tool,
+            json!({}),
+        );
+        let (reply, wire) = pull(&cli, Some("codex_queue"), &request).await;
+        if accepted {
+            let text = assert_binding(&reply, "run.bind_error", "bind_failed", 0, 1);
+            assert!(text.contains("NOT confirmed"), "{tool}: {text}");
+        } else {
+            assert_eq!(
+                (reply.status, reply.diag.code.as_str()),
+                (PullStatus::Empty, "not_applicable"),
+                "{tool}"
+            );
+            assert!(
+                reply.items.is_empty() && wire.get("items").is_none(),
+                "{tool}"
+            );
+        }
+    }
+}
+
+/// Mixed batch machine receipts bind each valid sibling once, report the failed
+/// index, skip an empty sibling and write nothing in shadow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_mixed_batch_machine_receipt_binds_once_and_marks_failed_index() {
+    let home = home().await;
+    let first = active(home.path(), None);
+    let second = active(home.path(), None);
+    let broker = test_broker::TestBroker::start(home.path()).await;
+    let cli = ["--home", home.path().to_str().unwrap()];
+    let session = "batch-machine";
+    let receipt = json!({"jobs": [
+        {"agent_id": &first, "sequence": agent_sequence(home.path(), &first)},
+        {"agent_id": &first, "sequence": agent_sequence(home.path(), &first)},
+        {},
+        {"agent_id": "not-an-agent", "sequence": 1},
+        {"agent_id": &second, "sequence": agent_sequence(home.path(), &second)},
+    ]});
+    let request = |mode| {
+        bind_request(
+            "codex_queue",
+            mode,
+            session,
+            None,
+            "mcp__agent-run__start_batch",
+            receipt.clone(),
+        )
+    };
+    let shadow = pull(&cli, Some("codex_queue"), &request(PullMode::Shadow))
+        .await
+        .0;
+    assert_mixed_batch(&shadow, &first, &second, 3);
+    assert_eq!(
+        binding_state(home.path(), &first, session),
+        (false, Vec::new())
+    );
+    assert_eq!(
+        binding_state(home.path(), &second, session),
+        (false, Vec::new())
+    );
+
+    let deliver = pull(&cli, Some("codex_queue"), &request(PullMode::Deliver))
+        .await
+        .0;
+    assert_mixed_batch(&deliver, &first, &second, 3);
+    let (first_bound, first_rows) = binding_state(home.path(), &first, session);
+    let (second_bound, second_rows) = binding_state(home.path(), &second, session);
+    assert!(first_bound && second_bound);
+    assert_eq!(first_rows, vec![("codex_queue".into(), None)]);
+    assert_eq!(second_rows, first_rows);
+    broker.stop().await;
+}
+
+/// Missing or conflicting single machine selectors refuse without binding, and
+/// a shadow restart records no recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cli_machine_receipt_refusals_and_shadow_restart() {
+    let home = home().await;
+    let id = active(home.path(), None);
+    let sequence = agent_sequence(home.path(), &id);
+    let cli = ["--home", home.path().to_str().unwrap()];
+    let session = "machine-refuse";
+    let request = |tool_name: &str, response: Value| {
+        bind_request(
+            "codex_queue",
+            PullMode::Shadow,
+            session,
+            None,
+            tool_name,
+            response,
+        )
+    };
+    for (label, request) in [
+        (
+            "restart without id",
+            request("mcp__agent_run__resume", json!({"accepted": false})),
+        ),
+        (
+            "conflicting receipts",
+            request(
+                "mcp__agent_run__resume",
+                json!({
+                    "agent_id": &id,
+                    "sequence": sequence,
+                    "agent": {"agent_id": "ag-20200101-000000-0000000001", "sequence": 1},
+                }),
+            ),
+        ),
+        (
+            "conflicting restart ids",
+            request(
+                "mcp__agent-run__start",
+                json!({
+                    "accepted": false,
+                    "agent_run_restart_id": 7,
+                    "delivery": {"accepted": false, "agent_run_restart_id": 8},
+                }),
+            ),
+        ),
+        (
+            "uncertain batch receipt",
+            request(
+                "mcp__agent_run__start_batch",
+                json!({"structuredContent": {"code": "BatchOutcomeUnknown"}}),
+            ),
+        ),
+    ] {
+        let (reply, _) = pull(&cli, Some("codex_queue"), &request).await;
+        let text = assert_binding(&reply, "run.bind_error", "bind_failed", 0, 1);
+        assert!(text.contains("NOT confirmed"), "{label}: {text}");
+    }
+    assert_eq!(
+        binding_state(home.path(), &id, session),
+        (false, Vec::new())
+    );
+
+    let restart = bind_request(
+        "codex_queue",
+        PullMode::Shadow,
+        "restart-shadow",
+        None,
+        "mcp__agent-run__start",
+        json!({"accepted": false, "agent_run_restart_id": 7}),
+    );
+    let reply = pull(&cli, Some("codex_queue"), &restart).await.0;
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Ok, "restart_recorded")
+    );
+    assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+    assert_eq!(
+        pull_item(&reply),
+        (
+            "run.restart",
+            "agent-run: restart wait recorded; retry after the restart notice."
+        )
+    );
+    let store = agent_run_store::Store::open(home.path()).unwrap();
+    let recipients: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM service_restart_recipients",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recipients, 0, "shadow restart recorded a recipient");
+}
