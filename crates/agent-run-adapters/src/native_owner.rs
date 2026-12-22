@@ -155,14 +155,19 @@ impl Reply {
         }
     }
 }
-/// Non-evicting owner-incarnation control state; no delivery queue or durable replay path.
+/// Owner-incarnation control state; no delivery queue or durable replay path.
 #[derive(Default)]
 pub struct Calls {
     /// Frozen typed hashes and original receipts, reserved unknown before a possible native write.
     entries: BTreeMap<String, (String, Reply)>,
 }
 impl Calls {
-    /// Reserve a new call before effect; identical retries return its retained receipt, conflict/capacity refuse.
+    /// Reserve a new call before effect; identical retries return its retained
+    /// receipt, conflict/capacity refuse.
+    ///
+    /// A full ledger drops one call that wrote nothing to admit the new one, so
+    /// repeated refusals cannot close it for the rest of a run. Every possible
+    /// write stays; a ledger full of them answers `capacity`.
     pub fn reserve(&mut self, request: &Request) -> std::result::Result<(), Reply> {
         let hash = request.digest();
         if let Some((prior, reply)) = self.entries.get(&request.call_id) {
@@ -173,7 +178,15 @@ impl Calls {
             });
         }
         if self.entries.len() >= 1024 {
-            return Err(Reply::unsent(&request.call_id, "capacity"));
+            let unsent = self
+                .entries
+                .iter()
+                .find(|(_, (_, reply))| reply.state == "known_unsent")
+                .map(|(id, _)| id.clone());
+            let Some(unsent) = unsent else {
+                return Err(Reply::unsent(&request.call_id, "capacity"));
+            };
+            self.entries.remove(&unsent);
         }
         self.entries.insert(
             request.call_id.clone(),
@@ -181,7 +194,7 @@ impl Calls {
         );
         Ok(())
     }
-    /// Retain a final original receipt; never evict or change the frozen request identity.
+    /// Retain a final original receipt; never change the frozen request identity.
     pub fn finish(&mut self, reply: Reply) {
         if let Some((_, prior)) = self.entries.get_mut(&reply.call_id) {
             *prior = reply;
@@ -507,6 +520,33 @@ mod tests {
         let mut old = request();
         old.call_id = "c0".into();
         assert_eq!(calls.reserve(&old).unwrap_err().state, "unknown");
+    }
+    /// Calls that provably wrote nothing do not fill the ledger for good: a new
+    /// call takes the place of one, and every possible write stays retained.
+    #[test]
+    fn unsent_calls_make_room_and_possible_writes_stay() {
+        let mut calls = Calls::default();
+        let named = |id: &str| {
+            let mut call = request();
+            call.call_id = id.into();
+            call
+        };
+        assert!(calls.reserve(&named("written")).is_ok());
+        calls.finish(Reply::accepted("written", "codex_turn", "native"));
+        assert!(calls.reserve(&named("uncertain")).is_ok());
+        for i in 0..2048 {
+            let id = format!("refused-{i}");
+            assert!(calls.reserve(&named(&id)).is_ok(), "{id}");
+            calls.finish(Reply::unsent(&id, "not_idle"));
+        }
+        assert_eq!(
+            calls.reserve(&named("written")).unwrap_err().state,
+            "accepted"
+        );
+        assert_eq!(
+            calls.reserve(&named("uncertain")).unwrap_err().state,
+            "unknown"
+        );
     }
     /// Closed syntax and decoded bounds refuse unsupported or duplicate fields before effect.
     #[test]
