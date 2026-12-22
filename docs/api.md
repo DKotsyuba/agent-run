@@ -108,6 +108,12 @@ resumes the same sessions and reports each outcome. An unconfirmed continuation
 is reported as unknown after 60 seconds. Cancelled or previously finished
 agents are not resumed.
 
+Workers launched with `delivery.bridge.worker_input = "bridge"` get the restart
+marker through Agent Bridge. If such a worker runs and Bridge does not answer,
+the command refuses to begin. Start Bridge first, or add `--force` to restart
+anyway: those workers are then interrupted after the intervals above without
+having been told, and resume afterwards.
+
 The existing Bridge delivery policy handles restart notices. Before stopping
 workers, the broker allows up to 10 seconds for queued warnings to be attempted;
 an unavailable dispatcher cannot block restart indefinitely. Bridge custody

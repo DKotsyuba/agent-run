@@ -93,6 +93,14 @@ pub(super) fn intent(
     Ok(intent)
 }
 
+/// Checks that Bridge accepts this producer's requests now.
+pub(crate) fn answers(config: &BridgeDelivery) -> std::result::Result<(), ClientError> {
+    let (client, _) = client(config)?;
+    client
+        .capabilities(format!("ar-answers-{}", uuid::Uuid::new_v4()))
+        .map(drop)
+}
+
 /// Freezes the configured deployment and its credential as the owner of new publications.
 pub(crate) fn owner(config: &BridgeDelivery) -> std::result::Result<BridgeOwner, ClientError> {
     let (_, credential_sha256) = client(config)?;

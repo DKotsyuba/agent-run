@@ -36,8 +36,13 @@ use std::{
 /// Reads the input setting for a launch from the current configuration.
 ///
 /// A system route, whose configuration is not in `home`, and an unreadable
-/// current configuration use the snapshot `frozen` at admission.
+/// current configuration use the snapshot `frozen` at admission. A worker whose
+/// frozen settings let Run add the memory brief stays on the direct route: Run
+/// adds the brief after a compaction to the next instruction it writes itself.
 pub(crate) fn setting(home: &Path, frozen: &ProviderConfig, system_route: bool) -> WorkerInput {
+    if frozen.memory_brief.run_delivers() {
+        return WorkerInput::Direct;
+    }
     let current = (!system_route)
         .then(|| ProviderConfig::load(home).ok())
         .flatten();
@@ -376,6 +381,30 @@ pub(crate) async fn retire_before(service: &Service, execution: &AgentId) -> Res
     };
     let _ = tokio::time::timeout(RETIRE_BUDGET, retire).await;
     Ok(())
+}
+
+/// Refuses a planned restart that running workers could not be told about.
+///
+/// Workers of Bridge launches get the restart notice through Bridge. Without it
+/// they would be interrupted before they save their work. A repeated request of a
+/// restart that already began is never refused.
+pub(crate) async fn check_restart(service: &Service, request_id: &str) -> Result<()> {
+    let request = request_id.to_owned();
+    let bridged = service
+        .read(move |store| {
+            let begun = store
+                .conn()
+                .prepare("SELECT 1 FROM service_restarts WHERE request_id=?")?
+                .exists([request])?;
+            Ok(!begun && bridge_route_live(store.conn())?)
+        })
+        .await?;
+    if !bridged || Pass::new(service).call(bridge::answers).await?.is_some() {
+        return Ok(());
+    }
+    Err(crate::Error::Unsupported(
+        "Agent Bridge does not answer, so running workers would be interrupted without a restart notice; start Bridge first, or use --force".into(),
+    ))
 }
 
 /// Records why an instruction waits, unless that is already recorded.

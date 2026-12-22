@@ -60,7 +60,15 @@ pub(crate) async fn run(broker: &dyn CliBroker, output: &CliOutput, args: Restar
             Err(_) => Manager::Unknown,
         }
     };
-    drive(broker, output, args.request_id, args.recover, manager).await
+    drive(
+        broker,
+        output,
+        args.request_id,
+        args.recover,
+        args.force,
+        manager,
+    )
+    .await
 }
 
 /// A timeout after invoking the manager does not prove whether it restarted.
@@ -112,6 +120,7 @@ async fn drive<F: Future<Output = Manager>>(
     output: &CliOutput,
     request_id: Option<String>,
     recover: Option<i64>,
+    force: bool,
     manager: F,
 ) -> Result<i32> {
     let request_id =
@@ -133,9 +142,12 @@ async fn drive<F: Future<Output = Manager>>(
         }
         id
     } else {
-        broker
-            .call("_service_restart_begin", json!({"request_id":request_id}))
-            .await?["restart_id"]
+        let mut begin = json!({"request_id":request_id});
+        // An older broker does not know the option.
+        if force {
+            begin["force"] = json!(true);
+        }
+        broker.call("_service_restart_begin", begin).await?["restart_id"]
             .as_i64()
             .filter(|id| *id > 0)
             .ok_or_else(|| invalid("invalid restart receipt"))?
@@ -259,9 +271,14 @@ mod tests {
             claim: true,
         };
         let output: CliOutput = Arc::new(|_| Ok(()));
-        let error = drive(&broker, &output, Some("fixture".into()), None, async {
-            Manager::Failed("manager refused".into())
-        })
+        let error = drive(
+            &broker,
+            &output,
+            Some("fixture".into()),
+            None,
+            false,
+            async { Manager::Failed("manager refused".into()) },
+        )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("manager refused"));
@@ -294,9 +311,14 @@ mod tests {
             }
         }
         let output: CliOutput = Arc::new(|_| Ok(()));
-        let error = drive(&Unavailable, &output, Some("fixture".into()), None, async {
-            Manager::Failed("manager refused".into())
-        })
+        let error = drive(
+            &Unavailable,
+            &output,
+            Some("fixture".into()),
+            None,
+            false,
+            async { Manager::Failed("manager refused".into()) },
+        )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("manager refused"));
@@ -347,10 +369,17 @@ mod tests {
         let output: CliOutput = Arc::new(|_| Ok(()));
         let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = invocations.clone();
-        let error = drive(&broker, &output, Some("fixture".into()), None, async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Manager::Failed("manager refused".into())
-        })
+        let error = drive(
+            &broker,
+            &output,
+            Some("fixture".into()),
+            None,
+            false,
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Manager::Failed("manager refused".into())
+            },
+        )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("manager refused"));
@@ -370,10 +399,17 @@ mod tests {
         let invoked = Arc::new(AtomicBool::new(false));
         let flag = invoked.clone();
         assert!(
-            drive(&broker, &output, Some("fixture".into()), None, async move {
-                flag.store(true, Ordering::SeqCst);
-                Manager::Succeeded
-            })
+            drive(
+                &broker,
+                &output,
+                Some("fixture".into()),
+                None,
+                false,
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Manager::Succeeded
+                }
+            )
             .await
             .is_err()
         );
@@ -390,9 +426,14 @@ mod tests {
         };
         let output: CliOutput = Arc::new(|_| Ok(()));
         assert_eq!(
-            drive(&broker, &output, Some("fixture".into()), None, async {
-                Manager::Succeeded
-            })
+            drive(
+                &broker,
+                &output,
+                Some("fixture".into()),
+                None,
+                false,
+                async { Manager::Succeeded }
+            )
             .await
             .unwrap(),
             0
@@ -417,9 +458,14 @@ mod tests {
         };
         let output: CliOutput = Arc::new(|_| Ok(()));
         assert!(
-            drive(&broker, &output, Some("fixture".into()), None, async {
-                Manager::Unknown
-            })
+            drive(
+                &broker,
+                &output,
+                Some("fixture".into()),
+                None,
+                false,
+                async { Manager::Unknown }
+            )
             .await
             .is_err()
         );
@@ -445,10 +491,17 @@ mod tests {
         let invoked = Arc::new(AtomicBool::new(false));
         let flag = invoked.clone();
         assert!(
-            drive(&broker, &output, Some("fixture".into()), None, async move {
-                flag.store(true, Ordering::SeqCst);
-                Manager::Succeeded
-            })
+            drive(
+                &broker,
+                &output,
+                Some("fixture".into()),
+                None,
+                false,
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Manager::Succeeded
+                }
+            )
             .await
             .is_err()
         );
@@ -492,6 +545,7 @@ mod tests {
                 &output,
                 Some("manager-fixture".into()),
                 None,
+                false,
                 async { Manager::Failed("manager refused".into()) },
             ),
         )

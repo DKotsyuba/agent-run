@@ -4,7 +4,7 @@
 //! `load_if_changed` rejects a new file revision.
 
 use crate::config::{
-    self, Capacity, Catalog, Config, Core, Delivery, Environment, Hook, Mcp, RustRoots,
+    self, Capacity, Catalog, Config, Core, Delivery, Environment, Hook, Mcp, RustRoots, WorkerInput,
 };
 use agent_run_domain::{
     Result, canonical,
@@ -822,6 +822,11 @@ impl MemoryBrief {
         *self == Self::default()
     }
 
+    /// Whether Run itself adds a brief to a worker's input.
+    pub fn run_delivers(&self) -> bool {
+        self.enabled && self.delivery == BriefDelivery::Run
+    }
+
     /// The Pull generation worker hooks carry, when the feature is on.
     pub fn pull(&self) -> Option<u64> {
         self.pull_generation.filter(|_| self.enabled)
@@ -978,6 +983,17 @@ impl ProviderConfig {
     pub fn validate(&mut self, home: &Path) -> Result<()> {
         self.worker_wait.validate()?;
         self.memory_brief.validate(&self.harnesses)?;
+        if self.memory_brief.run_delivers()
+            && self
+                .delivery
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.worker_input == WorkerInput::Bridge)
+        {
+            return Err(invalid(
+                "delivery.bridge.worker_input = \"bridge\" needs [memory_brief] delivery = \"bridge\" or enabled = false, because Run adds its brief only to input it writes itself",
+            ));
+        }
         if self.stats.socket.as_ref().is_some_and(|socket| {
             !socket.is_absolute()
                 || socket
@@ -2008,6 +2024,26 @@ mod memory_brief_tests {
             let text = format!("schema_version=2\n{bad}");
             assert!(ProviderConfig::parse(&text, home.path()).is_err(), "{bad}");
         }
+    }
+
+    /// Run adds its own brief only to input it writes itself, so the Bridge route
+    /// needs a brief that Bridge delivers, or none.
+    #[test]
+    fn bridge_input_refuses_a_brief_from_run() {
+        let home = tempfile::tempdir().unwrap();
+        let bridge = "[delivery.bridge]\nregistration_socket='/b/r'\ncore_socket='/b/c'\ntoken_file='/b/t'\nobservation_token_file='/b/o'\nhost_id='local'\nworker_input='bridge'\n";
+        let refused = |brief: &str| {
+            let text = format!("schema_version=2\n{bridge}{brief}");
+            ProviderConfig::parse(&text, home.path())
+                .err()
+                .is_some_and(|error| error.to_string().contains("[memory_brief] delivery"))
+        };
+        assert!(refused(""));
+        assert!(refused("[memory_brief]\ndelivery='run'\n"));
+        assert!(!refused("[memory_brief]\nenabled=false\n"));
+        assert!(!refused(
+            "[memory_brief]\ndelivery='bridge'\npull_generation=1\n"
+        ));
     }
 
     /// Parses `[memory_brief]` values next to one Codex harness whose hooks

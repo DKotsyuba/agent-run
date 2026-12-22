@@ -389,6 +389,9 @@ struct HookRequest {
 #[serde(deny_unknown_fields)]
 struct ServiceRestartBegin {
     request_id: String,
+    /// Restart although Bridge cannot tell running workers.
+    #[serde(default)]
+    force: bool,
 }
 
 /// Private CLI selection of one planned service restart.
@@ -488,6 +491,9 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
         }
         "_service_restart_begin" => {
             let request: ServiceRestartBegin = args(raw)?;
+            if !request.force {
+                crate::worker_input::check_restart(service, &request.request_id).await?;
+            }
             Ok(json!({"restart_id":service.begin_service_restart(&request.request_id).await?}))
         }
         "_service_restart_status" => {

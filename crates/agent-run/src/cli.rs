@@ -703,6 +703,9 @@ pub struct Restart {
     /// Resume a prepared operation after its manager definitively failed.
     #[arg(long, conflicts_with = "request_id")]
     pub recover: Option<i64>,
+    /// Restart although Agent Bridge is down and running workers get no notice.
+    #[arg(long, conflicts_with = "recover")]
+    pub force: bool,
 }
 
 /// Administrative account registry operations; references name existing

@@ -1103,6 +1103,96 @@ fn launch_fixes_one_route() {
     }
 }
 
+/// A worker whose frozen settings let Run add the memory brief stays on the direct
+/// route, because Run adds the brief only to instructions it writes itself.
+#[test]
+fn frozen_run_brief_keeps_the_direct_route() {
+    let home = worker();
+    let mut frozen = ProviderConfig::load(home.temp.path()).unwrap().0;
+    frozen.delivery.bridge.as_mut().unwrap().worker_input = WorkerInput::Bridge;
+    let chosen = |frozen: &ProviderConfig| setting(home.temp.path(), frozen, true);
+    assert_eq!(chosen(&frozen), WorkerInput::Direct);
+    frozen.memory_brief.enabled = false;
+    assert_eq!(chosen(&frozen), WorkerInput::Bridge);
+}
+
+/// A planned restart that a running worker cannot be told about is refused. One
+/// that already began, and one with no such worker, goes on.
+#[test]
+fn restart_without_bridge_is_refused() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let begin = |request: &str, force: bool| {
+        let mut call = json!({"request_id":request});
+        if force {
+            call["force"] = json!(true);
+        }
+        block_on(async {
+            let writer = Harness::start(home);
+            let service = Service::new(home.to_owned()).with_writer(writer.broker());
+            crate::dispatch::call(&service, "_service_restart_begin", call).await
+        })
+    };
+    let refused = begin("one", false).unwrap_err().to_string();
+    assert!(refused.contains("--force"), "{refused}");
+    let bridge = Bridge::start(home);
+    let first = begin("one", false).unwrap();
+    fs::remove_file(&bridge.socket).unwrap();
+    assert_eq!(begin("one", false).unwrap(), first);
+    fixture
+        .store()
+        .conn
+        .execute("UPDATE service_restarts SET finished_at=2", [])
+        .unwrap();
+    assert!(begin("two", false).is_err());
+    let forced = begin("two", true).unwrap();
+    assert_ne!(forced, first);
+    fixture
+        .store()
+        .conn
+        .execute("UPDATE service_restarts SET finished_at=2", [])
+        .unwrap();
+    end_execution(&fixture);
+    begin("three", false).unwrap();
+}
+
+/// Notices do not wait behind a steer that the worker has not taken. Two of one
+/// kind go one after the other, and the second is not lost.
+#[test]
+fn notices_pass_a_held_steer() {
+    let fixture = worker();
+    let bridge = Bridge::start(fixture.temp.path());
+    let mut store = fixture.store();
+    let steer = hand_over(&mut store, &fixture.id, "held");
+    let notice = |store: &mut Store, kind: InputKind, text: &str| {
+        let id = &fixture.id;
+        store.enqueue(id, "steer", &json!({"text":text})).unwrap();
+        let (command, _, _) = store.claim_command(id).unwrap().unwrap();
+        store
+            .hand_over_command(id, command, kind, text, None)
+            .unwrap();
+        worker_input::event_id(id, command)
+    };
+    let first = notice(&mut store, InputKind::Process, "first");
+    let second = notice(&mut store, InputKind::Process, "second");
+    let wait = notice(&mut store, InputKind::Wait, "wait");
+    let published = || {
+        bridge.with(|state| {
+            let ids = state
+                .events
+                .iter()
+                .map(|event| event.params.event_id.clone());
+            ids.collect::<Vec<_>>()
+        })
+    };
+    pass(&fixture);
+    let held = worker_input::event_id(&fixture.id, steer);
+    assert_eq!(published(), [&held, &first, &wait].map(String::clone));
+    bridge.with(|state| state.events[1].status.delivery.delivery = DeliveryState::Accepted);
+    pass(&fixture);
+    assert_eq!(published(), [held, first, wait, second]);
+}
+
 /// Doctor stays silent and offline on the direct route. On the Bridge route it
 /// names what is missing.
 #[test]
