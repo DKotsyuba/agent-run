@@ -223,6 +223,49 @@ pub fn admission_candidates_at(
     }
 }
 
+/// [`admission_candidates_at`] for a delegated start, which additionally
+/// requires usable current Quota pace for the account it is admitted on.
+///
+/// A refusal the ordinary rules already give (exhausted, owner excluded, no
+/// eligible account, cooldown) is returned unchanged: it proves the row cannot
+/// start now. When the row could start only on an account without usable pace
+/// ([`pace_adapter::unproven_accounts`]), the result is
+/// [`QuotaAdmissionError::QuotaUnavailable`]. Also returns the expiry of the
+/// relied-on evidence.
+#[allow(clippy::too_many_arguments)] // The admission inputs without a pin or exclusions.
+pub fn delegated_candidates_at(
+    store: &Store,
+    catalog: &ProviderCatalog,
+    provider: &ProviderId,
+    model: &str,
+    snapshot: Option<&quota_client::Snapshot>,
+    pace: Option<&quota_client::PaceSnapshot>,
+    at: f64,
+) -> Result<(CandidateOutput, Option<f64>)> {
+    let admit = |hard: &BTreeSet<AccountId>| {
+        admission_candidates_at(
+            store, catalog, provider, model, None, hard, snapshot, pace, at,
+        )
+    };
+    let ordinary = admit(&BTreeSet::new())?;
+    let definition = catalog
+        .provider(provider)
+        .ok_or_else(|| invalid("provider is not configured"))?;
+    let (unproven, until) = pace_adapter::unproven_accounts(pace, definition, model, at);
+    if unproven.is_empty() {
+        return Ok((ordinary, until));
+    }
+    match admit(&unproven) {
+        Ok(output) => Ok((output, until)),
+        Err(Error::QuotaAdmission(_)) => Err(QuotaAdmissionError::QuotaUnavailable {
+            provider: provider.clone(),
+            model: model.to_owned(),
+        }
+        .into()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Builds one candidate set from a validated snapshot and current local eligibility.
 ///
 /// `None` means Quota was unavailable; it never means zero or unlimited quota.

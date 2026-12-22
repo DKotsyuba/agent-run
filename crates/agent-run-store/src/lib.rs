@@ -34,6 +34,8 @@ pub mod managed_enrollment;
 /// Managed service generation, lease, gate and probe units of the sole writer.
 pub mod managed_services;
 pub mod migrations;
+/// Choices of delegated starts and their replay rule.
+pub mod model_choices;
 /// Closed storage operation inventory, envelopes and authority matrix.
 pub mod ops;
 /// Durable one-effect owner-v2 reservation and recovery journal.

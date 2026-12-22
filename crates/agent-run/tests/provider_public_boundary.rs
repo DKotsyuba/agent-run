@@ -1700,6 +1700,11 @@ async fn consolidated_routing_discovery_and_legacy_aliases_work_live() {
         "agent_integration",
         "history_pins_list",
         "history_pins_release",
+        "tier_rows",
+        "start_selected",
+        "selected_start",
+        "model_choices_list",
+        "selection_examples",
     ];
     for name in ["models", "capacity_order", "limits", "history_pins"]
         .iter()

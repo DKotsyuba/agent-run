@@ -1576,3 +1576,55 @@ fn many_rows_are_bounded_with_recovery_text() {
     assert!(d.iter().filter(|l| l.starts_with("D · ")).count() <= 13);
     assert!(text.len() < 14 * 1024, "{}", text.len());
 }
+
+/// Typed rows of `tier_rows` for `profile` at the snapshot's evaluation time.
+fn typed_rows(root: &Path, profile: &str, write: bool, pace: &PaceRead) -> Value {
+    let (config, _) = ProviderConfig::load(root).unwrap();
+    let store = agent_run_store::fixture::open(root).unwrap();
+    provider_catalog::tier_rows_at(&store, root, &config, profile, write, pace, AT).unwrap()
+}
+
+/// `tier_rows` is the guide's own evaluation, in guide order, without display limits.
+#[test]
+fn tier_rows_follow_the_guide_and_leave_out_no_code_rows_for_writers() {
+    let home = home();
+    let lines = current_lines(home.path());
+    let typed = typed_rows(home.path(), "code", false, &parse(current()));
+    assert_eq!(typed["pace"]["available"], true);
+    let flat: Vec<String> = typed["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|tier| {
+            assert!(tier["conflict"].is_null(), "{tier}");
+            tier["rows"].as_array().unwrap().iter().map(|row| {
+                format!(
+                    "{} {} / {}",
+                    tier["tier"].as_str().unwrap(),
+                    row["provider"].as_str().unwrap(),
+                    row["model"].as_str().unwrap()
+                )
+            })
+        })
+        .collect();
+    // Every guide line names a row of the typed result, in the same order.
+    let mut rest = flat.iter();
+    for line in &lines {
+        let (tier, row) = line.split_once(' ').unwrap();
+        let pair = row.split(" · ").nth(1).unwrap_or(row);
+        assert!(
+            rest.any(|entry| entry.starts_with(tier) && pair.contains(&entry[2..])),
+            "{line} not in {flat:#?}"
+        );
+    }
+
+    let writers = typed_rows(home.path(), "code", true, &parse(current()));
+    let has_fable = |value: &Value| value.to_string().contains("claude-fable-5-2");
+    assert!(has_fable(&typed));
+    assert!(!has_fable(&writers));
+
+    let unavailable = typed_rows(home.path(), "code", false, &PaceRead::Unsupported);
+    assert_eq!(unavailable["pace"]["available"], false);
+    assert!(unavailable["pace"]["reason"].is_string());
+    assert_eq!(unavailable["tiers"], serde_json::json!([]));
+}

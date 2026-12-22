@@ -70,6 +70,8 @@ mod research_reports;
 pub mod runtime_cache;
 /// Filesystem relocation of sealed managed trees into the shared store.
 pub mod runtime_storage;
+/// Delegated start: the socket methods of `docs/delegated-start.md`.
+pub mod selection;
 pub mod service;
 /// Planned restart coordination using the normal worker lifecycle.
 pub mod service_restart;

@@ -235,8 +235,8 @@ CLI, MCP and the operator socket share one schema for each of them.
   only once (`already_replaced`); an unknown id is `AgentNotFound`. The replay
   digest includes it only when present. `resume_reason` is not accepted on
   new starts.
-- `rate {agent_id, verdict, reason?, note?, sequence?}` (CLI
-  `agent-run rate AGENT_ID accept|reject [--reason R] [--note TEXT] [--sequence N]`)
+- `rate {agent_id, verdict, reason?, note?, sequence?, model_fit?}` (CLI
+  `agent-run rate AGENT_ID accept|reject [--reason R] [--note TEXT] [--sequence N] [--model-fit FIT]`)
   stores the latest verdict per execution. `verdict` is `accept` or `reject`;
   `reason` is one of `wrong_solution`, `incomplete`, `missing_access`,
   `broke_other`, `environment`, `other` (`invalid_reason` otherwise); `note`
@@ -245,13 +245,29 @@ CLI, MCP and the operator socket share one schema for each of them.
   must be terminal (`not_terminal`); an unknown `sequence` is
   `sequence_not_found`. The result is
   `{agent_id, sequence, verdict, reason, replaced, rated_at}`; `replaced` is
-  true when an earlier, different verdict was overwritten. Repeating the same
-  verdict, reason and note changes nothing. Authorization is the same as for
+  true when an earlier, different verdict was overwritten. `model_fit` is
+  `too_weak`, `fits` or `stronger_than_needed`: it judges the choice of model
+  apart from the verdict, omission keeps the stored value, and it is never
+  exported (see [delegated start](delegated-start.md#rate)). Repeating the same
+  verdict, reason, note and `model_fit` changes nothing. Authorization is the same as for
   `resume` (socket access).
 - `_task_records_reexport {"since": UNIX_SECONDS}` (CLI
   `agent-run task-records reexport --since DATE|SECONDS`) is an operator-only
   recovery method: it marks retained records of executions finished since
   that time for re-export, for example after a lost Stats database.
+
+### Delegated start (socket only)
+
+`tier_rows`, `start_selected`, `selected_start`, `model_choices_list` and
+`selection_examples` serve a client that chooses the model itself. They are
+absent from orchestrator and worker MCP and are scoped to the peer UID; the
+contract is [delegated start](delegated-start.md). `model_choices_list` and
+`selection_examples` may return fewer rows than `limit` so that a page fits one
+frame; a single task too large for a page is cut and marked
+`task_truncated: true`. Starts with no recorded owner UID are not offered as
+examples. `start_selected` adds the errors `quota_unavailable` (no usable
+current pace for the chosen row) and `request_expired` (the execution left
+history, its choice is still kept).
 
 `start_batch` takes one `request_id` and an ordered `jobs` array of 1–20
 ordinary provider start requests. A job must omit its own `request_id` or set
@@ -1007,7 +1023,7 @@ Notes for the loop:
 | -32600 | not a JSON-RPC 2.0 request; batch array; bad `id` |
 | -32601 | unknown method |
 | -32602 | invalid params (message carries the validation detail); a more specific class such as `PathEscapeError` is kept in `error.data.code` |
-| -32000 | domain error; `error.data.code` holds the agent-run error class (e.g. `AgentNotFound`, `selection_busy`, `no_eligible_account`, `quota_exhausted`, `owner_excluded`), plus context fields |
+| -32000 | domain error; `error.data.code` holds the agent-run error class (e.g. `AgentNotFound`, `selection_busy`, `no_eligible_account`, `quota_exhausted`, `owner_excluded`, `quota_unavailable`, `request_expired`), plus context fields |
 | -32603 | internal error (bounded message, details in server log) |
 
 Treat `-32602`/`-32000` as actionable (fix the request / the referenced
@@ -1022,7 +1038,7 @@ rendered as `RuntimeError`.
   current schemas for that transport.
 - Restart `api serve` after switching the verified sealed release at
   `~/.agent-run/standalone/current`.
-- The current database schema is version 50, reached through the paired
+- The current database schema is version 51, reached through the paired
   `agent-run config migrate`. Older resident processes refuse a newer database
   and must be restarted after an upgrade migrates it.
 

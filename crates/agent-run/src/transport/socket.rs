@@ -522,6 +522,7 @@ const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 const CONTROL_METHODS: &[&str] = &[
     "cooldowns_clear",
     "start",
+    "start_selected",
     "start_batch",
     "history_pins_release",
     "_lineage_hold_acquire",
@@ -1584,6 +1585,37 @@ fn fit_response(mut response: Value, answer_response: bool, batch_response: bool
     ))
 }
 
+/// Applies `start`'s raw-frame checks to the nested request of a delegated
+/// call, so duplicate keys cannot collapse before typed decoding. The request
+/// is decoded with placeholder choice fields; setting one there fails.
+fn valid_delegated_frame(raw: &[u8]) -> bool {
+    /// The request exactly as sent.
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        request: &'a serde_json::value::RawValue,
+    }
+    /// Only parameters are needed here.
+    #[derive(serde::Deserialize)]
+    struct Frame<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    serde_json::from_slice::<Frame<'_>>(raw).is_ok_and(|frame| {
+        frame
+            .params
+            .request
+            .get()
+            .strip_prefix('{')
+            .is_some_and(|fields| {
+                serde_json::from_str::<agent_run_domain::ProviderStartRequest>(&format!(
+                    "{{\"provider\":\"p\",\"model\":\"m\",{fields}"
+                ))
+                .is_ok()
+            })
+    })
+}
+
 /// Checks selected start, status and hold requests from their original frame
 /// before a generic JSON map can erase duplicate fields. No filesystem,
 /// configuration or admission work occurs at this protocol boundary.
@@ -1598,6 +1630,7 @@ fn valid_start_frame(raw: &[u8], method: &str) -> bool {
         "start" => serde_json::from_slice::<Frame<agent_run_domain::ProviderStartRequest>>(raw)
             .map(|frame| frame.params)
             .is_ok(),
+        "start_selected" | "selected_start" => valid_delegated_frame(raw),
         "start_batch" => {
             serde_json::from_slice::<Frame<agent_run_domain::batch::StartBatchRequest>>(raw)
                 .map(|frame| frame.params)
@@ -3600,6 +3633,31 @@ mod tests {
             filesystem_maintenance_detail(&Error::Validation("private fixture data".into())),
             ""
         );
+    }
+
+    /// A delegated request is checked before a JSON map can erase duplicates.
+    #[test]
+    fn delegated_frames_reject_duplicate_and_chosen_fields() {
+        let frame = |request: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"selected_start","params":{{"request":{request}}}}}"#
+            )
+        };
+        let ok = r#"{"profile":"code","task":"t","workdir":"/"}"#;
+        assert!(super::valid_start_frame(
+            frame(ok).as_bytes(),
+            "selected_start"
+        ));
+        for bad in [
+            r#"{"profile":"code","task":"t","task":"u","workdir":"/"}"#,
+            r#"{"profile":"code","task":"t","workdir":"/","model":"m"}"#,
+            "[]",
+        ] {
+            assert!(
+                !super::valid_start_frame(frame(bad).as_bytes(), "start_selected"),
+                "{bad}"
+            );
+        }
     }
 
     /// A pending Unix socket connection must not outlive the broker probe budget.

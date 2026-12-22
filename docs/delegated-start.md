@@ -47,9 +47,9 @@ Request: `{"profile": "implement", "write": true}`.
 - Usable current Quota pace for the chosen row is required at admission.
   Missing or stale evidence is `quota_unavailable`. `start` is unchanged and
   still proceeds without evidence.
-- Refusals that prove the row cannot start now (exhausted, owner excluded, no
-  eligible account) keep their existing codes. The client may try another row
-  only after one of them.
+- Refusals that prove the row cannot start now keep their existing codes:
+  `quota_exhausted`, `owner_excluded`, `no_eligible_account` and
+  `binding_cooldown`. The client may try another row only after one of them.
 - `selection` is validated: known tier, labels in the Stats label syntax,
   exactly seven finite probabilities from 0 to 1.
 

@@ -261,6 +261,55 @@ fn render_catalog(
     })
 }
 
+/// Typed `tier_rows` result: every tier row that admits `profile`, evaluated
+/// by the same code as the delegation guide, without its display limits.
+/// Unusable pace yields `available: false` and no tiers. An unknown profile is
+/// a validation error.
+pub fn tier_rows_at(
+    store: &Store,
+    home: &Path,
+    config: &ProviderConfig,
+    profile: &str,
+    write: bool,
+    pace: &pace_adapter::PaceRead,
+    at: f64,
+) -> Result<Value> {
+    let _read = store.conn.unchecked_transaction()?;
+    let catalog = resolve(config, store)?;
+    let query = ModelsQuery {
+        profile: Some(profile.to_owned()),
+        ..ModelsQuery::default()
+    };
+    let admitted = admitted_models(&catalog, config, home, &query)?;
+    let (tiers, evaluated_at) = match pace {
+        pace_adapter::PaceRead::Available(snapshot) => (
+            tier_guide::tier_rows(
+                &tier_guide::TierInput {
+                    store,
+                    catalog: &catalog,
+                    pace,
+                    admitted: &admitted,
+                    query: &query,
+                    at,
+                },
+                snapshot,
+                write,
+            )?,
+            Some(snapshot.evaluated_at),
+        ),
+        _ => (Vec::new(), None),
+    };
+    Ok(json!({
+        "schema_version": 1,
+        "pace": {
+            "available": evaluated_at.is_some(),
+            "reason": pace.unavailable_reason(),
+            "evaluated_at": evaluated_at,
+        },
+        "tiers": tiers,
+    }))
+}
+
 /// Renders the account-free guide with optional notes for eligible Codex credit fallbacks
 /// and, when the configuration lists tier rows, per-tier "use now" rows by Quota pace.
 ///

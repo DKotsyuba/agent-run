@@ -49,6 +49,18 @@ Resume creates a new execution under the same stable agent ID. See
 [session continuity](session-continuity.md) for native session and role limits.
 Use `agent-run steer --help` for steering an active execution.
 
+## Rate results and export model choices
+
+```bash
+agent-run rate AGENT_ID accept --model-fit fits
+agent-run choices --since 1797000000 --output choices.jsonl
+```
+
+`--model-fit` is `too_weak`, `fits` or `stronger_than_needed`. `choices` writes
+the stored choices of [delegated starts](delegated-start.md) as JSON Lines,
+oldest first. With `--output` the file is created with mode 0600 and an existing
+file is never overwritten.
+
 For automated clients, see [transport discovery and batch receipts](api.md)
 and [worker completion](worker-completion.md). Use `agent-run cooldowns list`
 to inspect provider and account cooldowns and `agent-run cooldowns clear --help`

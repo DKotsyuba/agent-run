@@ -32,7 +32,11 @@ fn packaged_table_has_exactly_the_twelve_orchestrator_tools() {
     );
     let socket = agent_run_domain::tools::socket_tools_json();
     assert_eq!(socket.len(), agent_run_domain::registry().len());
-    assert_eq!(socket.len() - tools.len(), 9, "nine socket-only methods");
+    assert_eq!(
+        socket.len() - tools.len(),
+        14,
+        "fourteen socket-only methods"
+    );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
@@ -50,7 +54,7 @@ async fn ping_and_discovery_do_not_require_database_access() {
     )
     .await
     .unwrap();
-    assert_eq!(response["result"].as_array().unwrap().len(), 21);
+    assert_eq!(response["result"].as_array().unwrap().len(), 26);
 }
 /// Mirrors `test_api_socket.py::test_unknown_method_and_validation_error`.
 #[tokio::test]

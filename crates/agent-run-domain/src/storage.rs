@@ -482,6 +482,8 @@ pub enum RejectCode {
     AnswerUnavailable,
     /// Typed provider admission refusal (payload in [`RejectionPayload`]).
     QuotaAdmission,
+    /// A delegated replay whose execution has left history.
+    RequestExpired,
     /// Active-agent capacity is exhausted (`Error::Capacity`).
     Capacity,
     /// A path escaped its owned root (`Error::PathEscape`).
@@ -612,6 +614,7 @@ impl StorageRejection {
             Error::Transition(text) => (RejectCode::Transition, text.clone()),
             Error::Conflict => (RejectCode::Conflict, error.to_string()),
             Error::Capacity => (RejectCode::Capacity, error.to_string()),
+            Error::RequestExpired => (RejectCode::RequestExpired, error.to_string()),
             Error::Unsupported(text) => (RejectCode::Unsupported, text.clone()),
             Error::AnswerIntegrity(text) | Error::Integrity(text) => {
                 (RejectCode::Integrity, text.clone())
@@ -664,6 +667,7 @@ impl StorageRejection {
             (_, Some(RejectionPayload::QuotaAdmission(payload))) => Error::QuotaAdmission(payload),
             (RejectCode::Conflict | RejectCode::ReplayConflict, _) => Error::Conflict,
             (RejectCode::Capacity, _) => Error::Capacity,
+            (RejectCode::RequestExpired, _) => Error::RequestExpired,
             (RejectCode::PathEscape, _) => Error::PathEscape(self.message.clone()),
             (RejectCode::NotFound | RejectCode::UnknownScope, _) => {
                 Error::NotFound(self.message.clone())

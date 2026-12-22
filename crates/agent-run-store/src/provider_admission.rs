@@ -1,6 +1,6 @@
 //! Atomic first-attempt admission from trusted provider quota candidates.
 
-use crate::{ACTIVE_SQL, Record, Store, admission, lineage, tx_event};
+use crate::{ACTIVE_SQL, Record, Store, admission, lineage, model_choices, tx_event};
 use agent_run_domain::{
     Error, ProviderStartRequest, Result, canonical,
     catalog::{
@@ -398,6 +398,15 @@ fn replayed(
         let mut legacy = request_value;
         legacy["orchestrator"]["transport"] = json!(alias);
         fingerprints.push(canonical::sha256_hex(&legacy, true));
+    }
+    // A plain start never replays a delegated one, even with identical intent.
+    let delegated: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM model_choices WHERE agent_id=?)",
+        [record.id.as_str()],
+        |row| row.get(0),
+    )?;
+    if delegated {
+        return Err(Error::Conflict);
     }
     let identity = record.identity.as_ref().ok_or(Error::Conflict)?;
     let raw = identity["provider_request"].clone();
@@ -948,6 +957,7 @@ impl Store<'_> {
                 pinned,
             },
             None,
+            None,
         )
     }
 
@@ -986,16 +996,20 @@ impl Store<'_> {
                 pinned,
             },
             Some(resume),
+            None,
         )
     }
 
     /// Shared body of [`Self::admit_provider`] and
     /// [`Self::admit_provider_resume`]; `resume` is `None` for a new root run.
+    /// `delegated` marks a delegated start: it replays by the delegated digest
+    /// alone and stores the choice in the same transaction.
     pub(crate) fn admit_provider_lineage(
         &mut self,
         catalog: &ProviderCatalog,
         inputs: &AdmissionInputs<'_>,
         resume: Option<ProviderResume<'_>>,
+        delegated: Option<&model_choices::Delegated>,
     ) -> Result<ProviderAdmission> {
         let AdmissionInputs {
             request,
@@ -1004,8 +1018,16 @@ impl Store<'_> {
             ..
         } = *inputs;
         let tx = crate::writer::WriteTx::begin(&self.conn)?;
+        if let Some(delegated) = delegated
+            && let Some(found) =
+                model_choices::replay(&tx, delegated.owner_uid, effective, &delegated.digest)?
+        {
+            tx.commit()?;
+            return Ok(found);
+        }
         let session = admission::replay_session(&tx, effective)?;
-        if (effective.orchestrator.is_none() || session.is_some())
+        if delegated.is_none()
+            && (effective.orchestrator.is_none() || session.is_some())
             && let Some(found) =
                 admission::replay_in_transaction(&tx, effective, session.as_deref())?
         {
@@ -1095,6 +1117,10 @@ impl Store<'_> {
             inputs,
             resume.zip(lineage.as_ref()),
         )?;
+        if let Some(delegated) = delegated {
+            model_choices::insert(&tx, &admission.agent_id, request, delegated)?;
+            model_choices::check_evidence(delegated, &request.provider, &request.model)?;
+        }
         if let Some(restart) = resume.and_then(|resume| resume.restart_id) {
             let changed = tx.execute(
                 "UPDATE service_restart_agents SET resumed_execution_id=? WHERE restart_id=? AND agent_id=? AND resumed_execution_id IS NULL",

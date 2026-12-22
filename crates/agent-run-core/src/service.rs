@@ -455,7 +455,7 @@ impl Service {
     }
 
     /// Preserve a known caller when a start was refused by the restart barrier.
-    async fn remember_blocked_start(
+    pub(crate) async fn remember_blocked_start(
         &self,
         error: &Error,
         caller: Option<OrchestratorRef>,
@@ -488,6 +488,12 @@ impl Service {
             peer_uid: None,
             pool_catalogs: Default::default(),
         }
+    }
+
+    /// The verified peer UID of owner-scoped operator methods.
+    pub(crate) fn peer_uid(&self) -> Result<u32> {
+        self.peer_uid
+            .ok_or_else(|| invalid("operator peer identity unavailable"))
     }
 
     /// Scope a broker facade to the UID verified on one API connection.
@@ -788,9 +794,13 @@ impl Service {
         request: ProviderStartRequest,
         before_admission: &mut (dyn FnMut(u32) -> Result<()> + Send),
     ) -> Result<Value> {
-        self.admit_provider_with(request, PROVIDER_STALE_RETRIES, None, &mut |attempt, _| {
-            before_admission(attempt)
-        })
+        self.admit_provider_with(
+            request,
+            PROVIDER_STALE_RETRIES,
+            None,
+            None,
+            &mut |attempt, _| before_admission(attempt),
+        )
         .await
     }
 
@@ -801,8 +811,14 @@ impl Service {
         request: ProviderStartRequest,
         before_admission: &mut (dyn FnMut(u32, &mut QuotaCandidateSet) -> Result<()> + Send),
     ) -> Result<Value> {
-        self.admit_provider_with(request, PROVIDER_STALE_RETRIES, None, before_admission)
-            .await
+        self.admit_provider_with(
+            request,
+            PROVIDER_STALE_RETRIES,
+            None,
+            None,
+            before_admission,
+        )
+        .await
     }
 
     /// Admits a strict provider request from trusted Rust quota candidates.
@@ -815,7 +831,7 @@ impl Service {
         request: ProviderStartRequest,
         candidates: QuotaCandidateSet,
     ) -> Result<Value> {
-        self.admit_provider_with(request, 0, Some(candidates), &mut |_, _| Ok(()))
+        self.admit_provider_with(request, 0, Some(candidates), None, &mut |_, _| Ok(()))
             .await
     }
 
@@ -826,18 +842,40 @@ impl Service {
     ///
     /// Trusted fixtures may supply a fixed set; ordinary calls obtain fresh Quota
     /// before a bounded local read. The hook runs before each writer submission.
-    async fn admit_provider_with(
+    ///
+    /// `delegated` is a delegated start: it replays by its own digest, requires
+    /// usable current Quota pace and stores the choice with the admission.
+    pub(crate) async fn admit_provider_with(
         &self,
         mut request: ProviderStartRequest,
         stale_retries: u32,
         trusted: Option<QuotaCandidateSet>,
+        delegated: Option<agent_run_domain::selection::Selection>,
         before_admission: &mut (dyn FnMut(u32, &mut QuotaCandidateSet) -> Result<()> + Send),
     ) -> Result<Value> {
         request.validate_intent()?;
         // Preserve canonical spelling for live paths, but an exact immutable
         // retry remains valid after its workdir/read roots have disappeared.
         let paths = request.validate();
-        if let Some(replay) = Store::open(&self.home)?.replay_provider_request(&request)? {
+        let delegated = delegated
+            .map(|selection| {
+                Ok::<_, Error>(agent_run_store::model_choices::Delegated {
+                    owner_uid: self.peer_uid()?,
+                    digest: crate::selection::delegated_digest(&request)?,
+                    selection,
+                    evidence_until: None,
+                })
+            })
+            .transpose()?;
+        let replay = match &delegated {
+            Some(delegated) => Store::open(&self.home)?.replay_selected(
+                delegated.owner_uid,
+                &request.storage_projection(),
+                &delegated.digest,
+            )?,
+            None => Store::open(&self.home)?.replay_provider_request(&request)?,
+        };
+        if let Some(replay) = replay {
             let store = Store::open(&self.home)?;
             let row = store.get(&replay.agent_id)?;
             return Ok(
@@ -871,6 +909,7 @@ impl Service {
         let live_quota = trusted.is_none();
         let mut submission = 0;
         let mut decisions = crate::capacity::quota_adapter::DecisionSnapshots::default();
+        let mut evidence_until = None;
         let admission = loop {
             let (snapshot, pace) = if live_quota {
                 let snapshot = decisions.read(config.capacity.quota.as_ref()).await;
@@ -884,22 +923,39 @@ impl Service {
             } else {
                 let catalog = catalog.clone();
                 let request = request.clone();
-                self.read(move |store| {
-                    let pin = request.account.as_ref().map(|label| label.as_str());
-                    Ok(crate::capacity::quota_adapter::admission_candidates_at(
-                        store,
-                        &catalog,
-                        &request.provider,
-                        &request.model,
-                        pin,
-                        &std::collections::BTreeSet::new(),
-                        snapshot.as_deref(),
-                        pace.as_deref(),
-                        now(),
-                    )?
-                    .candidates)
-                })
-                .await?
+                let requires_pace = delegated.is_some();
+                let (candidates, until) = self
+                    .read(move |store| {
+                        if requires_pace {
+                            let (output, until) =
+                                crate::capacity::quota_adapter::delegated_candidates_at(
+                                    store,
+                                    &catalog,
+                                    &request.provider,
+                                    &request.model,
+                                    snapshot.as_deref(),
+                                    pace.as_deref(),
+                                    now(),
+                                )?;
+                            return Ok((output.candidates, until));
+                        }
+                        let pin = request.account.as_ref().map(|label| label.as_str());
+                        let output = crate::capacity::quota_adapter::admission_candidates_at(
+                            store,
+                            &catalog,
+                            &request.provider,
+                            &request.model,
+                            pin,
+                            &std::collections::BTreeSet::new(),
+                            snapshot.as_deref(),
+                            pace.as_deref(),
+                            now(),
+                        )?;
+                        Ok((output.candidates, None))
+                    })
+                    .await?;
+                evidence_until = until;
+                candidates
             };
             before_admission(submission, &mut candidates)?;
             #[cfg(feature = "test-fixtures")]
@@ -913,6 +969,10 @@ impl Service {
                 .lane("admission")?
                 .local(
                     agent_run_store::ops::AdmitProvider {
+                        delegated: delegated.clone().map(|mut delegated| {
+                            delegated.evidence_until = evidence_until;
+                            delegated
+                        }),
                         catalog: catalog.clone(),
                         inputs: agent_run_store::ops::AdmissionSpec {
                             owner_uid: self.peer_uid,
@@ -1525,7 +1585,7 @@ impl Service {
     /// terminal view. Any other launch failure is ambiguous: ownership is
     /// retained for reconciliation. A replay (`created=false`) launches
     /// nothing.
-    async fn hand_off_provider(&self, result: &mut Value) -> Result<()> {
+    pub(crate) async fn hand_off_provider(&self, result: &mut Value) -> Result<()> {
         if result["created"] == true {
             let id: AgentId = serde_json::from_value(result["agent_id"].clone())?;
             let lane = self.lane("admission")?;
@@ -2714,9 +2774,7 @@ impl Service {
         account: agent_run_domain::catalog::AccountId,
         reason: String,
     ) -> Result<Value> {
-        let uid = self
-            .peer_uid
-            .ok_or_else(|| invalid("operator peer identity unavailable"))?;
+        let uid = self.peer_uid()?;
         let cleared = self
             .lane("retention")?
             .local(
