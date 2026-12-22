@@ -487,6 +487,14 @@ pub const CODEX_DISABLED_FEATURES: &[&str] = &[
     "tool_suggest",
 ];
 
+/// Setup deadline of managed Claude's bare controls, MCP settling included.
+pub const CLAUDE_PREFLIGHT_SECS: u64 = 30;
+
+/// Timeout of the memory brief's `SessionStart` hook in managed homes. Claude
+/// runs it before it answers the first control, so a hanging one has to end
+/// well inside [`CLAUDE_PREFLIGHT_SECS`].
+pub const MANAGED_BRIEF_HOOK_TIMEOUT_SECS: u64 = 10;
+
 /// Default-on native features of codex-cli that Run does not otherwise pin and
 /// that `config/read` would report enabled. `goals` and `sleep_tool` grant
 /// model tools (the goal tools and `clock.sleep`); the others grant none. The
