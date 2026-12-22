@@ -138,6 +138,10 @@ A launch that would get no brief because it lacks a usable hook is refused
 before its engine starts. `enabled = false` turns the brief off for every
 launch. OpenCode workers receive no brief on either path.
 
+Managed homes render this hook with a 10 second timeout, so that a hanging
+hook ends inside the 30 second managed preflight, MCP servers included. Other
+hooks, and this hook in ordinary and research homes, keep 600 seconds.
+
 ### A hook that does not run
 
 A hook that is rendered but does not do its part is recorded as a
@@ -146,8 +150,13 @@ brief is not delivered another way. Two cases are detected:
 
 - `hook_failed`, managed Claude launches: the `SessionStart` hook exited
   non-zero or reported an outcome other than `success`, sent no hook frame, or
-  started without a response. A second hook, or a response that does not match
-  the started one, still refuses the launch.
+  started without a response. A response that follows `system/init` decides
+  the outcome; one still missing when the run ends is a failure. The event is
+  also recorded when the launch is refused while the hook is unanswered. Before
+  `system/init`, a second hook or a response that does not match the started
+  one refuses the launch. Later hooks, such as the one after a compaction, are
+  expected: a failed response is recorded with trigger `compaction` (or the
+  launch's own trigger), and one that never responds is not detected.
 - `hooks_disabled`, ordinary Codex workers: the effective native configuration,
   for example the checkout's `.codex/config.toml`, turns `features.hooks` off.
   Every ordinary home that carries the hook is checked, with or without

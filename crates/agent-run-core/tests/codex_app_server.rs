@@ -2091,19 +2091,7 @@ async fn disabled_hooks_of_an_ordinary_home_are_recorded() {
         .unwrap();
         let reply = json!({"id":2,"result":{"config":{"features":{
             "plugins":false,"apps":false,"hooks":hooks}}}});
-        let mut plan = fake_plan();
-        // The configuration read shifts every later request by one.
-        plan.args[1] = plan.args[1]
-            .replace("\"id\":4,", "\"id\":5,")
-            .replace("\"id\":3,", "\"id\":4,")
-            .replace("\"id\":2,", "\"id\":3,")
-            .replace("5) printf", "6) printf")
-            .replace("4) case", "5) case")
-            .replace(
-                " 3) printf",
-                &format!(" 3) printf '%s\\n' '{reply}' ;; 4) printf"),
-            );
-        let mut process = Process::spawn(&plan).unwrap();
+        let mut process = Process::spawn(&config_read_plan(&reply)).unwrap();
         let brief_dir = tempfile::tempdir().unwrap();
         process.memory_brief = crate::memory_brief::bridge_state(brief_dir.path());
         let runtime_home = fixture.path.join("runtime");
@@ -2136,6 +2124,74 @@ async fn disabled_hooks_of_an_ordinary_home_are_recorded() {
         let expected = if hooks { vec![] } else { vec![expected] };
         assert_eq!(failed, expected, "plugin_free={plugin_free} hooks={hooks}");
     }
+}
+
+/// The configuration read that only the brief's advisory check wants never
+/// fails a launch: an ordinary plugin home whose read is rejected still runs.
+#[tokio::test]
+async fn rejected_advisory_config_read_does_not_fail_the_launch() {
+    let fixture = common::Home::new();
+    let mut request = fixture.request();
+    request.workdir = PathBuf::from(scratch());
+    let (id, _) = fixture
+        .store()
+        .admit(&request, &fixture.config, &json!({}), None)
+        .unwrap();
+    let mut store = fixture.store();
+    let record = store.get(&id).unwrap();
+    assert!(!record.request.explicit_finish);
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&fixture.path);
+    let mut persist = harness.supervisor(&fixture.path, prep, &id).await;
+    let app_home = fixture.path.join("codex-home");
+    fs::private_dir(&app_home).unwrap();
+    std::fs::write(
+        app_home.join("config.toml"),
+        "[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = \"/opt/bridge-hook /run/bridge.sock codex --pull-gen 8\"\n",
+    )
+    .unwrap();
+    let mut process = Process::spawn(&config_read_plan(
+        &json!({"id":2,"error":{"code":-32603,"message":"fixture rejection"}}),
+    ))
+    .unwrap();
+    let runtime_home = fixture.path.join("runtime");
+    fs::private_dir(&runtime_home).unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        codex::run(
+            &mut process,
+            &mut persist,
+            &record,
+            &record,
+            &runtime(runtime_home),
+            &profile(),
+            &app_home,
+        ),
+    )
+    .await
+    .expect("finite run")
+    .expect("advisory read cannot fail the launch");
+    persist.flush().await.unwrap();
+    drop(process.input.take());
+    process.reap().await;
+    assert_eq!(result.outcome.status, Status::Succeeded);
+}
+
+/// [`fake_plan`] answering a `config/read` with `reply` before the roster,
+/// which shifts every later request by one.
+fn config_read_plan(reply: &serde_json::Value) -> LaunchPlan {
+    let mut plan = fake_plan();
+    plan.args[1] = plan.args[1]
+        .replace("\"id\":4,", "\"id\":5,")
+        .replace("\"id\":3,", "\"id\":4,")
+        .replace("\"id\":2,", "\"id\":3,")
+        .replace("5) printf", "6) printf")
+        .replace("4) case", "5) case")
+        .replace(
+            " 3) printf",
+            &format!(" 3) printf '%s\\n' '{reply}' ;; 4) printf"),
+        );
+    plan
 }
 
 /// Emits one spawned child thread inside the root turn: the spawn call, the

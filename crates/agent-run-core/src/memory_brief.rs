@@ -55,12 +55,10 @@ pub(crate) async fn hook_failed(
     process: &mut Process,
     store: &mut Persist,
     record: &Record,
+    trigger: Trigger,
     reason: &str,
 ) {
-    if let Some(event) = process
-        .memory_brief
-        .hook_failure(initial_trigger(record), reason)
-    {
+    if let Some(event) = process.memory_brief.hook_failure(trigger, reason) {
         let _ = process
             .observing(store.event_durable(&record.id, EVENT, &event))
             .await;

@@ -16,6 +16,7 @@ use agent_run_adapters::{
     EngineResult, LaunchPlan,
     io::{Event, Process},
     materialize::Snapshot,
+    memory_brief::Trigger,
     redact::StreamingRedactor,
 };
 use serde_json::{Value, json};
@@ -654,6 +655,7 @@ pub async fn run(
     logical_record: &Record,
     initial_input: Option<&str>,
 ) -> Result<EngineResult> {
+    let mut hook = BriefHook::default();
     run_inner(
         process,
         store,
@@ -662,6 +664,7 @@ pub async fn run(
         initial_input,
         Adapter::Claude,
         None,
+        &mut hook,
     )
     .await
 }
@@ -674,7 +677,18 @@ pub(crate) async fn run_legacy(
     initial_input: Option<&str>,
     adapter: Adapter,
 ) -> Result<EngineResult> {
-    run_inner(process, store, record, record, initial_input, adapter, None).await
+    let mut hook = BriefHook::default();
+    run_inner(
+        process,
+        store,
+        record,
+        record,
+        initial_input,
+        adapter,
+        None,
+        &mut hook,
+    )
+    .await
 }
 
 /// Managed entry point after the selector pins the Pool/worker executables.
@@ -691,7 +705,8 @@ pub(crate) async fn run_managed(
     catalogs: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     catalog_sha256: &str,
 ) -> Result<EngineResult> {
-    run_inner(
+    let mut hook = BriefHook::default();
+    let result = run_inner(
         process,
         store,
         record,
@@ -705,8 +720,15 @@ pub(crate) async fn run_managed(
             catalogs,
             catalog_sha256,
         )),
+        &mut hook,
     )
-    .await
+    .await;
+    // A failed preflight, or a run that ended before the hook responded.
+    if hook.unreported() {
+        let trigger = crate::memory_brief::initial_trigger(record);
+        crate::memory_brief::hook_failed(process, store, record, trigger, "hook_failed").await;
+    }
+    result
 }
 
 /// Await the first native init after initial input but before qualification or
@@ -900,7 +922,7 @@ impl BriefHook {
             (Some("hook_progress"), Self::Started(started), Some(id)) if started == id => {}
             (Some("hook_response"), Self::Started(started), Some(id)) if started == id => {
                 *self = Self::Finished {
-                    ok: frame["exit_code"] == 0 && frame["outcome"] == "success",
+                    ok: hook_succeeded(frame),
                 };
             }
             _ => return Err(invalid("native managed session hook did not verify")),
@@ -908,10 +930,52 @@ impl BriefHook {
         Ok(true)
     }
 
-    /// Whether an expected hook has not (yet) reported success.
-    fn failed(&self) -> bool {
-        !matches!(self, Self::Absent | Self::Finished { ok: true })
+    /// Whether the hook is known not to have succeeded by the time of
+    /// `system/init`: it reported a failure or sent no frame at all. A started
+    /// hook is still open and decided later.
+    fn failed_at_init(&self) -> bool {
+        matches!(self, Self::Expected | Self::Finished { ok: false })
     }
+
+    /// Whether a run that ends now leaves a started or failed hook unrecorded.
+    fn unreported(&self) -> bool {
+        matches!(self, Self::Started(_) | Self::Finished { ok: false })
+    }
+
+    /// The failure to record has been written; later frames are later hooks.
+    fn settle(&mut self) {
+        if !matches!(self, Self::Absent) {
+            *self = Self::Finished { ok: true };
+        }
+    }
+
+    /// Watches the hook's responses after `system/init`, where nothing is
+    /// refused: the open initial hook, then those Claude runs later, such as
+    /// after a compaction. Returns the trigger of a failed one; `initial` is
+    /// the trigger of this launch.
+    fn after_init(&mut self, frame: &Value, initial: Trigger) -> Option<Trigger> {
+        if matches!(self, Self::Absent)
+            || !session_start_hook_frame(frame)
+            || frame["subtype"] != "hook_response"
+        {
+            return None;
+        }
+        let pending = matches!(self, Self::Started(id) if frame["hook_id"] == id.as_str());
+        if pending {
+            self.settle();
+        }
+        let trigger = if !pending && frame["hook_name"] == "SessionStart:compact" {
+            Trigger::Compaction
+        } else {
+            initial
+        };
+        (!hook_succeeded(frame)).then_some(trigger)
+    }
+}
+
+/// Whether a `hook_response` frame reports success.
+fn hook_succeeded(frame: &Value) -> bool {
+    frame["exit_code"] == 0 && frame["outcome"] == "success"
 }
 
 /// Bare control frames do not submit a model prompt or alter native hooks.
@@ -1006,6 +1070,7 @@ async fn run_inner(
     initial_input: Option<&str>,
     adapter: Adapter,
     managed: Option<ManagedClaudeInputs<'_>>,
+    hook: &mut BriefHook,
 ) -> Result<EngineResult> {
     if record.id != logical_record.id
         || record.sequence != logical_record.sequence
@@ -1027,10 +1092,10 @@ async fn run_inner(
             if record.resume_of_runtime_session_id.as_ref().is_some_and(|id| id != &expected_session) {
                 return Err(invalid("native managed session did not verify"));
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let mut hook = BriefHook::new(selection.pull_hook.is_some());
-            let initialize = managed_claude_control(process,"initialize",&mut hook,deadline).await?;
-            let status = managed_claude_status_settled(process,&mut hook,deadline).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(agent_run_adapters::managed_role::CLAUDE_PREFLIGHT_SECS);
+            *hook = BriefHook::new(selection.pull_hook.is_some());
+            let initialize = managed_claude_control(process,"initialize",hook,deadline).await?;
+            let status = managed_claude_status_settled(process,hook,deadline).await?;
             let reported = agent_run_adapters::managed_role::verify_claude_control_inventory(&initialize,&status,&selection.inventory,catalogs,catalog_sha256,&disallowed)?;
             let evidence = json!({
                 "initialize_sha256":agent_run_domain::canonical::sha256_hex(&initialize,true),
@@ -1040,7 +1105,7 @@ async fn run_inner(
                 "mcp_catalog_sha256":catalog_sha256,
                 "mcp_status_tools":reported,
             });
-            Ok::<_,crate::Error>((selection,config_digest,expected_session,evidence,hook))
+            Ok::<_,crate::Error>((selection,config_digest,expected_session,evidence))
         }.await;
         match preflight {
             Ok(value) => Some(value),
@@ -1135,9 +1200,7 @@ async fn run_inner(
     } else {
         process.input.take();
     }
-    if let Some((selection, config_digest, expected_session, mut evidence, mut hook)) =
-        managed_preflight
-    {
+    if let Some((selection, config_digest, expected_session, mut evidence)) = managed_preflight {
         let Some(input_id) = initial_input_id.as_deref() else {
             process.input.take();
             return Err(invalid("native managed input unavailable"));
@@ -1147,12 +1210,14 @@ async fn run_inner(
             &selection.inventory,
             &expected_session,
             input_id,
-            &mut hook,
+            hook,
         )
         .await;
         // The worker continues without its brief hook, but never silently.
-        if hook.failed() {
-            crate::memory_brief::hook_failed(process, store, record, "hook_failed").await;
+        if hook.failed_at_init() {
+            let trigger = crate::memory_brief::initial_trigger(record);
+            crate::memory_brief::hook_failed(process, store, record, trigger, "hook_failed").await;
+            hook.settle();
         }
         let event = event?;
         let Event::Json(frame) = &event else {
@@ -1600,6 +1665,10 @@ async fn run_inner(
         };
         let frame_type = v["type"].as_str();
         let subtype = v["subtype"].as_str();
+        let initial = crate::memory_brief::initial_trigger(record);
+        if let Some(trigger) = hook.after_init(&v, initial) {
+            crate::memory_brief::hook_failed(process, store, record, trigger, "hook_failed").await;
+        }
         // SessionStart hooks can report a provisional session ID even on resume.
         if matches!(
             (frame_type, subtype),
@@ -2728,16 +2797,10 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
         let mut process = agent_run_adapters::io::Process::spawn(&plan.launch).unwrap();
         let session = super::managed_claude_session(&plan.launch.args, &live.selection, &catalogs);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        let initialize = super::managed_claude_control(
-            &mut process,
-            "initialize",
-            &mut Default::default(),
-            deadline,
-        )
-        .await;
-        let status =
-            super::managed_claude_status_settled(&mut process, &mut Default::default(), deadline)
-                .await;
+        let mut hook = super::BriefHook::new(live.selection.pull_hook.is_some());
+        let initialize =
+            super::managed_claude_control(&mut process, "initialize", &mut hook, deadline).await;
+        let status = super::managed_claude_status_settled(&mut process, &mut hook, deadline).await;
         let reported = match (&initialize, &status, &session) {
             (Ok(initialize), Ok(status), Ok((_, disallowed))) => {
                 Some(managed::verify_claude_control_inventory(
@@ -2761,7 +2824,7 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
                     &live.selection.inventory,
                     session,
                     input["uuid"].as_str().unwrap(),
-                    &mut Default::default(),
+                    &mut hook,
                 )
                 .await,
             );
@@ -2984,16 +3047,20 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
             "silent-hook",
             "unanswered-hook",
             "late-hook",
+            "bad-hung-hook",
+            "after-init-hook",
+            "after-init-failed-hook",
+            "compact-failed-hook",
         ] {
             let home = tempfile::tempdir().unwrap();
             let root = home.path().canonicalize().unwrap();
             let script = r#"import json,sys,time
 mode=sys.argv[1]
 names=['initialize']+['mcp_status']*(3 if mode=='pending' else 1)
-def hook(subtype,hook_id,event):
-    frame={'type':'system','subtype':subtype,'hook_id':hook_id,'hook_event':event,'session_id':'provisional'}
+def hook(subtype,hook_id,event,source='startup'):
+    frame={'type':'system','subtype':subtype,'hook_id':hook_id,'hook_event':event,'hook_name':event+':'+source,'session_id':'provisional'}
     if subtype=='hook_response':
-        code=1 if mode=='failed-hook' else 0
+        code=1 if mode=='failed-hook' or mode=='after-init-failed-hook' or source=='compact' else 0
         frame.update(exit_code=code,outcome='error' if code else 'success')
     print(json.dumps(frame),flush=True)
 for index,name in enumerate(names):
@@ -3002,7 +3069,8 @@ for index,name in enumerate(names):
         event='Stop' if mode=='bad-other-hook' else 'SessionStart'
         hook('hook_started','h1',event)
         if mode=='bad-second-hook': hook('hook_started','h2',event)
-        if mode not in ('unanswered-hook','late-hook'):
+        if mode=='bad-hung-hook': sys.exit(0)
+        if mode not in ('unanswered-hook','late-hook','after-init-hook','after-init-failed-hook'):
             hook('hook_response','h2' if mode=='bad-unmatched-hook' else 'h1',event)
     status='failed' if mode=='bad-status' else 'pending' if index<len(names)-1 else 'connected'
     body={'commands':[],'agents':[{'name':'Explore'}]} if name=='initialize' else {'mcpServers':[{'name':'pool','status':status}]}
@@ -3020,6 +3088,10 @@ if line:
             print(json.dumps({'type':'command_lifecycle','command_uuid':command,'state':state,'session_id':'native'}),flush=True)
     tool='Bash' if mode=='bad-init' else 'mcp__pool__pool_get'
     print(json.dumps({'type':'system','subtype':'init','session_id':'native','tools':[tool]}),flush=True)
+    if mode.startswith('after-init-'): hook('hook_response','h1','SessionStart')
+    if mode=='compact-failed-hook':
+        hook('hook_started','h2','SessionStart','compact')
+        hook('hook_response','h2','SessionStart','compact')
     print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'session_id':'native','result':'synthetic'}),flush=True)
     time.sleep(1)
 "#;
@@ -3144,12 +3216,28 @@ if line:
                 .unwrap()
                 .collect::<std::result::Result<_, _>>()
                 .unwrap();
-            let failed = matches!(mode, "failed-hook" | "silent-hook" | "unanswered-hook");
+            let failed = matches!(
+                mode,
+                "failed-hook"
+                    | "silent-hook"
+                    | "unanswered-hook"
+                    | "after-init-failed-hook"
+                    | "compact-failed-hook"
+                    // The preflight failed with the hook started but unanswered.
+                    | "bad-hung-hook"
+                    | "bad-second-hook"
+                    | "bad-unmatched-hook"
+            );
+            let trigger = if mode == "compact-failed-hook" {
+                "compaction"
+            } else {
+                "start"
+            };
             assert_eq!(failures.len(), usize::from(failed), "{mode}");
             for data in failures {
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&data).unwrap(),
-                    json!({"version":1,"delivery":"bridge","trigger":"start","outcome":"failed",
+                    json!({"version":1,"delivery":"bridge","trigger":trigger,"outcome":"failed",
                         "bytes":0,"reason":"hook_failed","pull_generation":8}),
                     "{mode}"
                 );
