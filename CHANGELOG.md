@@ -5,6 +5,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 ## Unreleased
 
 - `steer` accepts an optional `request_id`. Repeating it with the same text returns the first command's current receipt, including its result once known; other text is refused as `RequestConflict`. The receipt now names the input `route`.
+- Prepare delivery of worker instructions through Agent Bridge: a durable hand-over, a broker that publishes and settles each instruction, and an owner socket that writes one event at most once. The new setting `delivery.bridge.worker_input` stays `"direct"`; `"bridge"` is refused until the harness loops use it. Every launch records its route in a `worker_input_route` event.
 
 ## 0.40.0
 

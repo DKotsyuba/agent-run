@@ -213,6 +213,16 @@ pub enum InputKind {
 }
 
 impl InputKind {
+    /// Every kind Agent Run publishes.
+    pub const ALL: [Self; 6] = [
+        Self::Steer,
+        Self::Restart,
+        Self::Wait,
+        Self::Process,
+        Self::NativeJob,
+        Self::Health,
+    ];
+
     /// Bridge event kind of this instruction.
     pub fn event_kind(self) -> &'static str {
         match self {

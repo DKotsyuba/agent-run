@@ -3,27 +3,90 @@
 //! The supervisor freezes an instruction in its command row and the carrier
 //! stores the result of the native write. This pass does the rest: it publishes
 //! the frozen event and ends instructions the carrier will never report. It
-//! never writes to a worker.
+//! never writes to a worker. [`fix_route`] is the supervisor's part at launch.
 
-use crate::{Result, broker_writer::BROKER_BUDGET, delivery::bridge, service::Service};
-use agent_run_config::config::BridgeDelivery;
+use crate::{
+    Result, broker_writer::BROKER_BUDGET, delivery::bridge, persist::Persist, service::Service,
+};
+use agent_run_adapters::native_owner;
+use agent_run_config::{
+    config::{BridgeDelivery, WorkerInput},
+    provider_config::ProviderConfig,
+};
 use agent_run_domain::domain::{AgentId, now};
 use agent_run_store::{
     ops::UpdateInput,
     worker_input::{
         BridgeEnd, HandedInput, InputChange, InputDelivery, InputKind, InputTarget, InputWait,
-        OpenInput, OpenWrite, open_inputs,
+        OpenInput, OpenWrite, ROUTE_EVENT, Route, open_inputs, route,
     },
 };
 use bridge_sdk::{
     ClientError,
     bridge_protocol::{AttemptState, CustodyState, DeliveryState, EventStatus},
 };
+use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     os::unix::net::UnixStream,
+    path::Path,
     time::{Duration, Instant},
 };
+
+/// Reads the input setting for a launch from the current configuration.
+///
+/// A system route, whose configuration is not in `home`, and an unreadable
+/// current configuration use the snapshot `frozen` at admission.
+pub(crate) fn setting(home: &Path, frozen: &ProviderConfig, system_route: bool) -> WorkerInput {
+    let current = (!system_route)
+        .then(|| ProviderConfig::load(home).ok())
+        .flatten();
+    let config = current.as_ref().map_or(frozen, |(config, _)| config);
+    config
+        .delivery
+        .bridge
+        .as_ref()
+        .map_or(WorkerInput::Direct, |bridge| bridge.worker_input)
+}
+
+/// Fixes how instructions reach an execution and prepares its launch environment.
+///
+/// Call after [`crate::native_owner::configure`], which leaves the owner socket
+/// settings only on launches that can have a carrier. The first launch records the
+/// route; a relaunch of the same execution keeps it whatever `setting` says.
+pub(crate) async fn fix_route(
+    store: &mut Persist,
+    execution: &AgentId,
+    setting: WorkerInput,
+    managed: bool,
+    environment: &mut BTreeMap<String, String>,
+) -> Result<Route> {
+    let carrier = !managed
+        && native_owner::SETTINGS
+            .iter()
+            .all(|key| environment.contains_key(*key));
+    let route = match route(&store.conn, execution)? {
+        Some(route) => route,
+        None => {
+            let route = match (setting, carrier) {
+                (WorkerInput::Direct, _) => Route::Direct,
+                (WorkerInput::Bridge, true) => Route::Bridge,
+                (WorkerInput::Bridge, false) => Route::DirectNoCarrier,
+            };
+            store
+                .event_durable(execution, ROUTE_EVENT, &json!({"route":route.as_str()}))
+                .await?;
+            route
+        }
+    };
+    if route == Route::Bridge && carrier {
+        environment.insert(
+            native_owner::FEATURES.into(),
+            native_owner::ACTIVE_INPUT.into(),
+        );
+    }
+    Ok(route)
+}
 
 /// Time between two Bridge status reads of one instruction.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);

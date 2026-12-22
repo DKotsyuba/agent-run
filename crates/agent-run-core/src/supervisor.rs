@@ -2275,6 +2275,18 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &planned.profile,
             owner_supported,
         );
+        crate::worker_input::fix_route(
+            store,
+            id,
+            crate::worker_input::setting(
+                home,
+                &identity.provider_config,
+                identity.system_route.is_some(),
+            ),
+            managed_selection.is_some(),
+            &mut planned.launch.environment,
+        )
+        .await?;
         // A selected managed launch always gets its own v2 address at exec.
         // Missing local IPC settings fail before the journal's spawn claim.
         // The Bridge route/build is pinned from the current configuration at

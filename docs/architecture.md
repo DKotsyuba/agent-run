@@ -270,12 +270,23 @@ acknowledgement or its evidence.
 
 ## Instructions through Bridge
 
+`delivery.bridge.worker_input` selects who writes instructions into live workers.
+`"direct"`, the default, keeps the supervisor's own writes. `"bridge"` is not
+available yet: configuration that selects it is refused, because the harness
+loops do not write through Bridge so far. The rest of this section describes the
+parts that are in place.
+
+The launch records the route in one `worker_input_route` event, and a relaunch
+of the same execution keeps it. With `"bridge"` selected, a launch without an
+owner socket for running turns stays on the direct route and records
+`direct_no_carrier`: runs without an explicit finish, research-only and
+IPC-isolated roles, managed attempts, and harness environments without the native
+owner settings. Such a launch never moves to Bridge later.
+
 On the `bridge` input route the supervisor never writes a claimed instruction
-itself. It freezes the event in the command's `payload_json.bridge`: the
-identity `agent-run.input:<execution>:<command>`, the scope
-`agent-run:input:<execution>`, the kind, the text and an optional expiry. The
-route is fixed when the worker launches and is never a fallback for a Bridge
-failure.
+itself, also while Bridge is down. It freezes the event in the command's
+`payload_json.bridge`: the identity `agent-run.input:<execution>:<command>`, the
+scope `agent-run:input:<execution>`, the kind, the text and an optional expiry.
 
 The broker runs one pass a second over open instructions. It records the
 session address before the first publication, publishes the frozen event and

@@ -252,6 +252,28 @@ pub struct BridgeDelivery {
     /// Operator-selected first-party native-context ABI 2 component, sealed into each eligible home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_plugin: Option<OpenCodeBridgePlugin>,
+    /// Who writes instructions into live workers of new launches. The default is
+    /// not serialized, which keeps earlier snapshot digests.
+    #[serde(default, skip_serializing_if = "WorkerInput::is_direct")]
+    pub worker_input: WorkerInput,
+}
+
+/// Way new launches receive instructions such as `steer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerInput {
+    /// The supervisor writes to the harness itself.
+    #[default]
+    Direct,
+    /// Agent Bridge delivers through the supervisor's owner socket.
+    Bridge,
+}
+
+impl WorkerInput {
+    /// Whether this is the default route.
+    fn is_direct(&self) -> bool {
+        *self == Self::Direct
+    }
 }
 
 /// Per-harness destinations for one orchestrator UID.
@@ -307,6 +329,8 @@ impl BridgeDelivery {
     /// Validate explicit absolute deployment paths and address components without I/O.
     /// Empty, control-bearing or oversized components and missing namespaces refuse;
     /// an optional observer token must name a separate absolute credential file.
+    /// `worker_input = "bridge"` needs that token to find worker sessions and is
+    /// refused in any case until the harness loops write through Bridge.
     /// this neither reads a credential nor grants recipient/native capabilities.
     pub fn validate(&self) -> Result<()> {
         if [
@@ -346,6 +370,16 @@ impl BridgeDelivery {
                 })
         {
             return Err(invalid("invalid delivery.bridge deployment configuration"));
+        }
+        if self.worker_input == WorkerInput::Bridge {
+            if self.observation_token_file.is_none() {
+                return Err(invalid(
+                    "delivery.bridge.worker_input = \"bridge\" needs observation_token_file",
+                ));
+            }
+            return Err(invalid(
+                "delivery.bridge.worker_input = \"bridge\" is not available in this release; use \"direct\"",
+            ));
         }
         Ok(())
     }
@@ -1068,7 +1102,39 @@ pub fn native_settings(kind: Adapter, settings: &BTreeMap<String, toml::Value>) 
 
 #[cfg(test)]
 mod bridge_store_tests {
-    use super::BridgeDelivery;
+    use super::{BridgeDelivery, WorkerInput};
+
+    /// The default stays direct and invisible in snapshots; Bridge input is
+    /// refused with a reason the operator can act on, not accepted half-working.
+    #[test]
+    fn worker_input_defaults_to_direct_and_refuses_bridge() {
+        let base = "
+registration_socket = '/bridge/registration.sock'
+core_socket = '/bridge/core.sock'
+token_file = '/protected/delivery-token'
+host_id = 'dobi'
+codex_store = 'main'
+";
+        for text in ["", "worker_input = 'direct'"] {
+            let bridge: BridgeDelivery = toml::from_str(&format!("{base}{text}")).unwrap();
+            bridge.validate().unwrap();
+            assert_eq!(bridge.worker_input, WorkerInput::Direct);
+            let stored = serde_json::to_value(&bridge).unwrap();
+            assert!(stored.get("worker_input").is_none());
+        }
+        for (text, reason) in [
+            ("worker_input = 'bridge'", "observation_token_file"),
+            (
+                "worker_input = 'bridge'\nobservation_token_file = '/protected/observer'",
+                "not available in this release",
+            ),
+        ] {
+            let bridge: BridgeDelivery = toml::from_str(&format!("{base}{text}")).unwrap();
+            let error = bridge.validate().unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(toml::from_str::<BridgeDelivery>(&format!("{base}worker_input = 'auto'")).is_err());
+    }
 
     /// Accept the operator's TOML shape and apply existing namespace validation to overrides.
     #[test]

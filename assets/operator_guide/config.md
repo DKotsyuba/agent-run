@@ -23,6 +23,12 @@ and to its next steering or wake turn after a native compaction. A failed,
 slow or empty brief is skipped and never fails the run; each decision is a
 content-free `memory_brief_v1` event.
 
+`[delivery.bridge] worker_input = "direct"` is the default: the supervisor
+writes `steer` and other instructions to the harness itself. The value
+`"bridge"` is reserved for delivery through Agent Bridge and is refused in this
+release. A changed value applies to new launches only. An older Run release
+refuses a configuration that contains the key, so remove it before a rollback.
+
 ```toml
 schema_version = 2
 [harnesses.codex]

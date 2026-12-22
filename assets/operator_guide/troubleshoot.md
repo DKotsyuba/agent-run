@@ -110,6 +110,21 @@ On a shared broker, check `bridge_stores` in `agent-run doctor`. The
 use `claude_store` or `codex_store`. A notice whose destination has already
 been frozen retains its original address.
 
+## Steer is pending
+
+Repeat the same `steer` with its `request_id` to read the current receipt. On
+the `bridge` route `waiting` names the cause. `bridge_unavailable`: Bridge did
+not take the instruction; Run publishes it again and never writes it directly.
+`waiting_for_session`: Bridge does not know the worker's session; check the
+`bridge-hook` of its harness. A result with `accepted: null` means the worker may
+have received the instruction. Read its transcript before sending it again.
+
+Doctor checks this route only when `worker_input = "bridge"` is selected. Its
+`worker_input_*` findings name missing Bridge features and grants, harness
+environments without native owner settings, and harnesses without a
+`bridge-hook`. Bridge does not report whether its release can write into a
+running turn, so confirm that release yourself.
+
 ## Delivery attempt evidence
 
 When Bridge delivery retries or fails, inspect

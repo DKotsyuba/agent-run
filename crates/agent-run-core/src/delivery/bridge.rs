@@ -7,7 +7,7 @@ use agent_run_domain::{
     worker::WorkerMessageKind,
 };
 use agent_run_platform::fs::Dir;
-use agent_run_store::worker_input::{HandedInput, InputTarget};
+use agent_run_store::worker_input::{BRIDGE_TEXT_BYTES, HandedInput, InputKind, InputTarget};
 use bridge_sdk::{Client, ClientError, TransportOutcome, bridge_protocol::*};
 use std::{io::Read, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
@@ -264,6 +264,60 @@ fn custody(
         });
     }
     Ok(receipt)
+}
+
+/// Names what the configured Bridge or its two producer grants lack for
+/// instructions to live workers; empty when nothing is missing. An error means
+/// Bridge gave no usable answer. Reads capabilities only.
+pub(crate) fn input_gaps(
+    config: &BridgeDelivery,
+) -> std::result::Result<Vec<&'static str>, ClientError> {
+    let found = client(config)?.0.capabilities("ar-doctor-input")?;
+    let grant = &found.grant;
+    let mut gaps: Vec<_> = [
+        (
+            found
+                .operations
+                .iter()
+                .any(|op| op == URGENT_PUBLICATION_CAPABILITY),
+            "urgent publication",
+        ),
+        (found.features.delivery_scopes, "delivery scopes"),
+        (
+            found.limits.payload_bytes >= BRIDGE_TEXT_BYTES as u64,
+            "64 KiB messages",
+        ),
+        (
+            grant.direct_address && grant.allowed_modes.contains(&Mode::Message),
+            "a grant for messages to an address",
+        ),
+        (
+            InputKind::ALL.iter().all(|kind| {
+                grant
+                    .allowed_kinds
+                    .iter()
+                    .any(|allowed| allowed == "*" || allowed == kind.event_kind())
+            }),
+            "a grant for every agent-run instruction kind",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| (!present).then_some(name))
+    .collect();
+    let observes = match &config.observation_token_file {
+        Some(token) => {
+            client_with_token(config, token)?
+                .0
+                .capabilities("ar-doctor-observe")?
+                .features
+                .host_observations
+        }
+        None => false,
+    };
+    if !observes {
+        gaps.push("a grant to look up worker sessions");
+    }
+    Ok(gaps)
 }
 
 /// Refuses a configuration that names another Bridge than the frozen owner.
@@ -540,6 +594,7 @@ mod tests {
             stores: Default::default(),
             opencode_store: None,
             opencode_plugin: None,
+            worker_input: Default::default(),
         };
         config.stores.insert(
             "1000".into(),
@@ -689,6 +744,7 @@ mod tests {
             stores: Default::default(),
             opencode_store: None,
             opencode_plugin: None,
+            worker_input: Default::default(),
         };
         assert!(client(&config).is_ok());
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750)).unwrap();

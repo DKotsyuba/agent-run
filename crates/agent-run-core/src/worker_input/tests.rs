@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     integration::tests::{Fixture, finish},
-    writer_test_harness::{Harness, block_on},
+    writer_test_harness::{Harness, block_on, prepare_supervisor},
 };
 use agent_run_store::{
     Store,
@@ -805,4 +805,118 @@ fn bridge_states_map_to_honest_ends() {
         bridge_end(None, &input(Some(1), false), false),
         Some(BridgeEnd::Expired)
     );
+}
+
+/// The launch records one route per execution. The direct default adds nothing
+/// to the environment, a launch without a carrier says so, and a relaunch keeps
+/// the first route even when the setting has changed.
+#[test]
+fn launch_fixes_one_route() {
+    let settings: BTreeMap<String, String> = native_owner::SETTINGS
+        .map(|key| (key.into(), "/configured".into()))
+        .into();
+    let active = (
+        native_owner::FEATURES.to_owned(),
+        native_owner::ACTIVE_INPUT.to_owned(),
+    );
+    for (setting, managed, owner, expected) in [
+        (WorkerInput::Direct, false, true, Route::Direct),
+        (WorkerInput::Bridge, false, true, Route::Bridge),
+        (WorkerInput::Bridge, false, false, Route::DirectNoCarrier),
+        (WorkerInput::Bridge, true, true, Route::DirectNoCarrier),
+    ] {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let prep = prepare_supervisor(&mut store, &fixture.id);
+        store
+            .conn
+            .execute("UPDATE agents SET status='starting'", [])
+            .unwrap();
+        let before = if owner {
+            settings.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let mut after = before.clone();
+        if expected == Route::Bridge {
+            after.extend([active.clone()]);
+        }
+        let home = fixture.temp.path();
+        block_on(async {
+            let writer = Harness::start(home);
+            let mut persist = writer.supervisor(home, prep, &fixture.id).await;
+            let other = match setting {
+                WorkerInput::Direct => WorkerInput::Bridge,
+                WorkerInput::Bridge => WorkerInput::Direct,
+            };
+            for setting in [setting, other] {
+                let mut environment = before.clone();
+                let route = fix_route(
+                    &mut persist,
+                    &fixture.id,
+                    setting,
+                    managed,
+                    &mut environment,
+                )
+                .await
+                .unwrap();
+                assert_eq!(route, expected);
+                assert_eq!(environment, after);
+            }
+        });
+        let recorded: Vec<String> = store
+            .conn
+            .prepare("SELECT json_extract(data_json,'$.route') FROM events WHERE kind=?")
+            .unwrap()
+            .query_map([worker_input::ROUTE_EVENT], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(recorded, [expected.as_str()]);
+    }
+}
+
+/// Doctor stays silent and offline on the direct route. On the Bridge route it
+/// names what is missing.
+#[test]
+fn doctor_checks_only_a_selected_bridge_route() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let (mut config, _) = ProviderConfig::load(home).unwrap();
+    let codes = |config: &ProviderConfig| {
+        let mut findings = Vec::new();
+        crate::doctor::worker_input(config, &mut findings);
+        findings
+            .into_iter()
+            .map(|finding| (finding.code, finding.detail))
+            .collect::<Vec<_>>()
+    };
+    assert!(codes(&config).is_empty());
+
+    config.delivery.bridge.as_mut().unwrap().worker_input = WorkerInput::Bridge;
+    let unready = codes(&config);
+    let names: Vec<_> = unready.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "worker_input_bridge_unavailable",
+            "worker_input_owner_unconfigured",
+            "worker_input_hook_missing"
+        ]
+    );
+
+    let _bridge = Bridge::start(home);
+    let (code, detail) = codes(&config).remove(0);
+    assert_eq!(code, "worker_input_bridge_unsupported");
+    for gap in ["instruction kind", "look up worker sessions"] {
+        assert!(detail.contains(gap), "{detail}");
+    }
+    assert!(!detail.contains("delivery scopes"), "{detail}");
+
+    // Until the harness loops write through Bridge, no service loads the setting.
+    let path = home.join("config.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{text}worker_input='bridge'\n")).unwrap();
+    let error = ProviderConfig::load(home).unwrap_err().to_string();
+    assert!(error.contains("not available in this release"), "{error}");
 }
