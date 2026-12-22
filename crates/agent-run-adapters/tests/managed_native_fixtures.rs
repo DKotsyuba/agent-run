@@ -552,3 +552,36 @@ fn claude_2_1_311_worker_reports_only_the_managed_catalog() {
             .collect()
     );
 }
+
+/// codex-cli 0.177.1 and newer enable three stdio MCP features by default. Run
+/// writes them disabled, so the real 0.179.0 reply verifies; each of them
+/// enabled, like any other unknown feature, still refuses the launch.
+#[test]
+fn codex_0_179_0_config_read_verifies_with_mcp_features_pinned_off() {
+    let hooks = native_config("codex-0.179.0-run-config.toml")["hooks"].clone();
+    let response = json_fixture("codex-0.179.0-config-read-managed.json");
+    let verify = |response: &Value| {
+        verify_managed_config(
+            response,
+            &hooks["PreToolUse"],
+            &hooks["PermissionRequest"],
+            &hooks["SessionStart"],
+            &hooks["state"],
+            false,
+        )
+    };
+    verify(&response).unwrap();
+    for feature in [
+        "mcp_connection_sharing",
+        "mcp_lazy_stdio_startup",
+        "mcp_shared_repl_cwd",
+    ] {
+        assert_eq!(codex_settings(false)["features"][feature], json!(false));
+        let mut enabled = response.clone();
+        enabled["config"]["features"][feature] = json!(true);
+        assert!(verify(&enabled).is_err(), "{feature}");
+    }
+    let mut unknown = response.clone();
+    unknown["config"]["features"]["mcp_future_feature"] = json!(true);
+    assert!(verify(&unknown).is_err());
+}

@@ -682,9 +682,14 @@ Mismatch closes stdin and fails the run. The accepted shape per server
 journaled as `managed_native_drift_v1`.
 
 Managed Codex launches (only) also write `api_key_cyber_access_programs`,
-`api_key_model_discovery`, `auth_elicitation`, `mentions_v2` and `view_image`
-as disabled features: codex-cli 0.167.0 reports the first four enabled by
-default in `config/read` and ignores the historical `tools.view_image`.
+`api_key_model_discovery`, `auth_elicitation`, `goals`, `mcp_connection_sharing`,
+`mcp_lazy_stdio_startup`, `mcp_shared_repl_cwd`, `mentions_v2`, `sleep_tool` and
+`view_image` as disabled features: codex-cli reports them enabled by default in
+`config/read` (the `mcp_*` three from 0.177.1) and 0.167.0 ignores the
+historical `tools.view_image`. The `mcp_*` three would share stdio MCP servers
+between threads, start them only on first use and start shared ones in the app
+server's launch directories; disabled, each thread starts its servers eagerly.
+A build that does not know a key ignores it.
 `config/read` must report every pinned feature exactly; any other reported
 feature is accepted only while false, null or `{enabled = false}`, and
 `view_image` must be reported false through `tools.view_image` or

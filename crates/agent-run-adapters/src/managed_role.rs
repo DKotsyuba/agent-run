@@ -487,17 +487,23 @@ pub const CODEX_DISABLED_FEATURES: &[&str] = &[
     "tool_suggest",
 ];
 
-/// Default-on native features that codex-cli 0.167.0 reports in `config/read`
-/// only when written. `goals` and `sleep_tool` grant model tools (the goal
-/// tools and `clock.sleep`); the others grant none. Only managed launches
-/// write them disabled, so the generic rule below (an unrecognized feature
-/// must be disabled) holds; an older build that does not report them still
-/// verifies.
+/// Default-on native features of codex-cli that Run does not otherwise pin and
+/// that `config/read` would report enabled. `goals` and `sleep_tool` grant
+/// model tools (the goal tools and `clock.sleep`); the others grant none. The
+/// `mcp_*` three (0.177.1 and newer) change how stdio MCP servers run: they are
+/// shared between threads, started only on first use and, when shared, started
+/// in the app server's launch directories. Disabled, every server is started
+/// eagerly for its own thread, as 0.167.0 did. Only managed launches write
+/// these disabled, so the generic rule below (an unrecognized feature must be
+/// disabled) holds; a build that does not know a key ignores it.
 pub const CODEX_MANAGED_DISABLED_IF_KNOWN: &[&str] = &[
     "api_key_cyber_access_programs",
     "api_key_model_discovery",
     "auth_elicitation",
     "goals",
+    "mcp_connection_sharing",
+    "mcp_lazy_stdio_startup",
+    "mcp_shared_repl_cwd",
     "mentions_v2",
     "sleep_tool",
     "view_image",
