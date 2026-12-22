@@ -50,8 +50,25 @@ Request: `{"profile": "implement", "write": true}`.
 - Refusals that prove the row cannot start now keep their existing codes:
   `quota_exhausted`, `owner_excluded`, `no_eligible_account` and
   `binding_cooldown`. The client may try another row only after one of them.
+- An account that current pace verifiably blocks (exhausted, owner reserve) is never
+  a candidate, whatever the plain snapshot says. If only such accounts remain, the
+  refusal is `quota_exhausted`; if an account without usable pace remains too, it is
+  `quota_unavailable`.
 - `selection` is validated: known tier, labels in the Stats label syntax,
   exactly seven finite probabilities from 0 to 1.
+
+### Ownership and unclear outcomes
+
+Run owns an accepted call. It keeps its control slot and runs to the end when the
+client stops waiting or disconnects, so an admitted agent always reaches its
+supervisor. A wait that ends first is error -32002.
+
+Only these answers prove that the call admitted nothing: the four row refusals,
+`quota_unavailable`, `selection_busy`, `request_expired`, `RequestConflict`,
+`CapacityExhausted`, `Unsupported`, `ValidationError`, `PathEscapeError`, and the
+protocol errors -32001, -32600, -32601, -32602 and -32700. A failure after the
+admission committed never uses one of them. Every other error, a timeout or a lost
+connection leaves the outcome unknown; repeat the same `request_id` and `request`.
 
 ### Replay
 
@@ -59,9 +76,15 @@ Run computes the digest from `request` alone, never from `choice` or `selection`
 and checks it before and inside the admission transaction. The same owner,
 `request_id` and `request` return the committed start with `created: false` and
 its original choice, also when two concurrent calls chose different rows.
-A different `request`, or a `request_id` already used by `start`, is a conflict.
+A different `request` is a conflict. So is a `request_id` that a plain `start` of
+the same orchestrator session already used, while that agent is in history. Keys of
+plain starts in other sessions or without an orchestrator are separate.
+In the other direction a plain `start` with a `request_id` for which the same owner
+has a stored choice is a conflict from any session, also after the execution left
+history, unless it replays an earlier plain start.
 If the execution has left history but its choice is still kept, the error is
-`request_expired`; nothing is started.
+`request_expired`; nothing is started. Once the choice itself has expired, after 90
+days, the key is free again.
 
 ## `selected_start`
 
@@ -91,7 +114,7 @@ the verdict on the result, and is allowed for every start.
 
 - It is stored on the verdict and copied with it to `model_choices`, whichever
   execution of the agent was rated, in the same transaction.
-- Omitting it keeps the stored value. It takes part in the "nothing changed" check.
+- Omitting it keeps the stored value, both the execution's and the choice's. It takes part in the "nothing changed" check.
 - It is not exported to Stats.
 
 ## `selection_examples`
