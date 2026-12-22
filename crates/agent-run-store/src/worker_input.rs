@@ -3,7 +3,7 @@
 //! An instruction is one `commands` row. Its receipt tells the caller where the
 //! instruction is now and, once it is over, how it ended.
 
-use agent_run_config::provider_config::ProviderConfig;
+use agent_run_config::provider_config::{MemoryBrief, ProviderConfig};
 use agent_run_domain::{
     Error, Result,
     bridge::BridgeOwner,
@@ -19,6 +19,9 @@ pub const ROUTE_EVENT: &str = "worker_input_route";
 
 /// Admission event of an execution admitted with the `bridge` input setting.
 const SETTING_EVENT: &str = "worker_input_setting";
+
+/// Admission event that holds the `[memory_brief]` keys left out of the identity.
+const BRIEF_EVENT: &str = "memory_brief_setting";
 
 /// Event that records Bridge's confirmation that it closed the delivery scope of
 /// an ended execution.
@@ -456,13 +459,17 @@ pub fn unretired_scopes(
     Ok(found)
 }
 
-/// Keeps the input setting out of the launch identity an admission stores.
+/// Keeps settings unknown to releases up to 0.40.0 out of the launch identity an
+/// admission stores.
 ///
-/// Releases up to 0.40.0 refuse an identity with an unknown key, so the
-/// `bridge` setting becomes an event of the execution instead; the default is
-/// never written. A continuation inherits the setting of `parent`. Runs in the
+/// Those releases refuse an identity with an unknown key, so `delivery.bridge`'s
+/// `worker_input` and `[memory_brief]`'s `delivery` and `pull_generation` become
+/// events of the execution instead; defaults are never written. A continuation
+/// inherits the input setting of `parent`, while its admission already carries
+/// the parent's brief keys in `identity` (see [`brief_setting`]). A brief left at
+/// its defaults is dropped whole, as those releases write it. Runs in the
 /// admission transaction after the execution was inserted and leaves `identity`
-/// as given when it names no setting.
+/// as given when it names no such setting.
 ///
 /// # Errors
 /// The identity's configuration is malformed, or the store cannot be written.
@@ -473,12 +480,29 @@ pub(crate) fn record_setting(
     identity: &Value,
 ) -> Result<()> {
     let mut stored = identity.clone();
-    let removed = stored
+    let route = stored
         .pointer_mut("/provider_config/delivery/bridge")
         .and_then(Value::as_object_mut)
         .and_then(|bridge| bridge.remove("worker_input"));
+    let mut brief = serde_json::Map::new();
+    if let Some(table) = stored
+        .pointer_mut("/provider_config/memory_brief")
+        .and_then(Value::as_object_mut)
+    {
+        for key in ["delivery", "pull_generation"] {
+            if let Some(value) = table.remove(key) {
+                brief.insert(key.into(), value);
+            }
+        }
+    }
+    if !brief.is_empty()
+        && let Some(config) = stored["provider_config"].as_object_mut()
+        && MemoryBrief::deserialize(&config["memory_brief"])?.is_default()
+    {
+        config.remove("memory_brief");
+    }
     let inherited = parent.map_or(Ok(false), |parent| bridge_setting(tx, parent))?;
-    if removed.is_some() {
+    if route.is_some() || !brief.is_empty() {
         stored["provider_config_snapshot"] =
             ProviderConfig::snapshot_document(&stored["provider_config"])?;
         tx.execute(
@@ -486,8 +510,11 @@ pub(crate) fn record_setting(
             params![serde_json::to_string(&stored)?, execution.as_str()],
         )?;
     }
-    if inherited || removed.as_ref().is_some_and(|value| value == "bridge") {
+    if inherited || route.as_ref().is_some_and(|value| value == "bridge") {
         crate::tx_event(tx, execution, SETTING_EVENT, None, None, &json!({}))?;
+    }
+    if !brief.is_empty() {
+        crate::tx_event(tx, execution, BRIEF_EVENT, None, None, &brief.into())?;
     }
     Ok(())
 }
@@ -498,6 +525,19 @@ pub fn bridge_setting(conn: &Connection, execution: &AgentId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=? AND kind=?)")?
         .query_row(params![execution.as_str(), SETTING_EVENT], |row| row.get(0))?)
+}
+
+/// The `[memory_brief]` keys the execution was admitted with that its stored
+/// identity leaves out, as one object to lay over that table; `None` when the
+/// identity is complete.
+pub fn brief_setting(conn: &Connection, execution: &AgentId) -> Result<Option<Value>> {
+    let data: Option<String> = conn
+        .prepare_cached(
+            "SELECT data_json FROM events WHERE agent_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(params![execution.as_str(), BRIEF_EVENT], |row| row.get(0))
+        .optional()?;
+    Ok(data.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
 /// Reads all open instructions, or only `command`.

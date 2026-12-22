@@ -125,6 +125,29 @@ pub struct ProviderLaunchIdentity {
 }
 
 impl ProviderLaunchIdentity {
+    /// [`Self::read`] completed with the `[memory_brief]` keys that admission
+    /// stored beside the identity. Every reader that renders, launches or
+    /// continues from the frozen configuration needs them; the plain read
+    /// lacks who delivers the project brief and the hooks' Pull generation.
+    ///
+    /// # Errors
+    /// As [`Self::read`], or the stored keys cannot be read or applied.
+    pub fn read_launch(row: &Record, conn: &rusqlite::Connection) -> Result<Self> {
+        let mut identity = Self::read(row)?;
+        if let Some(Value::Object(kept)) =
+            agent_run_store::worker_input::brief_setting(conn, &row.id)?
+        {
+            let mut brief = serde_json::to_value(&identity.provider_config.memory_brief)?;
+            let table = brief
+                .as_object_mut()
+                .ok_or_else(|| invalid("frozen memory brief is not a table"))?;
+            table.extend(kept);
+            identity.provider_config.memory_brief = serde_json::from_value(brief)?;
+            identity.provider_config_snapshot = identity.provider_config.snapshot()?;
+        }
+        Ok(identity)
+    }
+
     /// Reads an explicit v2 identity, verifies its original immutable raw
     /// configuration/replay proofs, then projects retired clocks out in memory.
     /// Remaining grants and normalized settings remain exact; historical bytes
@@ -2000,7 +2023,10 @@ impl Service {
         restart_id: Option<i64>,
         recover_after_crash: bool,
     ) -> Result<Value> {
-        let frozen = ProviderLaunchIdentity::read(parent)?;
+        let row = parent.clone();
+        let frozen = self
+            .read(move |store| ProviderLaunchIdentity::read_launch(&row, store.conn()))
+            .await?;
         let mut request = frozen.provider_request.clone();
         scope.apply(&mut request);
         request.task = task;

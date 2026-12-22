@@ -8500,6 +8500,38 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
     run_to_end(home, &old_grandchild).await;
     assert_eq!(event(&old_grandchild), delivered("resume"));
     assert_eq!(runs(), 3);
+
+    // Release 0.40.0 knows four `[memory_brief]` keys and refuses any other.
+    let stored =
+        |id: &AgentId| row(id).identity.unwrap()["provider_config"]["memory_brief"].clone();
+    for id in [&old, &old_child, &new, &new_child, &old_grandchild] {
+        let kept = stored(id);
+        let keys: Vec<&str> = kept
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["binary", "budget_bytes", "enabled", "timeout_ms"]);
+    }
+
+    // With only the keys it does not know, the whole table goes, as it writes it.
+    script("bridge-hook", "echo \"ignored a malformed $3 value\" >&2");
+    edit_config(home, |config| {
+        config.as_table_mut().unwrap().insert(
+            "memory_brief".into(),
+            toml::toml! { delivery = "bridge" pull_generation = 8 }.into(),
+        );
+    });
+    let plain = start("plain").await;
+    run_to_end(home, &plain).await;
+    let plain_child = resume(&plain, "plain-child").await;
+    run_to_end(home, &plain_child).await;
+    for (id, trigger) in [(&plain, "start"), (&plain_child, "resume")] {
+        assert_eq!(stored(id), serde_json::Value::Null);
+        assert_eq!(event(id), delegated(trigger));
+        assert!(rendered(id).contains("--pull-gen 8"));
+    }
 }
 
 /// Claude Code start and resume across the delivery switch.

@@ -111,8 +111,12 @@ The delivery choice, the generation and the rendered hook are frozen with the
 lineage's provider configuration and native home. Resumes and automatic
 continuations keep them after the current configuration changes, in either
 direction. A lineage from before the switch keeps the Run path until it ends.
-A release older than this setting cannot read the configuration of a lineage
-launched with a non-default value.
+Releases up to 0.40.0 know neither `delivery` nor `pull_generation`. Admission
+therefore keeps both out of the stored launch identity, in one
+`memory_brief_setting` event, so those releases still read such executions. They
+refuse a configuration file that contains either key, and they refuse to start a
+continuation of a lineage launched with either (`provider configuration changed
+since admission`): its sealed home names a configuration they cannot express.
 
 ### Managed Pool and research launches
 

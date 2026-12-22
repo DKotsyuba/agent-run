@@ -1343,7 +1343,7 @@ pub async fn relocate_retained_home_on<B: crate::runtime_storage::LayoutBackend>
             .and_then(serde_json::Value::as_str)
             .map(std::path::PathBuf::from)
     });
-    let identity = match ProviderLaunchIdentity::read(&row) {
+    let identity = match ProviderLaunchIdentity::read_launch(&row, &store.reader().conn) {
         Ok(identity) => identity,
         Err(error) => return Ok(skip(recorded_home.as_deref(), error.to_string())),
     };
@@ -1433,7 +1433,8 @@ pub async fn consolidate_retained_native_on<B: crate::runtime_storage::LayoutBac
         .reader()
         .get(agent)
         .map_err(|error| error.to_string())?;
-    let identity = ProviderLaunchIdentity::read(&row).map_err(|error| error.to_string())?;
+    let identity = ProviderLaunchIdentity::read_launch(&row, &store.reader().conn)
+        .map_err(|error| error.to_string())?;
     let Some(runtime_home) = identity.runtime_home.clone() else {
         return Err("recorded identity has no sealed runtime home".into());
     };
@@ -1682,7 +1683,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         return cancelled_before_spawn(id, store).await;
     }
     let mut row = store.get(id)?;
-    let mut identity = ProviderLaunchIdentity::read(&row)?;
+    let mut identity = ProviderLaunchIdentity::read_launch(&row, &store.conn)?;
     let app_home = match &identity.system_route {
         Some(route) => {
             let private_home = system_private_home(route)?;
