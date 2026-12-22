@@ -301,4 +301,7 @@ pub fn curated_shape_small(pack_bytes: u64) -> CuratedShape {
         pack_bytes,
     }
 }
+
+/// Synthetic harness hosts.
+pub mod active_host;
 pub mod writer;

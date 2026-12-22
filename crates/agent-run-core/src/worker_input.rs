@@ -565,4 +565,6 @@ impl<'a> Pass<'a> {
 }
 
 #[cfg(test)]
+mod joint;
+#[cfg(test)]
 mod tests;
