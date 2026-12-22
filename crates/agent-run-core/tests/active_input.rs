@@ -328,7 +328,7 @@ impl Bridge {
             open_inputs(&self.store().conn)
                 .unwrap()
                 .iter()
-                .any(|open| open.command == command && open.input.is_some())
+                .any(|(open, row)| *open == command && row.as_ref().unwrap().input.is_some())
         })
         .await;
         command
@@ -556,26 +556,27 @@ async fn death_after_the_write_never_repeats_it() {
         })
         .await;
         let mut store = rig.home.store();
-        let [open] = &open_inputs(&store.conn).unwrap()[..] else {
+        let [(command, Ok(open))] = &open_inputs(&store.conn).unwrap()[..] else {
             panic!("{host:?}: one open instruction");
         };
         assert_eq!(open.write, OpenWrite::Live);
         let (event, scope) = (
-            worker_input::event_id(&id, open.command),
+            worker_input::event_id(&id, *command),
             worker_input::scope(&id),
         );
         let again = store
             .begin_command_write(&id, "attempt", &event, Some(&scope))
             .unwrap();
         let interrupted = WriteStart::Interrupted {
-            command_id: open.command,
+            command_id: *command,
         };
         assert_eq!(again, interrupted, "{host:?}");
         store
             .conn
             .execute("UPDATE attempts SET ownership_active=0", [])
             .unwrap();
-        assert_eq!(open_inputs(&store.conn).unwrap()[0].write, OpenWrite::Lost);
+        let (_, open) = open_inputs(&store.conn).unwrap().remove(0);
+        assert_eq!(open.unwrap().write, OpenWrite::Lost);
         rig.stop().await;
     }
 }

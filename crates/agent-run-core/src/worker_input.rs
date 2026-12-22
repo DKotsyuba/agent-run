@@ -18,7 +18,8 @@ use agent_run_store::{
     ops::UpdateInput,
     worker_input::{
         BridgeEnd, HandedInput, InputChange, InputDelivery, InputKind, InputTarget, InputWait,
-        OpenInput, OpenWrite, ROUTE_EVENT, Route, open_inputs, route, subject,
+        OpenInput, OpenWrite, ROUTE_EVENT, Route, bridge_route_live, open_inputs, route, subject,
+        unsettled_before,
     },
 };
 use bridge_sdk::{
@@ -28,7 +29,6 @@ use bridge_sdk::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    os::unix::net::UnixStream,
     path::Path,
     time::{Duration, Instant},
 };
@@ -135,11 +135,12 @@ const END_BUDGET: Duration = Duration::from_secs(600);
 pub struct InputBroker {
     /// Last status read or publication per open command.
     checked: HashMap<i64, Instant>,
-    /// First pass that got no end from Bridge, per command of an ended execution.
+    /// First Bridge question per command of an ended execution.
     ending: HashMap<i64, Instant>,
-    /// Instructions ended as unknown whose scope Bridge has not retired yet.
-    /// Retiring it keeps them out of a later execution of the same session.
-    unretired: Vec<(HandedInput, InputTarget)>,
+    /// Unreadable instructions that were reported once.
+    reported: HashSet<i64>,
+    /// The last pass found no Bridge launch running and nothing open.
+    quiet: bool,
 }
 
 /// What one pass did with one instruction.
@@ -153,49 +154,76 @@ enum Step {
 impl InputBroker {
     /// Publishes and ends open instructions, oldest first; returns the number changed.
     ///
-    /// One steer per execution is open at Bridge at a time, so steers keep their
-    /// order. Bridge failures leave an instruction open and are not errors here;
-    /// after one the pass makes no further Bridge calls. Store errors end it.
+    /// One instruction of a kind per execution is open at Bridge at a time. So
+    /// steers keep their order, and Bridge never joins two of them in one message,
+    /// which would name neither to the carrier. Bridge failures leave an
+    /// instruction open and are not errors here; after one the pass makes no
+    /// further Bridge calls. An unreadable instruction is reported once and
+    /// skipped. Store errors end the pass.
+    ///
+    /// Without a running Bridge launch or an open instruction the pass only checks
+    /// for a new launch.
     pub async fn tick(&mut self, service: &Service) -> Result<usize> {
-        let open = service.read(|store| open_inputs(store.conn())).await?;
+        let quiet = self.quiet;
+        let (live, rows) = service
+            .read(move |store| {
+                let live = bridge_route_live(store.conn())?;
+                let rows = if live || !quiet {
+                    open_inputs(store.conn())?
+                } else {
+                    Vec::new()
+                };
+                Ok((live, rows))
+            })
+            .await?;
+        // One more pass follows the end of the last launch.
+        self.quiet = !live && rows.is_empty();
         self.checked
-            .retain(|command, _| open.iter().any(|input| input.command == *command));
+            .retain(|command, _| rows.iter().any(|(open, _)| open == command));
         self.ending
             .retain(|command, _| self.checked.contains_key(command));
-        if open.is_empty() && self.unretired.is_empty() {
+        if rows.is_empty() {
             return Ok(0);
         }
-        let config = service
-            .current_provider_config()
-            .ok()
-            .and_then(|(config, _)| config.delivery.bridge);
-        let mut pass = Pass {
-            service,
-            config,
-            bridge_down: false,
-        };
-        while let Some((input, target)) = self.unretired.last() {
-            if pass.status(input, target, true).await?.is_none() {
-                break;
+        let mut open = Vec::new();
+        for (command, row) in rows {
+            match row {
+                Ok(input) => open.push(input),
+                Err(error) => self.report(command, &error),
             }
-            self.unretired.pop();
         }
-        let mut busy: HashSet<AgentId> = HashSet::new();
+        let mut pass = Pass::new(service);
+        let mut busy: HashSet<(AgentId, InputKind)> = HashSet::new();
         let mut changed = 0;
         for mut input in open {
-            let steer = input
+            let lane = input
                 .input
                 .as_ref()
-                .is_some_and(|handed| handed.kind == InputKind::Steer);
-            let queued = steer && busy.contains(&input.execution);
-            let settled = self
+                .map(|handed| (input.execution.clone(), handed.kind));
+            let queued = lane.as_ref().is_some_and(|lane| busy.contains(lane));
+            let settled = match self
                 .advance(&mut pass, &mut input, queued, &mut changed)
-                .await?;
-            if steer && !settled {
-                busy.insert(input.execution);
-            }
+                .await
+            {
+                Err(error @ (crate::Error::Validation(_) | crate::Error::Conflict)) => {
+                    self.report(input.command, &error);
+                    false
+                }
+                settled => settled?,
+            };
+            busy.extend(lane.filter(|_| !settled));
         }
         Ok(changed)
+    }
+
+    /// Names one instruction that cannot be processed in the service log, once.
+    fn report(&mut self, command: i64, error: &crate::Error) {
+        if self.reported.insert(command) {
+            eprintln!(
+                "worker_input maintenance failed: command={command} error={}",
+                error.public().kind
+            );
+        }
     }
 
     /// Moves one instruction as far as it gets now; returns whether it is over.
@@ -291,31 +319,63 @@ impl InputBroker {
                 waiting: None,
             })));
         }
-        if self
-            .checked
-            .get(&open.command)
-            .is_some_and(|at| at.elapsed() < STATUS_INTERVAL)
+        // The end of the execution is worth a question at once: its scope must be
+        // retired before the session is continued.
+        let first = open.terminal && !self.ending.contains_key(&open.command);
+        if !first
+            && self
+                .checked
+                .get(&open.command)
+                .is_some_and(|at| at.elapsed() < STATUS_INTERVAL)
         {
             return Ok(Step::Unchanged);
         }
         self.checked.insert(open.command, Instant::now());
         let status = pass.status(input, target, open.terminal).await?;
-        let answered = status.is_some();
         if let Some(end) = status.and_then(|event| bridge_end(event.as_ref(), input, open.terminal))
         {
             return settle(end);
         }
-        let ending = open
-            .terminal
-            .then(|| *self.ending.entry(open.command).or_insert_with(Instant::now));
-        if ending.is_none_or(|since| since.elapsed() < END_BUDGET) {
+        if !open.terminal {
             return Ok(Step::Unchanged);
         }
-        if !answered {
-            self.unretired.push((input.clone(), target.clone()));
+        let since = self.ending.entry(open.command).or_insert_with(Instant::now);
+        if since.elapsed() < END_BUDGET {
+            return Ok(Step::Unchanged);
         }
         settle(BridgeEnd::Unknown)
     }
+}
+
+/// Longest delay of a launch by [`retire_before`].
+const RETIRE_BUDGET: Duration = Duration::from_secs(5);
+
+/// Keeps instructions of the executions that `execution` continues out of it.
+///
+/// Call before its supervisor starts. Bridge addresses the native session, which
+/// the continuation shares, and a hook would deliver an old instruction there. The
+/// scopes stay open when Bridge does not answer in time; the launch goes on, and
+/// the next pass over the still open instructions retires them.
+///
+/// # Errors
+/// Only a store that cannot be read.
+pub(crate) async fn retire_before(service: &Service, execution: &AgentId) -> Result<()> {
+    let id = execution.clone();
+    let earlier = service
+        .read(move |store| unsettled_before(store.conn(), &id))
+        .await?;
+    if earlier.is_empty() {
+        return Ok(());
+    }
+    let mut pass = Pass::new(service);
+    let retire = async {
+        for (input, target) in &earlier {
+            // An instruction that names no valid event was never published.
+            let _ = pass.status(input, target, true).await;
+        }
+    };
+    let _ = tokio::time::timeout(RETIRE_BUDGET, retire).await;
+    Ok(())
 }
 
 /// Records why an instruction waits, unless that is already recorded.
@@ -385,7 +445,19 @@ struct Pass<'a> {
     bridge_down: bool,
 }
 
-impl Pass<'_> {
+impl<'a> Pass<'a> {
+    /// Starts a pass with the current Bridge configuration.
+    fn new(service: &'a Service) -> Self {
+        Self {
+            service,
+            config: service
+                .current_provider_config()
+                .ok()
+                .and_then(|(config, _)| config.delivery.bridge),
+            bridge_down: false,
+        }
+    }
+
     /// Commits one change; false when the instruction no longer takes it.
     async fn store(&self, open: &OpenInput, change: InputChange) -> Result<bool> {
         self.service
@@ -426,17 +498,7 @@ impl Pass<'_> {
         &mut self,
         execution: &AgentId,
     ) -> Result<std::result::Result<InputTarget, InputWait>> {
-        let owner = self
-            .call(|config| {
-                let owner = bridge::owner(config)?;
-                // Tells an unreachable Bridge from a session it does not know.
-                Ok(UnixStream::connect(&config.registration_socket)
-                    .is_ok()
-                    .then_some(owner))
-            })
-            .await?
-            .flatten();
-        let Some(owner) = owner else {
+        let Some(owner) = self.call(bridge::owner).await? else {
             return Ok(Err(InputWait::BridgeUnavailable));
         };
         let (service, id) = (self.service.clone(), execution.clone());

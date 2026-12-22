@@ -651,7 +651,7 @@ fn instruction_waits_for_bridge_and_session() {
     assert_eq!(pass(&fixture), 0);
     assert_eq!(
         receipt_of(&fixture, command)["waiting"],
-        "bridge_unavailable"
+        "waiting_for_session"
     );
     let bridge = Bridge::start(home);
     bridge.with(|state| state.registered = false);
@@ -674,7 +674,7 @@ fn instruction_waits_for_bridge_and_session() {
 }
 
 /// Bridge that never answers for an ended worker leaves the instruction as
-/// unknown after the budget. Its scope is retired once Bridge is back.
+/// unknown after the budget. Continuing the worker retires its scope first.
 #[test]
 fn ended_worker_without_bridge_is_closed_as_unknown() {
     let fixture = worker();
@@ -697,12 +697,140 @@ fn ended_worker_without_bridge_is_closed_as_unknown() {
             json!({"accepted":null,"reason":"bridge_outcome_unknown"})
         );
         let bridge = Bridge::start(home);
-        assert_eq!(broker.tick(&service).await.unwrap(), 0);
+        let next = continued(&fixture);
+        retire_before(&service, &next).await.unwrap();
         assert_eq!(
             bridge.with(|state| state.retired.clone()),
             [worker_input::scope(&fixture.id)]
         );
-        assert!(broker.unretired.is_empty());
+    });
+}
+
+/// Admits an execution that continues the fixture's ended one.
+fn continued(fixture: &Fixture) -> AgentId {
+    let next: AgentId = "ag-20261018-000000-0123456789".parse().unwrap();
+    let store = fixture.store();
+    store
+        .conn
+        .execute_batch(&format!(
+            "CREATE TEMP TABLE next AS SELECT * FROM agents WHERE id='{0}';\
+             UPDATE next SET id='{next}',parent_agent_id='{0}',sequence=2,request_id=NULL,status='created';\
+             INSERT INTO agents SELECT * FROM next;",
+            fixture.id
+        ))
+        .unwrap();
+    next
+}
+
+/// The scope of an ended execution is retired before its continuation starts and
+/// at the first pass after the end, not only when the next status read is due.
+#[test]
+fn ended_execution_is_retired_at_once() {
+    for resumed in [false, true] {
+        let fixture = worker();
+        let home = fixture.temp.path();
+        let bridge = Bridge::start(home);
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        let mut broker = InputBroker::default();
+        block_on(async {
+            let writer = Harness::start(home);
+            let service = Service::new(home.to_owned()).with_writer(writer.broker());
+            broker.tick(&service).await.unwrap();
+            broker.tick(&service).await.unwrap();
+            assert!(bridge.with(|state| state.retired.is_empty()));
+            end_execution(&fixture);
+            if resumed {
+                let next = continued(&fixture);
+                retire_before(&service, &next).await.unwrap();
+            } else {
+                broker.tick(&service).await.unwrap();
+                assert_eq!(
+                    receipt_of(&fixture, command)["result"]["accepted"],
+                    json!(false)
+                );
+            }
+        });
+        assert_eq!(
+            bridge.with(|state| state.retired.clone()),
+            [worker_input::scope(&fixture.id)]
+        );
+    }
+}
+
+/// With Bridge taken out of the configuration, an ended worker's published
+/// instruction is closed as unknown after the budget, never as not delivered. An
+/// unreadable instruction beside it changes nothing.
+#[test]
+fn removed_bridge_closes_an_ended_worker_as_unknown() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let _bridge = Bridge::start(home);
+    let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+    pass(&fixture);
+    let store = fixture.store();
+    // The publication may have arrived without its reply.
+    store
+        .conn
+        .execute(
+            "UPDATE commands SET payload_json=json_remove(payload_json,'$.bridge.delivery.accepted')",
+            [],
+        )
+        .unwrap();
+    let broken = hand_over(&mut fixture.store(), &fixture.id, "broken");
+    store
+        .conn
+        .execute(
+            "UPDATE commands SET payload_json=json_set(payload_json,'$.bridge.kind','other') WHERE id=?",
+            [broken],
+        )
+        .unwrap();
+    let file = home.join("config.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    let kept = config.split("[delivery.bridge]").next().unwrap();
+    fs::write(&file, kept).unwrap();
+    end_execution(&fixture);
+    assert_eq!(pass(&fixture), 0);
+    let late = Instant::now().checked_sub(END_BUDGET).unwrap();
+    let mut broker = InputBroker::default();
+    broker.checked.insert(command, late);
+    broker.ending.insert(command, late);
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        assert_eq!(broker.tick(&service).await.unwrap(), 1);
+    });
+    assert_eq!(
+        receipt_of(&fixture, command)["result"],
+        json!({"accepted":null,"reason":"bridge_outcome_unknown"})
+    );
+    assert!(broker.reported.contains(&broken));
+}
+
+/// Without a Bridge launch the broker stops reading instructions, and a new
+/// launch wakes it again.
+#[test]
+fn broker_rests_without_a_bridge_launch() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let _bridge = Bridge::start(home);
+    let id = &fixture.id;
+    let route = |route: &str| {
+        let value = json!({"route":route});
+        let store = fixture.store();
+        store.event(id, worker_input::ROUTE_EVENT, &value).unwrap();
+    };
+    route("direct");
+    let mut broker = InputBroker::default();
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        assert_eq!(broker.tick(&service).await.unwrap(), 0);
+        assert!(broker.quiet);
+        route("bridge");
+        let command = hand_over(&mut fixture.store(), id, "go on");
+        assert!(broker.tick(&service).await.unwrap() > 0);
+        assert!(!broker.quiet);
+        assert_eq!(receipt_of(&fixture, command)["state"], "claimed");
     });
 }
 
@@ -733,6 +861,8 @@ fn unpublished_instruction_is_addressed_again() {
         let input = worker_input::open_inputs(&store.conn)
             .unwrap()
             .remove(0)
+            .1
+            .unwrap()
             .input;
         let target = input.unwrap().delivery.target.unwrap();
         assert_eq!(target.owner.credential_sha256 == "old", arrived);

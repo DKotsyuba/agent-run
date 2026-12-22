@@ -76,6 +76,38 @@ fn repeated_request_returns_the_first_command() {
     assert_eq!(commands(&store, &id), 1);
 }
 
+/// A repeat after a resume finds the instruction the earlier execution got, on
+/// the direct route too; another text under the same identity still conflicts.
+#[test]
+fn repeated_request_finds_the_instruction_of_an_earlier_execution() {
+    for route in ["direct", "bridge"] {
+        let home = common::Home::new();
+        let (mut store, first) = launched(&home, Some(route));
+        let receipt = store.enqueue(&first, "steer", &steer("go on")).unwrap();
+        store
+            .finish(&first, &Outcome::failure("fixture"), None, None)
+            .unwrap();
+        let mut parent = first.clone();
+        for sequence in [2, 3] {
+            let id = launched(&home, Some(route)).1;
+            store
+                .conn
+                .execute(
+                    "UPDATE agents SET root_agent_id=?,parent_agent_id=?,sequence=? WHERE id=?",
+                    rusqlite::params![first.as_str(), parent.as_str(), sequence, id.as_str()],
+                )
+                .unwrap();
+            parent = id;
+        }
+        let repeated = store.enqueue(&parent, "steer", &steer("go on")).unwrap();
+        assert_eq!(repeated["command_id"], receipt["command_id"], "{route}");
+        assert_eq!(repeated["agent_id"], json!(first), "{route}");
+        assert_eq!(commands(&store, &parent), 0);
+        let error = store.enqueue(&parent, "steer", &steer("stop")).unwrap_err();
+        assert_eq!(error.machine_code().as_str(), "RequestConflict");
+    }
+}
+
 /// One retry identity never covers two different texts.
 #[test]
 fn repeated_request_with_other_text_conflicts() {
@@ -594,8 +626,38 @@ fn open_write(store: &Store) -> Vec<OpenWrite> {
     worker_input::open_inputs(&store.conn)
         .unwrap()
         .iter()
-        .map(|open| open.write)
+        .map(|(_, open)| open.as_ref().unwrap().write)
         .collect()
+}
+
+/// An unreadable instruction is named and hides no other. A launch that ended
+/// with nothing open needs no broker.
+#[test]
+fn unreadable_instruction_hides_no_other() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let broken = handed(&mut store, &id, "one");
+    let good = handed(&mut store, &id, "two");
+    store
+        .conn
+        .execute(
+            "UPDATE commands SET payload_json=json_set(payload_json,'$.bridge.kind','other') WHERE id=?",
+            [broken],
+        )
+        .unwrap();
+    let open = worker_input::open_inputs(&store.conn).unwrap();
+    assert!(
+        matches!(&open[..], [(first, Err(_)), (second, Ok(_))] if (*first, *second) == (broken, good))
+    );
+    assert!(worker_input::bridge_route_live(&store.conn).unwrap());
+    end(&store, &id);
+    assert!(!worker_input::bridge_route_live(&store.conn).unwrap());
+
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("direct"));
+    run(&mut store, &id, ATTEMPT);
+    assert!(!worker_input::bridge_route_live(&store.conn).unwrap());
 }
 
 /// A direct launch never enters the broker's list. Its instruction that was

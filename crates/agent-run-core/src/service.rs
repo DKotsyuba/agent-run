@@ -557,6 +557,7 @@ impl Service {
         let lookup = id.clone();
         let row = self.read(move |store| store.get(&lookup)).await?;
         let identity = ProviderLaunchIdentity::read(&row)?;
+        crate::worker_input::retire_before(self, id).await?;
         match (&self.system_launcher, identity.system_route) {
             (None, None) => supervisor::launch(&self.home, id, lane).await,
             (Some(launcher), Some(route)) => {

@@ -195,7 +195,7 @@ pub fn receipt(conn: &Connection, execution: &AgentId, command: i64) -> Result<V
 }
 
 /// What an instruction to a live worker is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputKind {
     /// The orchestrator's `steer`.
@@ -316,7 +316,7 @@ pub struct InputTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputWait {
-    /// Bridge does not know the worker's session yet.
+    /// The worker's session has no Bridge address yet.
     WaitingForSession,
     /// Bridge did not take the event; the same event is published again.
     BridgeUnavailable,
@@ -373,16 +373,58 @@ pub struct OpenInput {
     pub write: OpenWrite,
 }
 
+/// Whether an execution that has not ended uses the Bridge route.
+pub fn bridge_route_live(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.status IN ('created','starting','running','cancelling') \
+             AND (SELECT json_extract(e.data_json,'$.route') FROM events e \
+               WHERE e.agent_id=a.id AND e.kind=? ORDER BY e.seq DESC LIMIT 1)='bridge')",
+        )?
+        .query_row([ROUTE_EVENT], |row| row.get(0))?)
+}
+
 /// Lists the instructions of Bridge launches that the broker still has to end.
 ///
-/// Oldest first. A claimed instruction without a hand-over appears only after
-/// its execution ended, because until then the supervisor hands it over.
-pub fn open_inputs(conn: &Connection) -> Result<Vec<OpenInput>> {
+/// Oldest first, each with its command. An unreadable row is an error of its own
+/// and hides no other. A claimed instruction without a hand-over appears only
+/// after its execution ended, because until then the supervisor hands it over.
+pub fn open_inputs(conn: &Connection) -> Result<Vec<(i64, Result<OpenInput>)>> {
     read_open(conn, None)
 }
 
+/// Finds what Bridge may still hold for the executions that `execution` continues.
+///
+/// Returns one instruction with its target per earlier execution that has one
+/// open or possibly delivered. Retiring its scope keeps Bridge from delivering
+/// it to the continued session. An unreadable instruction is left out.
+pub fn unsettled_before(
+    conn: &Connection,
+    execution: &AgentId,
+) -> Result<Vec<(HandedInput, InputTarget)>> {
+    let mut statement = conn.prepare(
+        "WITH RECURSIVE line(id) AS (SELECT parent_agent_id FROM agents WHERE id=?1 UNION \
+         SELECT a.parent_agent_id FROM agents a JOIN line ON a.id=line.id) \
+         SELECT json_extract(c.payload_json,'$.bridge') FROM line JOIN commands c ON c.agent_id=line.id \
+         WHERE json_type(c.payload_json,'$.bridge.delivery.target')='object' \
+           AND json_type(c.result_json,'$.accepted') IS NOT 'true' \
+           AND json_type(c.result_json,'$.accepted') IS NOT 'false' \
+         GROUP BY c.agent_id",
+    )?;
+    let rows = statement.query_map([execution.as_str()], |row| row.get::<_, String>(0))?;
+    let mut found = Vec::new();
+    for row in rows {
+        if let Ok(input) = serde_json::from_str::<HandedInput>(&row?)
+            && let Some(target) = input.delivery.target.clone()
+        {
+            found.push((input, target));
+        }
+    }
+    Ok(found)
+}
+
 /// Reads all open instructions, or only `command`.
-fn read_open(conn: &Connection, command: Option<i64>) -> Result<Vec<OpenInput>> {
+fn read_open(conn: &Connection, command: Option<i64>) -> Result<Vec<(i64, Result<OpenInput>)>> {
     let only = if command.is_some() {
         "c.id=?2"
     } else {
@@ -412,17 +454,20 @@ fn read_open(conn: &Connection, command: Option<i64>) -> Result<Vec<OpenInput>> 
     rows.map(|row| {
         let (command, execution, payload, status, started, owned) = row?;
         let terminal = terminal(&status);
-        Ok(OpenInput {
-            execution: execution.parse()?,
-            command,
-            input: handed(&serde_json::from_str(&payload)?)?,
-            terminal,
-            write: match (started, owned && !terminal) {
-                (false, _) => OpenWrite::None,
-                (true, true) => OpenWrite::Live,
-                (true, false) => OpenWrite::Lost,
-            },
-        })
+        let open = || {
+            Ok(OpenInput {
+                execution: execution.parse()?,
+                command,
+                input: handed(&serde_json::from_str(&payload)?)?,
+                terminal,
+                write: match (started, owned && !terminal) {
+                    (false, _) => OpenWrite::None,
+                    (true, true) => OpenWrite::Live,
+                    (true, false) => OpenWrite::Lost,
+                },
+            })
+        };
+        Ok((command, open()))
     })
     .collect()
 }
@@ -723,12 +768,13 @@ impl crate::Store<'_> {
         change: &InputChange,
     ) -> Result<bool> {
         let tx = crate::writer::WriteTx::begin(&self.conn)?;
-        let Some(open) = read_open(&tx, Some(command))?
-            .into_iter()
-            .find(|open| open.execution == *execution)
-        else {
+        let Some((_, open)) = read_open(&tx, Some(command))?.pop() else {
             return Ok(false);
         };
+        let open = open?;
+        if open.execution != *execution {
+            return Ok(false);
+        }
         match change {
             InputChange::Delivery(delivery) => {
                 let mut input = open.input.ok_or(Error::Conflict)?;
