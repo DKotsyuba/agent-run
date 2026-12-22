@@ -112,7 +112,12 @@ Run as the worker, or confuse Run and Bridge peer and ancestry tests.
 
 `BRIDGE_NATIVE_OWNER_FEATURES` comes only from Agent Run. It drops any inherited
 value and sets `active_v1` beside `BRIDGE_NATIVE_OWNER_SOCKET` only for a launch
-that accepts Bridge input during an active turn.
+that accepts Bridge input during an active turn: one whose recorded route is
+`bridge`. Selecting `delivery.bridge.worker_input = "bridge"` needs
+`BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in the harness
+environment; a launch without them records `direct_no_carrier` and keeps the
+supervisor's own writes. See
+[Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 Before this change both harnesses inherited the worker capability in their own
 environment, and Claude Code passed it on to every Bash command. In system mode

@@ -271,10 +271,29 @@ acknowledgement or its evidence.
 ## Instructions through Bridge
 
 `delivery.bridge.worker_input` selects who writes instructions into live workers.
-`"direct"`, the default, keeps the supervisor's own writes. `"bridge"` is not
-available yet: configuration that selects it is refused, because the harness
-loops do not write through Bridge so far. The rest of this section describes the
-parts that are in place.
+`"direct"`, the default, keeps the supervisor's own writes. With `"bridge"`,
+Agent Bridge delivers the instructions of new launches: `steer`, restart
+warnings, wait results, process and native job notices, and health pings.
+`steer` and restart warnings are published as urgent. A changed setting never
+moves an existing execution.
+
+`"bridge"` needs:
+
+- `observation_token_file`, which looks up the worker's session. Configuration
+  without it is refused;
+- a project memory brief that Bridge delivers, or none: `[memory_brief]
+  delivery = "bridge"` or `enabled = false`. Run adds its own brief only to
+  input it writes itself, so configuration with a Run-delivered brief is
+  refused, and a resumed lineage whose frozen brief is Run-delivered stays on
+  the direct route;
+- a Bridge release that writes into a running turn, with producer grants for
+  urgent publication, delivery scopes, 64 KiB messages to an address and every
+  `agent-run.*` instruction kind;
+- the native owner settings in each harness environment, and the `bridge-hook`
+  (OpenCode: the Bridge lifecycle plugin) that registers the worker's session.
+
+`agent-run doctor` reports what it can check of this list. It cannot see whether
+the installed Bridge release writes into a running turn.
 
 The launch records the route in one `worker_input_route` event, and a relaunch
 of the same execution keeps it. With `"bridge"` selected, a launch without an
@@ -290,10 +309,21 @@ scope `agent-run:input:<execution>`, the kind, the text and an optional expiry.
 
 The broker runs one pass a second over open instructions. It records the
 session address before the first publication, publishes the frozen event and
-records custody, so a crash at any point repeats the identical event. Only one
-steer per execution is open at Bridge, which keeps steers in order. Bridge then
-calls the supervisor's owner socket. The supervisor commits `write_started`
-before its single native write and the result after it.
+records custody, so a crash at any point repeats the identical event. Until
+Bridge holds the event, a changed session address or credential addresses the
+same event identity again, after a status read. One instruction of each kind per
+execution is open at Bridge. This keeps each kind in order, and Bridge never
+joins two instructions into one message, which would name neither to the
+supervisor. An execution that continues an earlier one retires the earlier
+scopes before it starts, waiting at most five seconds for Bridge.
+
+Bridge then calls the supervisor's owner socket. The supervisor rechecks expiry,
+cancellation and `finish`, commits `write_started` before its single native
+write and commits the result after it. A write that the harness refused, or that
+never left the supervisor, reopens the instruction, and Bridge's final state
+ends it. When the start cannot be recorded, nothing is written and the
+instruction goes back to Bridge. When the result cannot be recorded, the run
+ends.
 
 An instruction ends in one of three ways:
 
@@ -304,8 +334,13 @@ An instruction ends in one of three ways:
   the execution has ended it first retires the scope, which stops every delivery
   Bridge has not begun.
 
-While Bridge is unreachable an open instruction waits. A stored result is never
-replaced and an event with a started write is never written again.
+While Bridge is unreachable an instruction of a running worker waits. Once the
+execution has ended, an instruction that Bridge cannot account for within 600
+seconds ends with `accepted:null`, also when `delivery.bridge` was removed from
+the configuration; the clock starts again with the service. A stored
+instruction that cannot be read is reported once in the service log and skipped.
+A stored result is never replaced, and an event with a started write is never
+written again.
 
 ## Capacity and diagnostics
 

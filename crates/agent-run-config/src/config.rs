@@ -371,14 +371,9 @@ impl BridgeDelivery {
         {
             return Err(invalid("invalid delivery.bridge deployment configuration"));
         }
-        if self.worker_input == WorkerInput::Bridge {
-            if self.observation_token_file.is_none() {
-                return Err(invalid(
-                    "delivery.bridge.worker_input = \"bridge\" needs observation_token_file",
-                ));
-            }
+        if self.worker_input == WorkerInput::Bridge && self.observation_token_file.is_none() {
             return Err(invalid(
-                "delivery.bridge.worker_input = \"bridge\" is not available in this release; use \"direct\"",
+                "delivery.bridge.worker_input = \"bridge\" needs observation_token_file",
             ));
         }
         Ok(())
@@ -1104,10 +1099,10 @@ pub fn native_settings(kind: Adapter, settings: &BTreeMap<String, toml::Value>) 
 mod bridge_store_tests {
     use super::{BridgeDelivery, WorkerInput};
 
-    /// The default stays direct and invisible in snapshots; Bridge input is
-    /// refused with a reason the operator can act on, not accepted half-working.
+    /// The default stays direct and invisible in snapshots. Bridge input needs
+    /// the token that looks up worker sessions.
     #[test]
-    fn worker_input_defaults_to_direct_and_refuses_bridge() {
+    fn worker_input_defaults_to_direct_and_bridge_needs_an_observer() {
         let base = "
 registration_socket = '/bridge/registration.sock'
 core_socket = '/bridge/core.sock'
@@ -1122,17 +1117,14 @@ codex_store = 'main'
             let stored = serde_json::to_value(&bridge).unwrap();
             assert!(stored.get("worker_input").is_none());
         }
-        for (text, reason) in [
-            ("worker_input = 'bridge'", "observation_token_file"),
-            (
-                "worker_input = 'bridge'\nobservation_token_file = '/protected/observer'",
-                "not available in this release",
-            ),
-        ] {
-            let bridge: BridgeDelivery = toml::from_str(&format!("{base}{text}")).unwrap();
-            let error = bridge.validate().unwrap_err().to_string();
-            assert!(error.contains(reason), "{error}");
-        }
+        let bridge: BridgeDelivery =
+            toml::from_str(&format!("{base}worker_input = 'bridge'")).unwrap();
+        let error = bridge.validate().unwrap_err().to_string();
+        assert!(error.contains("observation_token_file"), "{error}");
+        let text = "worker_input = 'bridge'\nobservation_token_file = '/protected/observer'";
+        let bridge: BridgeDelivery = toml::from_str(&format!("{base}{text}")).unwrap();
+        bridge.validate().unwrap();
+        assert_eq!(bridge.worker_input, WorkerInput::Bridge);
         assert!(toml::from_str::<BridgeDelivery>(&format!("{base}worker_input = 'auto'")).is_err());
     }
 

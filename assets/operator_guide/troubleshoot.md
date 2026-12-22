@@ -116,8 +116,10 @@ Repeat the same `steer` with its `request_id` to read the current receipt. On
 the `bridge` route `waiting` names the cause. `bridge_unavailable`: Bridge did
 not take the instruction; Run publishes it again and never writes it directly.
 `waiting_for_session`: Bridge does not know the worker's session; check the
-`bridge-hook` of its harness. A result with `accepted: null` means the worker may
-have received the instruction. Read its transcript before sending it again.
+`bridge-hook` or OpenCode plugin of its harness. A result with `accepted: null`
+means the worker may have received the instruction. Read its transcript before
+sending it again. Run never sends it again itself. An instruction also stays
+`pending` while an earlier one of the same kind is open.
 
 Doctor checks this route only when `worker_input = "bridge"` is selected. Its
 `worker_input_*` findings name missing Bridge features and grants, harness

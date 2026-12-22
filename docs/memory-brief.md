@@ -138,6 +138,10 @@ A launch that would get no brief because it lacks a usable hook is refused
 before its engine starts. `enabled = false` turns the brief off for every
 launch. OpenCode workers receive no brief on either path.
 
+`delivery.bridge.worker_input = "bridge"` requires this delivery or
+`enabled = false`; see
+[Instructions through Bridge](architecture.md#instructions-through-bridge).
+
 ## Events and configuration
 
 Each decision is a `memory_brief_v1` event:

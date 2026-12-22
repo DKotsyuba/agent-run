@@ -28,10 +28,19 @@ refuses a hook older than Agent Bridge 0.11.0 and never falls back. The choice
 is frozen per lineage.
 
 `[delivery.bridge] worker_input = "direct"` is the default: the supervisor
-writes `steer` and other instructions to the harness itself. The value
-`"bridge"` is reserved for delivery through Agent Bridge and is refused in this
-release. A changed value applies to new launches only. An older Run release
-refuses a configuration that contains the key, so remove it before a rollback.
+writes `steer` and other instructions to the harness itself. With `"bridge"`,
+Agent Bridge delivers them. It needs `observation_token_file`; `[memory_brief]
+delivery = "bridge"` or `enabled = false`; a Bridge release that writes into a
+running turn, with grants for urgent publication, delivery scopes, 64 KiB
+messages to an address and every `agent-run.*` instruction kind; and, per
+harness, the native owner settings and the `bridge-hook` or OpenCode plugin.
+Run `agent-run doctor` after selecting it. Launches without an owner socket
+stay direct: runs without an explicit finish, research-only and IPC-isolated
+roles and managed attempts. While such Bridge workers run and Bridge does not
+answer, `restart` refuses to begin; `restart --force` restarts anyway and
+interrupts them without a warning. A changed value applies to new launches
+only. An older Run release refuses a configuration that contains the key, so
+remove it before a rollback.
 
 ```toml
 schema_version = 2

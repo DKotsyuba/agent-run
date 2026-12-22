@@ -1246,14 +1246,16 @@ fn doctor_checks_only_a_selected_bridge_route() {
     }
     assert!(!detail.contains("delivery scopes"), "{detail}");
 
-    // Until the harness loops write through Bridge, no service loads the setting.
+    // A brief that Run adds to its own writes would never reach a Bridge worker.
     let path = home.join("config.toml");
     let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{text}worker_input='bridge'\n")).unwrap();
+    let error = ProviderConfig::load(home).unwrap_err().to_string();
+    assert!(error.contains("[memory_brief]"), "{error}");
     fs::write(
         &path,
         format!("{text}worker_input='bridge'\n[memory_brief]\nenabled=false\n"),
     )
     .unwrap();
-    let error = ProviderConfig::load(home).unwrap_err().to_string();
-    assert!(error.contains("not available in this release"), "{error}");
+    ProviderConfig::load(home).unwrap();
 }
