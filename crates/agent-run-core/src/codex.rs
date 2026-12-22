@@ -1376,6 +1376,7 @@ async fn run_inner(
     let mut native_owner = process.native_owner.take();
     let mut native_owner_v2 = process.native_owner_v2.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
+    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut idle = false;
     let mut closing_at: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -1442,22 +1443,33 @@ async fn run_inner(
                 continue;
             }
             call = agent_run_adapters::native_owner::Owner::receive(&mut native_owner) => {
-                use agent_run_adapters::{native_owner::Reply,io::RpcDisposition};
+                use agent_run_adapters::io::RpcDisposition;use crate::native_owner::{InputEnd,InputStart,begin_input,finish_input};
                 let id=call.request.call_id.clone();
                 if let Err(reply)=native_calls.reserve(&call.request) {call.answer(reply);continue;}
-                let refusal=crate::native_owner::refusal(process,store,logical_record,&call,Some(&tid),idle,closing_at.is_some()).unwrap_or(Some("unavailable"));
-                if let Some(reason)=refusal {let reply=Reply::unsent(&id,reason);native_calls.finish(reply.clone());call.answer(reply);continue;}
-                let old_turn=turn_id.clone();
-                let exchange=turn_input(process,&mut session,&tid,&mut turn_id,&mut idle,&call.request.text,record.request.effort.as_deref(),call.deadline).await;
-                let reply=match exchange {
-                    Ok(RpcDisposition::Replied(_)) if tokio::time::Instant::now()<call.deadline && turn_id!=old_turn && agent_run_adapters::native_owner::valid_id(&turn_id)=>Reply::accepted(&id,"codex_turn",&turn_id),
-                    Ok(RpcDisposition::Rejected{..}|RpcDisposition::UnsentPressure)=>Reply::unsent(&id,"unavailable"),
-                    _=>Reply::unknown(&id),
+                let own=match begin_input(process,store,logical_record,&call,Some(&tid),idle,closing_at.is_some()).await {
+                    InputStart::Answer(reply)=>{native_calls.finish(reply.clone());call.answer(reply);continue;}
+                    InputStart::Write{instruction}=>instruction,
                 };
+                // Input into a running turn keeps the turn's id; only a started turn has a fresh one.
+                let steered=!idle;let old_turn=turn_id.clone();
+                let exchange=turn_input(process,&mut session,&tid,&mut turn_id,&mut idle,&call.request.text,record.request.effort.as_deref(),call.deadline).await;
+                let end=match &exchange {
+                    Ok(RpcDisposition::Replied(_)) if steered || (tokio::time::Instant::now()<call.deadline && turn_id!=old_turn && agent_run_adapters::native_owner::valid_id(&turn_id))=>InputEnd::Accepted{protocol:"codex_turn",native_id:&turn_id},
+                    Ok(RpcDisposition::Rejected{..})=>InputEnd::Rejected,
+                    Ok(RpcDisposition::UnsentPressure)=>InputEnd::Unsent,
+                    Ok(RpcDisposition::Uncertain(reason))=>InputEnd::Unknown{reason:reason.reason()},
+                    _=>InputEnd::Unknown{reason:"native_uncertain"},
+                };
+                let fragments=match &own {
+                    Some(own) if matches!(end,InputEnd::Accepted{..})=>own.fragments(process,store,&record.id)?,
+                    _=>Vec::new(),
+                };
+                let reply=finish_input(process,store,record,&id,own.as_ref().map(|own|own.command),end,Some(false),fragments).await?;
                 let accepted=reply.state=="accepted";let unknown=reply.state=="unknown";
                 native_calls.finish(reply.clone());call.answer(reply);
-                if unknown {native_owner.take();return Err(agent_run_domain::Error::NativeOwnerInputUncertain);}
-                if accepted {process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;}
+                // A turn start without an answer leaves the session state unknown; a steer does not.
+                if unknown && !steered {native_owner.take();return Err(agent_run_domain::Error::NativeOwnerInputUncertain);}
+                if accepted && own.is_none() {process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;}
                 continue;
             }
             event = process.next() => Some(event),
@@ -1528,7 +1540,8 @@ async fn run_inner(
                 let Some((cid, kind, payload)) = process
                     .observing(store.claim_command_for_turn(
                         &record.id,
-                        !record.request.explicit_finish || idle,
+                        // Bridge does the waiting for an idle worker.
+                        bridged || !record.request.explicit_finish || idle,
                     ))
                     .await?
                 else {
@@ -1614,18 +1627,19 @@ async fn run_inner(
                 if kind == "steer" {
                     let notice;
                     let text = if let Some(watch_id) = payload["process_watch_id"].as_str() {
-                        let completion =
-                            if let Some(attempt) = store.bound_attempt().filter(|_| idle) {
-                                agent_run_store::process_watches::claimed_completion(
-                                    store.conn(),
-                                    record.id.as_str(),
-                                    attempt,
-                                    cid,
-                                    watch_id,
-                                )?
-                            } else {
-                                None
-                            };
+                        let completion = if let Some(attempt) =
+                            store.bound_attempt().filter(|_| idle || bridged)
+                        {
+                            agent_run_store::process_watches::claimed_completion(
+                                store.conn(),
+                                record.id.as_str(),
+                                attempt,
+                                cid,
+                                watch_id,
+                            )?
+                        } else {
+                            None
+                        };
                         let Some(completion) = completion else {
                             process
                                 .observing(store.complete_command(
@@ -1658,7 +1672,11 @@ async fn run_inner(
                                     rendered.push_str("\nLabel: ");
                                     rendered.push_str(&process.screen_process_text(&label, 1, 128));
                                 }
-                                if let Some((path, tail)) = projection.output {
+                                if let Some((path, mut tail)) = projection.output {
+                                    if bridged {
+                                        // Otherwise the screen hides every colored line.
+                                        tail = agent_run_adapters::redact::plain_text(&tail);
+                                    }
                                     rendered = rendered.replacen("\nOutput: unavailable", "", 1);
                                     rendered.push_str("\nLog: ");
                                     rendered.push_str(&process.screen_process_text(&path, 1, 1024));
@@ -1702,7 +1720,12 @@ async fn run_inner(
                     } else {
                         commands::steer_text(&payload)
                     };
-                    if let Some(text) = text {
+                    if let (Some(text), true) = (text, bridged) {
+                        crate::worker_input::hand_over(
+                            process, store, &record.id, cid, &payload, text,
+                        )
+                        .await?;
+                    } else if let Some(text) = text {
                         // A pending post-compaction brief rides on this turn;
                         // the journaled user text stays the steering text.
                         let sent =

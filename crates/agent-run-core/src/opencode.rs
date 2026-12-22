@@ -987,6 +987,7 @@ async fn run_native(
         .await?;
     let mut native_owner = process.native_owner.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
+    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut seen = BTreeMap::new();
     let mut seen_context = BTreeSet::new();
     let mut idle = false;
@@ -1030,36 +1031,42 @@ async fn run_native(
         }
         tokio::select! {
             call = agent_run_adapters::native_owner::Owner::receive(&mut native_owner) => {
-                use agent_run_adapters::native_owner::Reply;
+                use crate::native_owner::{InputEnd, InputStart, begin_input, finish_input};
                 let call_id = call.request.call_id.clone();
                 if let Err(reply) = native_calls.reserve(&call.request) { call.answer(reply); continue; }
-                let refusal = crate::native_owner::refusal(process, store, logical_record, &call, Some(&session), idle, closing.is_some()).unwrap_or(Some("unavailable"));
-                if let Some(reason) = refusal {
-                    let reply = Reply::unsent(&call_id, reason);
-                    native_calls.finish(reply.clone()); call.answer(reply); continue;
-                }
+                let own = match begin_input(process, store, logical_record, &call, Some(&session), idle, closing.is_some()).await {
+                    InputStart::Answer(reply) => { native_calls.finish(reply.clone()); call.answer(reply); continue; }
+                    InputStart::Write { instruction } => instruction,
+                };
+                let command = own.as_ref().map(|own| own.command);
                 let current = process.observing(client.call_until(Method::GET, &format!("/api/session/{session}"), None, call.deadline)).await?;
                 verify_session(data(&current), &initial)?;
+                let active = !call.request.wake_only;
                 let proof_deadline = call.deadline.min(tokio::time::Instant::now() + Duration::from_millis(50));
-                if !process.observing(async { Ok::<bool, crate::Error>(idle_now(&client, &session, proof_deadline).await) }).await? {
+                if !active && !process.observing(async { Ok::<bool, crate::Error>(idle_now(&client, &session, proof_deadline).await) }).await? {
                     idle = false;
-                    let reply = Reply::unsent(&call_id, "unavailable");
+                    let reply = finish_input(process, store, record, &call_id, command, InputEnd::Rejected, None, Vec::new()).await?;
                     native_calls.finish(reply.clone()); call.answer(reply); continue;
                 }
-                let input_id = format!("msg_{}", &crate::fs::sha256(format!("{}:bridge:{call_id}",record.id).as_bytes())[..32]);
-                process.observing(store.event(&record.id,"opencode_input_v1",&json!({"id":input_id,"sha256":crate::fs::sha256(call.request.text.as_bytes())}))).await?;
+                // The id of an own instruction names its command, so OpenCode itself refuses a second admission.
+                let identity = command.map_or_else(|| format!("{}:bridge:{call_id}", record.id), |command| format!("{}:{command}", record.id));
+                let input_id = format!("msg_{}", &crate::fs::sha256(identity.as_bytes())[..32]);
+                process.observing(store.event(&record.id,"opencode_input_v1",&json!({"id":input_id,"sha256":crate::fs::sha256(call.request.text.as_bytes()),"command":command}))).await?;
                 process.observing(store.flush()).await?;
                 if tokio::time::Instant::now() >= call.deadline {
-                    let reply = Reply::unsent(&call_id, "unavailable");
+                    let reply = finish_input(process, store, record, &call_id, command, InputEnd::Rejected, None, Vec::new()).await?;
                     native_calls.finish(reply.clone()); call.answer(reply); continue;
                 }
-                let result = process.observing(prompt_until(&client,&session,&input_id,&call.request.text,"queue",call.deadline)).await;
-                let reply = if result.is_ok() { Reply::accepted(&call_id,"opencode_input",&input_id) } else { Reply::unknown(&call_id) };
+                let delivery = if active { "steer" } else { "queue" };
+                let result = process.observing(prompt_until(&client,&session,&input_id,&call.request.text,delivery,call.deadline)).await;
+                let end = if result.is_ok() { InputEnd::Accepted { protocol: "opencode_input", native_id: &input_id } } else { InputEnd::Unknown { reason: "native_delivery_uncertain" } };
+                // The native message rows journal the text.
+                let reply = finish_input(process, store, record, &call_id, command, end, Some(false), Vec::new()).await?;
                 let unknown = reply.state == "unknown";
                 native_calls.finish(reply.clone()); call.answer(reply);
                 if unknown { native_owner.take(); return Err(invalid("OpenCode owner input outcome is uncertain")); }
                 idle = false;
-                process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;
+                if own.is_none() { process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?; }
                 continue;
             }
             event=process.next()=> match event {Event::Eof=>return Err(invalid("OpenCode exited without finish")), Event::OwnershipFailure(error)=>return Err(error), Event::Failure(_)=>return Err(invalid("OpenCode process transport failed")), Event::Json(_)=>{}},
@@ -1084,7 +1091,7 @@ async fn run_native(
                 break;
             }
             let Some((id, kind, payload)) = process
-                .observing(store.claim_command_for_turn(&record.id, idle))
+                .observing(store.claim_command_for_turn(&record.id, idle || bridged))
                 .await?
             else {
                 break;
@@ -1134,6 +1141,11 @@ async fn run_native(
                     .await?;
                 continue;
             };
+            if bridged {
+                crate::worker_input::hand_over(process, store, &record.id, id, &payload, &text)
+                    .await?;
+                continue;
+            }
             if payload.get("health_ping").is_some() {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 let ready = process

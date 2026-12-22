@@ -8,7 +8,7 @@
 use crate::{
     Result, broker_writer::BROKER_BUDGET, delivery::bridge, persist::Persist, service::Service,
 };
-use agent_run_adapters::native_owner;
+use agent_run_adapters::{io::Process, native_owner, redact::plain_text};
 use agent_run_config::{
     config::{BridgeDelivery, WorkerInput},
     provider_config::ProviderConfig,
@@ -18,14 +18,14 @@ use agent_run_store::{
     ops::UpdateInput,
     worker_input::{
         BridgeEnd, HandedInput, InputChange, InputDelivery, InputKind, InputTarget, InputWait,
-        OpenInput, OpenWrite, ROUTE_EVENT, Route, open_inputs, route,
+        OpenInput, OpenWrite, ROUTE_EVENT, Route, open_inputs, route, subject,
     },
 };
 use bridge_sdk::{
     ClientError,
     bridge_protocol::{AttemptState, CustodyState, DeliveryState, EventStatus},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     os::unix::net::UnixStream,
@@ -86,6 +86,39 @@ pub(crate) async fn fix_route(
         );
     }
     Ok(route)
+}
+
+/// Whether Bridge delivers every instruction of this execution.
+pub(crate) fn bridged(store: &Persist, execution: &AgentId) -> Result<bool> {
+    Ok(route(&store.conn, execution)? == Some(Route::Bridge))
+}
+
+/// Hands one claimed instruction with its final text to Bridge delivery.
+///
+/// From here only Bridge delivers it, through the owner socket or a hook. The
+/// kind and expiry come from the command's `payload`. A text made by a service
+/// loses its control characters, which Bridge does not carry. An orchestrator's
+/// text is never changed; if Bridge cannot carry it, the command ends as refused.
+pub(crate) async fn hand_over(
+    process: &mut Process,
+    store: &mut Persist,
+    execution: &AgentId,
+    command: i64,
+    payload: &Value,
+    text: &str,
+) -> Result<()> {
+    let (kind, expires_at_ms) = subject(payload)?;
+    let plain;
+    let text = if kind == InputKind::Steer {
+        text
+    } else {
+        plain = plain_text(text);
+        &plain
+    };
+    process
+        .observing(store.hand_over_command(execution, command, kind, text, expires_at_ms))
+        .await?;
+    Ok(())
 }
 
 /// Time between two Bridge status reads of one instruction.

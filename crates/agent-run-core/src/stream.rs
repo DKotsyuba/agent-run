@@ -1139,7 +1139,14 @@ async fn run_inner(
     let mut native_owner = process.native_owner.take();
     let mut native_owner_v2 = process.native_owner_v2.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
-    let mut native_pending: Option<(agent_run_adapters::native_owner::Call, String)> = None;
+    // A written wake whose native replay is still missing, with the frame's UUID
+    // and Agent Run's own instruction behind it.
+    let mut native_pending: Option<(
+        agent_run_adapters::native_owner::Call,
+        String,
+        Option<crate::native_owner::Instruction>,
+    )> = None;
+    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut native_pending_v2: Option<(agent_run_adapters::native_owner_v2::Call, String, String)> =
         None;
     let mut owner_frame_samples = 0;
@@ -1150,15 +1157,33 @@ async fn run_inner(
         if let Some(deadline) = native_pending_v2
             .as_ref()
             .map(|(call, _, _)| call.deadline)
-            .or_else(|| native_pending.as_ref().map(|(call, _)| call.deadline))
+            .or_else(|| native_pending.as_ref().map(|(call, _, _)| call.deadline))
             && tokio::time::Instant::now() >= deadline
         {
             if let Some((call, _, token)) = native_pending_v2.take() {
                 owner_v2_expire(process, store, call, &token).await;
                 native_owner_v2.take();
             }
-            if let Some((call, _)) = native_pending.take() {
-                let reply = agent_run_adapters::native_owner::Reply::unknown(&call.request.call_id);
+            if let Some((call, _, own)) = native_pending.take() {
+                let end = crate::native_owner::InputEnd::Unknown {
+                    reason: "native_uncertain",
+                };
+                let own = own.map(|own| own.command);
+                let id = call.request.call_id.clone();
+                let stored = crate::native_owner::finish_input(
+                    process,
+                    store,
+                    record,
+                    &id,
+                    own,
+                    end,
+                    None,
+                    Vec::new(),
+                );
+                // Without a stored result the recorded start of the write means the same.
+                let reply = stored
+                    .await
+                    .unwrap_or_else(|_| agent_run_adapters::native_owner::Reply::unknown(&id));
                 native_calls.finish(reply.clone());
                 call.answer(reply);
                 native_owner.take();
@@ -1231,23 +1256,43 @@ async fn run_inner(
                     continue;
                 }
                 call = agent_run_adapters::native_owner::Owner::receive(&mut native_owner) => {
-                    use agent_run_adapters::native_owner::Reply;
+                    use crate::native_owner::{InputEnd,InputStart,begin_input,finish_input};
                     let id=call.request.call_id.clone();
                     if let Err(reply)=native_calls.reserve(&call.request) {call.answer(reply);continue;}
-                    let refusal=crate::native_owner::refusal(process,store,logical_record,&call,session.as_deref(),native_idle && native_pending.is_none() && native_pending_v2.is_none(),closing_at.is_some()).unwrap_or(Some("unavailable"));
-                    if let Some(reason)=refusal {let reply=Reply::unsent(&id,reason);native_calls.finish(reply.clone());call.answer(reply);continue;}
+                    let idle=native_idle && native_pending.is_none() && native_pending_v2.is_none();
+                    let own=match begin_input(process,store,logical_record,&call,session.as_deref(),idle,closing_at.is_some()).await {
+                        InputStart::Answer(reply)=>{native_calls.finish(reply.clone());call.answer(reply);continue;}
+                        InputStart::Write{instruction}=>instruction,
+                    };
+                    let command=own.as_ref().map(|own|own.command);
+                    // Active input is not a promise to run a turn, so its replay is not awaited.
+                    let active=!call.request.wake_only;
                     let input_id=uuid::Uuid::new_v4().to_string();
                     let written=write_owner_input(process,&call.request.text,&input_id,call.deadline).await;
                     let Some(written)=written else {
-                        let reply=Reply::unknown(&id);native_calls.finish(reply.clone());call.answer(reply);native_owner.take();
+                        let end=InputEnd::Unknown{reason:"stdin_write_uncertain"};
+                        let reply=finish_input(process,store,record,&id,command,end,None,Vec::new()).await?;
+                        native_calls.finish(reply.clone());call.answer(reply);
+                        // A partly written instruction makes the final result uncertain, as on the direct route.
+                        if active {inputs.uncertain_write=true;continue;}
+                        native_owner.take();
                         return Err(agent_run_domain::Error::NativeOwnerInputUncertain);
                     };
+                    // Agent Run's own instruction becomes the task, as on the direct route.
+                    inputs.sent(input_id.clone(),own.is_some());
+                    native_idle=false;
+                    if active {
+                        let fragments=match &own {Some(own)=>own.fragments(process,store,&record.id)?,None=>Vec::new()};
+                        let end=InputEnd::Written{native_id:&input_id};
+                        let reply=finish_input(process,store,record,&id,command,end,Some(false),fragments).await?;
+                        native_calls.finish(reply.clone());call.answer(reply);
+                        if own.is_none() {process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;}
+                        continue;
+                    }
                     owner_frame_samples=0;
                     let _=process.observing(store.event(&record.id,"native_owner_input_v1",&written)).await;
-                    inputs.sent(input_id.clone(),false);
-                    native_idle=false;
                     process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;
-                    native_pending=Some((call,input_id));
+                    native_pending=Some((call,input_id,own));
                     continue;
                 }
                 event = process.next() => Some(event),
@@ -1271,7 +1316,8 @@ async fn run_inner(
                 let Some((cid, command, payload)) = process
                     .observing(store.claim_command_for_turn(
                         &record.id,
-                        !record.request.explicit_finish || native_idle,
+                        // Bridge does the waiting for an idle worker.
+                        bridged || !record.request.explicit_finish || native_idle,
                     ))
                     .await?
                 else {
@@ -1322,7 +1368,12 @@ async fn run_inner(
                     continue;
                 }
                 if command == "steer" {
-                    if let Some(text) = commands::steer_text(&payload) {
+                    if let (Some(text), true) = (commands::steer_text(&payload), bridged) {
+                        crate::worker_input::hand_over(
+                            process, store, &record.id, cid, &payload, text,
+                        )
+                        .await?;
+                    } else if let Some(text) = commands::steer_text(&payload) {
                         let id = uuid::Uuid::new_v4().to_string();
                         let open = process.input.is_some();
                         // A pending post-compaction brief rides on this turn;
@@ -1581,7 +1632,7 @@ async fn run_inner(
                 )
             })
             .or_else(|| {
-                native_pending.as_ref().map(|(call, input)| {
+                native_pending.as_ref().map(|(call, input, _)| {
                     (
                         call.request.thread_id.as_str(),
                         input.as_str(),
@@ -2014,17 +2065,31 @@ async fn run_inner(
                         return Err(agent_run_domain::Error::NativeOwnerInputUncertain);
                     }
                 }
-                if native_pending.as_ref().is_some_and(|(call, input)| {
+                if native_pending.as_ref().is_some_and(|(call, input, _)| {
                     is_owner_ack(&v, &call.request.thread_id, input, call.deadline)
                 }) {
-                    let (call, input) = native_pending
+                    let (call, input, own) = native_pending
                         .take()
                         .expect("checked native replay ownership");
-                    let reply = agent_run_adapters::native_owner::Reply::accepted(
+                    let fragments = match &own {
+                        Some(own) => own.fragments(process, store, &record.id)?,
+                        None => Vec::new(),
+                    };
+                    let end = crate::native_owner::InputEnd::Accepted {
+                        protocol: "claude_input",
+                        native_id: &input,
+                    };
+                    let reply = crate::native_owner::finish_input(
+                        process,
+                        store,
+                        record,
                         &call.request.call_id,
-                        "claude_input",
-                        &input,
-                    );
+                        own.map(|own| own.command),
+                        end,
+                        None,
+                        fragments,
+                    )
+                    .await?;
                     native_calls.finish(reply.clone());
                     call.answer(reply);
                 }

@@ -203,6 +203,27 @@ fn process_watch_tail_screens_before_truncating() {
     assert_eq!(redactor.screen_process_text("αβγ", 20, 5), "βγ");
 }
 
+/// Terminal sequences and control characters go, the visible text stays, and a
+/// secret that colors had split is found by the screen afterwards.
+#[test]
+fn plain_text_keeps_only_visible_text() {
+    use agent_run_adapters::redact::{Redactor, plain_text};
+    for (raw, plain) in [
+        ("\x1b[1;31mred\x1b[0m\tok\r\n", "red\tok\n"),
+        ("10%\r100%\n", "10%\n100%\n"),
+        ("\x1b]0;title\x07a\x1b]8;;u\x1b\\b\x1b(Bc", "abc"),
+        ("\u{9b}32mgreen\x08\0 \u{85}строка", "green строка"),
+        ("cut \x1b[3", "cut "),
+        ("cut \x1b", "cut "),
+    ] {
+        assert_eq!(plain_text(raw), plain, "{raw:?}");
+    }
+    let environment = std::collections::BTreeMap::from([("API_TOKEN".into(), "abcdef".into())]);
+    let split = plain_text("abc\x1b[0mdef\ndone");
+    let safe = Redactor::from_environment(&environment).screen_process_text(&split, 20, 2048);
+    assert_eq!(safe, "<redacted>\ndone");
+}
+
 /// Truncation protects split literals and keeps emitted Unicode within its byte cap.
 #[test]
 fn owner_process_window_screens_edges_and_bounds_unicode() {
