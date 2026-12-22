@@ -337,9 +337,10 @@ Bridge delivers to the native session, which a continuation shares. Closing the
 scope of an ended execution is therefore a duty of its own, apart from the
 results of its instructions. While such an execution may have published an event
 and Bridge has not confirmed that it closed the scope, the pass asks again, at
-most every five seconds, and records the confirmation as one
-`worker_input_scope_retired` event. This covers every published event, whatever
-result it got.
+most every five seconds. Each confirmation is one `worker_input_scope_retired`
+event that names its deployment, so an execution that published to two of them
+is over once each was configured and confirmed. This covers every published
+event, whatever result it got.
 
 A continuation asks less. An unconfirmed scope of its parent or of an earlier
 execution holds it back only while Bridge could still hand over an instruction

@@ -23,8 +23,8 @@ const SETTING_EVENT: &str = "worker_input_setting";
 /// Admission event that holds the `[memory_brief]` keys left out of the identity.
 const BRIEF_EVENT: &str = "memory_brief_setting";
 
-/// Event that records Bridge's confirmation that it closed the delivery scope of
-/// an ended execution.
+/// Event that records one Bridge deployment's confirmation that it closed the
+/// delivery scope of an ended execution; its data is [`scope_retirement`].
 pub const SCOPE_RETIRED_EVENT: &str = "worker_input_scope_retired";
 
 /// Largest instruction Agent Bridge accepts, in UTF-8 bytes.
@@ -417,7 +417,8 @@ pub fn open_inputs(conn: &Connection) -> Result<Vec<(i64, Result<OpenInput>)>> {
 /// Lists the delivery scopes of ended executions that Bridge has not confirmed closed.
 ///
 /// An execution is listed once per Bridge deployment that may hold an event of
-/// it, until [`SCOPE_RETIRED_EVENT`] is recorded for it. Without `continued`
+/// it, until [`SCOPE_RETIRED_EVENT`] is recorded for it and that deployment.
+/// Without `continued`
 /// every published instruction counts, whatever result it got. With it the list
 /// covers that execution and the ones it continues, and only the instructions
 /// Bridge could still hand over: those without a result that says the native
@@ -441,8 +442,15 @@ pub fn unretired_scopes(
          FROM commands c JOIN agents a ON a.id=c.agent_id \
          WHERE {only} AND json_type(c.payload_json,'$.bridge.delivery.target.owner')='object' \
            AND a.status IN ('succeeded','failed','cancelled','lost','timed_out') \
-           AND (SELECT e.seq FROM events e WHERE e.agent_id=c.agent_id AND e.kind=?2 \
-             ORDER BY e.seq DESC LIMIT 1) IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.agent_id=c.agent_id AND e.kind=?2 \
+             AND json_extract(e.data_json,'$.registration_socket') \
+               IS json_extract(c.payload_json,'$.bridge.delivery.target.owner.registration_socket') \
+             AND json_extract(e.data_json,'$.core_socket') \
+               IS json_extract(c.payload_json,'$.bridge.delivery.target.owner.core_socket') \
+             AND json_extract(e.data_json,'$.token_file') \
+               IS json_extract(c.payload_json,'$.bridge.delivery.target.owner.token_file') \
+             AND json_extract(e.data_json,'$.producer') \
+               IS json_extract(c.payload_json,'$.bridge.delivery.target.owner.producer')) \
          ORDER BY c.agent_id",
     ))?;
     let rows = statement.query_map(
@@ -695,13 +703,30 @@ fn handed(payload: &Value) -> Result<Option<HandedInput>> {
     }
 }
 
-/// Whether Bridge confirmed that it closed the execution's delivery scope.
-fn scope_retired(conn: &Connection, execution: &AgentId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=? AND kind=?)")?
-        .query_row(params![execution.as_str(), SCOPE_RETIRED_EVENT], |row| {
-            row.get(0)
-        })?)
+/// Data of a [`SCOPE_RETIRED_EVENT`]: the deployment of `owner`, as the paths
+/// and producer that select Bridge's scope. A rotated credential is the same.
+pub fn scope_retirement(owner: &BridgeOwner) -> Value {
+    json!({
+        "registration_socket": owner.registration_socket,
+        "core_socket": owner.core_socket,
+        "token_file": owner.token_file,
+        "producer": owner.producer,
+    })
+}
+
+/// Whether the deployment of `owner` confirmed that it closed the execution's
+/// delivery scope.
+fn scope_retired(conn: &Connection, execution: &AgentId, owner: &BridgeOwner) -> Result<bool> {
+    let deployment = scope_retirement(owner);
+    let mut statement =
+        conn.prepare_cached("SELECT data_json FROM events WHERE agent_id=? AND kind=?")?;
+    let mut rows = statement.query(params![execution.as_str(), SCOPE_RETIRED_EVENT])?;
+    while let Some(row) = rows.next()? {
+        if serde_json::from_str::<Value>(&row.get::<_, String>(0)?)? == deployment {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a command was handed to Bridge delivery.
@@ -788,9 +813,9 @@ pub(crate) fn completed(
     let Some(row) = CommandRow::read(conn, execution, command)? else {
         return Ok(());
     };
-    if handed(&row.payload)?.is_none_or(|input| input.kind != InputKind::Steer) {
+    let Some(input) = handed(&row.payload)?.filter(|input| input.kind == InputKind::Steer) else {
         return Ok(());
-    }
+    };
     let reason = result["reason"].as_str().unwrap_or("no reason recorded");
     let message = if result["accepted"] == false {
         format!(
@@ -798,7 +823,11 @@ pub(crate) fn completed(
         )
     } else {
         // Only a closed scope rules out that Bridge still hands the event over.
-        let promise = if scope_retired(conn, execution)? {
+        let closed = match &input.delivery.target {
+            Some(target) => scope_retired(conn, execution, &target.owner)?,
+            None => false,
+        };
+        let promise = if closed {
             "It will not be sent again."
         } else {
             "Agent Run will not repeat it, but Agent Bridge has not confirmed that it dropped it, so it may still arrive."

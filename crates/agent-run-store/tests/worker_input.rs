@@ -322,15 +322,33 @@ fn one_event_starts_one_write() {
 /// once Bridge confirmed that it closed the execution's scope.
 #[test]
 fn unknown_notice_promises_no_more_than_the_closed_scope() {
-    for closed in [false, true] {
+    let address = "local/claude-code/worker/session";
+    let used = target(address).owner;
+    let mut other = used.clone();
+    other.core_socket = "/another/core.sock".into();
+    for (closed_at, closed) in [(None, false), (Some(&other), false), (Some(&used), true)] {
         let home = common::Home::new();
         let (mut store, id) = launched(&home, Some("bridge"));
         run(&mut store, &id, ATTEMPT);
         let command = handed(&mut store, &id, "go on");
+        store
+            .update_input(
+                &id,
+                command,
+                &InputChange::Delivery(InputDelivery {
+                    target: Some(target(address)),
+                    accepted: true,
+                    waiting: None,
+                    ruled_out: false,
+                }),
+            )
+            .unwrap();
         begin(&mut store, &id, command);
-        if closed {
+        // Only the deployment that holds the event can rule out a hand-over.
+        if let Some(owner) = closed_at {
+            let data = worker_input::scope_retirement(owner);
             store
-                .event(&id, worker_input::SCOPE_RETIRED_EVENT, &json!({}))
+                .event(&id, worker_input::SCOPE_RETIRED_EVENT, &data)
                 .unwrap();
         }
         let result = json!({"accepted":null,"reason":"write_interrupted"});

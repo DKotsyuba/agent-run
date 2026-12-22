@@ -79,7 +79,12 @@ struct Bridge {
 impl Bridge {
     /// Starts answering on the home's configured socket.
     fn start(home: &Path) -> Self {
-        let socket = home.join("b.sock");
+        Self::start_at(home, "b.sock")
+    }
+
+    /// Starts answering on socket `name`, a deployment of its own.
+    fn start_at(home: &Path, name: &str) -> Self {
+        let socket = home.join(name);
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
@@ -974,6 +979,64 @@ fn address_found_before_the_end_is_not_used_after_it() {
         json!(false)
     );
     assert!(bridge.with(|state| state.events.is_empty()));
+}
+
+/// Points the configured Bridge deployment at another socket.
+fn redeploy(home: &Path, from: &str, to: &str) {
+    let path = home.join("config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let [from, to] = [from, to].map(|name| format!("{:?}", home.join(name)));
+    assert!(config.contains(&from));
+    fs::write(path, config.replace(&from, &to)).unwrap();
+}
+
+/// Only the configured deployment can be asked to close a scope. An execution
+/// that published to two of them keeps each confirmation, so its continuation
+/// is admitted once both were configured in turn.
+#[test]
+fn each_deployment_confirms_its_own_scope() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let first = Bridge::start(home);
+    let second = Bridge::start_at(home, "b2.sock");
+    for (from, to) in [("b.sock", "b.sock"), ("b.sock", "b2.sock")] {
+        redeploy(home, from, to);
+        let text = format!("to {to}");
+        let command = hand_over(&mut fixture.store(), &fixture.id, &text);
+        pass(&fixture);
+        // An outcome that proves nothing, so the scope stays the gate's matter.
+        let mut store = fixture.store();
+        assert!(carry(
+            &mut store,
+            home,
+            &fixture.id,
+            &fixture.attempt,
+            command
+        ));
+        let unknown = json!({"accepted":null,"reason":"write_interrupted"});
+        store
+            .complete_command(&fixture.id, command, &unknown)
+            .unwrap();
+    }
+    assert_eq!(first.with(|state| state.events.len()), 1);
+    assert_eq!(second.with(|state| state.events.len()), 1);
+    end_execution(&fixture);
+    continued(&fixture);
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        // The second deployment is configured now; the first cannot be asked.
+        retire_before(&service, &fixture.id).await.unwrap_err();
+        redeploy(home, "b2.sock", "b.sock");
+        retire_before(&service, &fixture.id).await.unwrap();
+    });
+    let scope = worker_input::scope(&fixture.id);
+    for bridge in [first, second] {
+        assert_eq!(
+            bridge.with(|state| state.retired.clone()),
+            std::slice::from_ref(&scope)
+        );
+    }
 }
 
 /// With Bridge taken out of the configuration, an ended worker's published

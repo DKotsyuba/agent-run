@@ -22,7 +22,7 @@ use agent_run_store::{
     worker_input::{
         BridgeEnd, HandedInput, InputChange, InputDelivery, InputKind, InputTarget, InputWait,
         OpenInput, OpenWrite, ROUTE_EVENT, Route, SCOPE_RETIRED_EVENT, bridge_route_live,
-        bridge_setting, open_inputs, route, scope, subject, unretired_scopes,
+        bridge_setting, open_inputs, route, scope, scope_retirement, subject, unretired_scopes,
     },
 };
 use bridge_sdk::{
@@ -431,26 +431,21 @@ pub(crate) async fn retire_before(service: &Service, parent: &AgentId) -> Result
     }
 }
 
-/// Asks Bridge to close each listed scope and records the executions for which it
-/// confirmed every one. Returns whether it confirmed all of them.
-///
-/// `scopes` must list the entries of one execution next to each other.
+/// Asks Bridge to close each listed scope and records each confirmation on its
+/// own, since only the configured deployment can be asked. Returns whether all
+/// of them were confirmed.
 async fn retire_scopes(pass: &mut Pass<'_>, scopes: &[(AgentId, BridgeOwner)]) -> Result<bool> {
     let mut all = true;
-    for of_one in scopes.chunk_by(|a, b| a.0 == b.0) {
-        let execution = &of_one[0].0;
-        let mut closed = true;
-        for (_, owner) in of_one {
-            let (owner, key) = (owner.clone(), scope(execution));
-            closed &= pass
-                .call(move |config| bridge::retire_scope(config, &owner, &key))
-                .await?
-                .is_some();
-        }
+    for (execution, owner) in scopes {
+        let (held_by, key) = (owner.clone(), scope(execution));
+        let closed = pass
+            .call(move |config| bridge::retire_scope(config, &held_by, &key))
+            .await?
+            .is_some();
         if closed {
             pass.service
                 .lane("delivery")?
-                .event(execution, SCOPE_RETIRED_EVENT, json!({}))
+                .event(execution, SCOPE_RETIRED_EVENT, scope_retirement(owner))
                 .await?;
         }
         all &= closed;
