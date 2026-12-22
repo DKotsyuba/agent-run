@@ -380,3 +380,25 @@ fn python_test_codex_adapter_materializes_only_declared_service_skills() {
         .is_err()
     );
 }
+
+/// The hook feature is off under its name or its legacy alias, and the name
+/// wins when a reply carries both.
+#[test]
+fn hooks_disabled_reads_the_name_and_the_legacy_alias() {
+    for (features, disabled) in [
+        (serde_json::json!({}), false),
+        (serde_json::json!({"hooks": false}), true),
+        (serde_json::json!({"codex_hooks": false}), true),
+        (
+            serde_json::json!({"hooks": true, "codex_hooks": false}),
+            false,
+        ),
+    ] {
+        let reply = serde_json::json!({"config": {"features": features}});
+        assert_eq!(
+            agent_run_adapters::codex::hooks_disabled(&reply),
+            disabled,
+            "{reply}"
+        );
+    }
+}

@@ -55,9 +55,14 @@ pub fn carries_brief_hook(home: &Path) -> Result<bool> {
         .any(|command| command.contains("--pull-gen")))
 }
 
-/// Whether a `config/read` reply has the hook feature turned off.
+/// Whether a `config/read` reply has the hook feature turned off. Codex reports
+/// the legacy alias `codex_hooks` under its own key; `hooks` wins over it.
 pub fn hooks_disabled(response: &Value) -> bool {
-    response["config"]["features"]["hooks"].as_bool() == Some(false)
+    let features = &response["config"]["features"];
+    features["hooks"]
+        .as_bool()
+        .or_else(|| features["codex_hooks"].as_bool())
+        == Some(false)
 }
 
 /// Reads the already-verified generated `config.toml` of `home`, if any.
