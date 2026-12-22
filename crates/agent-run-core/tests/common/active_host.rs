@@ -24,7 +24,7 @@ pub const HOSTS: [Host; 3] = [Host::Claude, Host::Codex, Host::OpenCode];
 /// Its owner settings name `channel.sock` in `sockets` as the Bridge channel.
 pub fn plan(host: Host, home: &Path, sockets: &Path) -> ProviderLaunchPlan {
     let profile: Profile = serde_json::from_value(json!({"name":"review","body":"Review the fixture.","write":false,"network":false,"revision":"fixture","canonical":false,"allow_external_read_roots":false,"read_roots":[],"skills":[],"mcp":[],"mcp_tools":{},"required_constraints":[]})).unwrap();
-    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::finish_tools_json(false)
+    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::wait_tools_json()
         .into_iter()
         .map(|tool| (tool["name"].as_str().unwrap().into(), json!({})))
         .collect();

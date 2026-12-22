@@ -18,7 +18,7 @@ fn idle_finish_fixture(
 ) -> (String, BTreeMap<String, String>) {
     let (legacy, modern) = thread_echoes(grant, history);
     let tools: serde_json::Map<String, serde_json::Value> =
-        agent_run_domain::worker::finish_tools_json(false)
+        agent_run_domain::worker::wait_tools_json()
             .into_iter()
             .map(|tool| (tool["name"].as_str().unwrap().to_owned(), tool))
             .collect();

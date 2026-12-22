@@ -428,7 +428,7 @@ fn codex_fixture(
 ) -> (String, BTreeMap<String, String>) {
     let legacy = json!({"model":grant.model,"cwd":grant.cwd,"roots":grant.roots,"writableRoots":grant.writable_roots,"sandbox":grant.sandbox,"approvalPolicy":grant.approval_policy,"threadId":"thread","thread":{"path":history}});
     let modern = json!({"model":grant.model,"cwd":grant.cwd,"runtimeWorkspaceRoots":grant.roots,"sandbox":{"type":"readOnly","networkAccess":grant.network_access},"approvalPolicy":grant.approval_policy,"activePermissionProfile":{"id":grant.permission_profile.as_deref().unwrap_or(":read-only")},"threadId":"thread","thread":{"path":history}});
-    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::finish_tools_json(false)
+    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::wait_tools_json()
         .into_iter()
         .map(|tool| (tool["name"].as_str().unwrap().to_owned(), tool))
         .collect();

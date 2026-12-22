@@ -301,7 +301,7 @@ async fn codex_owner_uses_logical_authority_with_native_model_and_task() {
     let harness = common::writer::Harness::start(&home.path);
     let mut persist = harness.supervisor(&home.path, prep, &id).await;
     let (environment, channel, socket_home) = owner_environment();
-    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::finish_tools_json(false)
+    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::wait_tools_json()
         .into_iter()
         .map(|tool| (tool["name"].as_str().unwrap().into(), json!({})))
         .collect();
