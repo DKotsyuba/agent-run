@@ -10,6 +10,7 @@ use agent_run_adapters::{
 use agent_run_config::{profiles::Profile, role_plan::ResolvedRolePlan};
 use agent_run_core::{codex, opencode, persist::Persist, stream};
 use agent_run_domain::domain::{AgentId, Status};
+use agent_run_platform::fs::observation::AdmittedLog;
 use agent_run_store::{
     Store,
     worker_input::{self, OpenWrite, WriteStart, open_inputs},
@@ -17,7 +18,7 @@ use agent_run_store::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -334,6 +335,62 @@ impl Bridge {
         command
     }
 
+    /// Records the exit of a watched process whose log holds `log` and queues its
+    /// completion, as the process sampler does.
+    fn exited_process(&self, log: &str) -> i64 {
+        const WATCH: &str = "watch_00000000000000000000000000000001";
+        let private = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let work = self.home.join("work");
+        std::fs::create_dir(&work).unwrap();
+        private(&work);
+        let file = work.join("build.log");
+        std::fs::write(&file, "").unwrap();
+        let uid = std::fs::metadata(&file).unwrap().uid();
+        let admitted = AdmittedLog::admit(&work, &file, uid, &[]).unwrap();
+        // The tail holds only what the process wrote after the watch was admitted.
+        std::fs::write(&file, log).unwrap();
+        // The sealed locator the watch points to, and the policy that allows reading it.
+        let mut locators = self.home.clone();
+        for part in ["agents", self.id.as_str(), "process-observation"] {
+            locators.push(part);
+            if !locators.exists() {
+                std::fs::create_dir(&locators).unwrap();
+            }
+            private(&locators);
+        }
+        let locator = locators.join(WATCH);
+        std::fs::write(&locator, json!({"label":"build","file":admitted}).to_string()).unwrap();
+        std::fs::set_permissions(&locator, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            self.home.join("config.toml"),
+            format!("schema_version=2\n[process_observation]\nfile_output_enabled=true\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{home}/codex'\n[providers.p]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.p.models]]\nid='fixture'\n[[providers.p.bindings]]\nlabel='test'\naccount='test-account'\n", home = self.home.display()),
+        )
+        .unwrap();
+        let store = self.store();
+        store.conn.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at) VALUES(?,'steer',?,'pending',100)", rusqlite::params![self.id.as_str(), json!({"native_completion":true,"process_watch_id":WATCH}).to_string()]).unwrap();
+        let command = store.conn.last_insert_rowid();
+        store.conn.execute("INSERT INTO process_watches(id,origin_attempt_id,delivery_attempt_id,uid,route_digest,pid,boot_id,namespace_inode,start_token,started_at_ms,registered_at,next_observation_at,state,observed_exit_at,exit_reason,source_ref,command_id,disposition) VALUES(?,'attempt','attempt',?,'route',2,'boot','1','linux:boot:1',1000,100,100,'exited',100,'exited',?,?,'queued')", rusqlite::params![WATCH, uid, WATCH, command]).unwrap();
+        command
+    }
+
+    /// Text frozen for Bridge, once the loop has handed `command` over.
+    async fn handed_text(&self, command: i64) -> String {
+        let mut text = None;
+        self.until("hand-over", || {
+            text = open_inputs(&self.store().conn)
+                .unwrap()
+                .into_iter()
+                .find(|(open, _)| *open == command)
+                .and_then(|(_, row)| row.unwrap().input)
+                .map(|input| input.text);
+            text.is_some()
+        })
+        .await;
+        text.unwrap()
+    }
+
     /// Queues one orchestrator steer.
     async fn steer(&self, text: &str) -> i64 {
         self.instruct(json!({"text":text})).await
@@ -525,6 +582,30 @@ async fn every_harness_takes_each_instruction_once() {
         assert_eq!(result.outcome.status, Status::Cancelled, "{host:?}");
         rig.stop().await;
     }
+}
+
+/// Bridge carries no terminal escapes, so a colored log tail of a finished
+/// process is handed over as plain text instead of being hidden or refused.
+#[tokio::test]
+async fn colored_log_tail_is_handed_over_as_plain_text() {
+    let mut rig = Rig::start(Host::Codex).await;
+    let result = rig
+        .run(false, async |bridge| {
+            bridge.working().await;
+            let command =
+                bridge.exited_process("\x1b[32mcompiled\x1b[0m\r\n\x1b[31merror: two\x1b[0m\n");
+            let text = bridge.handed_text(command).await;
+            assert!(text.contains("\nTail:\ncompiled\n"), "{text:?}");
+            assert!(text.contains("error: two"), "{text:?}");
+            assert_eq!(worker_input::bridge_text_problem(&text), None, "{text:?}");
+            assert!(!text.contains('\x1b'), "{text:?}");
+            bridge.cancel();
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.outcome.status, Status::Cancelled);
+    rig.stop().await;
 }
 
 /// A supervisor that dies between the native write and its result leaves the
