@@ -1040,10 +1040,10 @@ async fn run_inner(
     }
     // Managed and research checks above already require both switches. For
     // ordinary launches the sealed bytes distinguish new homes from legacy ones.
-    let plugin_free_config = if managed.is_none()
-        && !role.research_tools_only()
-        && agent_run_adapters::codex::expects_plugin_free_config(home)?
-    {
+    let ordinary = managed.is_none() && !role.research_tools_only();
+    let plugin_free = ordinary && agent_run_adapters::codex::expects_plugin_free_config(home)?;
+    let brief_hook = ordinary && agent_run_adapters::codex::carries_brief_hook(home)?;
+    let plugin_free_config = if plugin_free || brief_hook {
         let config = process
             .rpc(
                 "config/read",
@@ -1051,7 +1051,13 @@ async fn run_inner(
                 Duration::from_secs(30),
             )
             .await?;
-        agent_run_adapters::codex::verify_plugin_free_config(&config)?;
+        if plugin_free {
+            agent_run_adapters::codex::verify_plugin_free_config(&config)?;
+        }
+        // A checkout may turn hooks off; the brief hook then never runs.
+        if brief_hook && agent_run_adapters::codex::hooks_disabled(&config) {
+            crate::memory_brief::hook_failed(process, store, record, "hooks_disabled").await;
+        }
         Some(config)
     } else {
         None

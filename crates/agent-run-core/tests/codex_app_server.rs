@@ -2056,6 +2056,88 @@ async fn bridge_delivery_leaves_codex_input_unchanged() {
     assert!(!dir.path().join("ran").exists());
 }
 
+/// An ordinary home that carries the brief's hook reads the effective native
+/// configuration: a checkout that turns hooks off is recorded as a failed
+/// brief, nothing is delivered another way and the run succeeds. Plugin homes
+/// are covered too.
+#[tokio::test]
+async fn disabled_hooks_of_an_ordinary_home_are_recorded() {
+    for (plugin_free, hooks) in [(true, false), (false, false), (true, true)] {
+        let fixture = common::Home::new();
+        let mut request = fixture.request();
+        request.workdir = PathBuf::from(scratch());
+        let (id, _) = fixture
+            .store()
+            .admit(&request, &fixture.config, &json!({}), None)
+            .unwrap();
+        let mut store = fixture.store();
+        let record = store.get(&id).unwrap();
+        let prep = common::writer::prepare_supervisor(&mut store, &id);
+        let harness = common::writer::Harness::start(&fixture.path);
+        let mut persist = harness.supervisor(&fixture.path, prep, &id).await;
+        let app_home = fixture.path.join("codex-home");
+        fs::private_dir(&app_home).unwrap();
+        let switches = if plugin_free {
+            "[features]\napps = false\nplugins = false\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            app_home.join("config.toml"),
+            format!(
+                "{switches}[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = \"/opt/bridge-hook /run/bridge.sock codex --pull-gen 8\"\n"
+            ),
+        )
+        .unwrap();
+        let reply = json!({"id":2,"result":{"config":{"features":{
+            "plugins":false,"apps":false,"hooks":hooks}}}});
+        let mut plan = fake_plan();
+        // The configuration read shifts every later request by one.
+        plan.args[1] = plan.args[1]
+            .replace("\"id\":4,", "\"id\":5,")
+            .replace("\"id\":3,", "\"id\":4,")
+            .replace("\"id\":2,", "\"id\":3,")
+            .replace("5) printf", "6) printf")
+            .replace("4) case", "5) case")
+            .replace(
+                " 3) printf",
+                &format!(" 3) printf '%s\\n' '{reply}' ;; 4) printf"),
+            );
+        let mut process = Process::spawn(&plan).unwrap();
+        let brief_dir = tempfile::tempdir().unwrap();
+        process.memory_brief = crate::memory_brief::bridge_state(brief_dir.path());
+        let runtime_home = fixture.path.join("runtime");
+        fs::private_dir(&runtime_home).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            codex::run(
+                &mut process,
+                &mut persist,
+                &record,
+                &record,
+                &runtime(runtime_home),
+                &profile(),
+                &app_home,
+            ),
+        )
+        .await
+        .expect("finite run")
+        .expect("fake turn succeeds");
+        persist.flush().await.unwrap();
+        drop(process.input.take());
+        process.reap().await;
+        assert_eq!(result.outcome.status, Status::Succeeded);
+        let failed: Vec<_> = crate::memory_brief::brief_events(&store, id.as_str())
+            .into_iter()
+            .filter(|event| event["outcome"] == "failed")
+            .collect();
+        let expected = json!({"version":1,"delivery":"bridge","trigger":"start",
+            "outcome":"failed","bytes":0,"reason":"hooks_disabled","pull_generation":8});
+        let expected = if hooks { vec![] } else { vec![expected] };
+        assert_eq!(failed, expected, "plugin_free={plugin_free} hooks={hooks}");
+    }
+}
+
 /// Emits one spawned child thread inside the root turn: the spawn call, the
 /// child's start, message, usage and completed turn, all before the root turn
 /// completes. Events travel through the environment so the shell never

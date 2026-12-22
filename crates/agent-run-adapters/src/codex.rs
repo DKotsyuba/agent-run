@@ -38,6 +38,28 @@ pub fn expects_plugin_free_config(home: &Path) -> Result<bool> {
     }))
 }
 
+/// Whether the sealed home declares the memory brief's `SessionStart` Bridge
+/// hook, the one rendered with `--pull-gen`.
+pub fn carries_brief_hook(home: &Path) -> Result<bool> {
+    let hooks = sealed_config(home)?.and_then(|mut config| config.remove("hooks"));
+    let commands = hooks
+        .as_ref()
+        .and_then(|hooks| hooks.get("SessionStart")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("hooks")?.as_array())
+        .flatten()
+        .filter_map(|hook| hook.get("command")?.as_str());
+    Ok(commands
+        .into_iter()
+        .any(|command| command.contains("--pull-gen")))
+}
+
+/// Whether a `config/read` reply has the hook feature turned off.
+pub fn hooks_disabled(response: &Value) -> bool {
+    response["config"]["features"]["hooks"].as_bool() == Some(false)
+}
+
 /// Reads the already-verified generated `config.toml` of `home`, if any.
 fn sealed_config(home: &Path) -> Result<Option<toml::Table>> {
     let Some(bytes) = fs::Dir::open(home)?.optional(Path::new("config.toml"), 16 * 1024 * 1024)?
