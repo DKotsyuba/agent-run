@@ -1048,6 +1048,16 @@ impl Store<'_> {
             tx.commit()?;
             return Ok(replay);
         }
+        // A plain start must not reuse a key its owner holds a delegated choice
+        // for, from any session and also after the agent left history.
+        if delegated.is_none()
+            && resume.is_none()
+            && let (Some(owner_uid), Some(request_id)) =
+                (inputs.owner_uid, effective.request_id.as_deref())
+            && model_choices::holds_request(&tx, owner_uid, request_id)?
+        {
+            return Err(Error::Conflict);
+        }
         if let Some(restart) = resume.and_then(|resume| resume.restart_id) {
             crate::service_restart::require_restart_resume(
                 &tx,

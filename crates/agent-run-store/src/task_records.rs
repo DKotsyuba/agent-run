@@ -1008,9 +1008,14 @@ impl Store<'_> {
             // The agent's choice, if it has one, keeps the latest rating.
             tx.execute(
                 "UPDATE model_choices SET verdict=?2,reason=?3,rated_at=?4,\
-                 model_fit=COALESCE(?5,(SELECT model_fit FROM agent_verdicts WHERE execution_id=?6),model_fit) \
-                 WHERE agent_id=?1",
-                params![root.as_str(), request.verdict.as_str(), reason, at, model_fit, execution],
+                 model_fit=COALESCE(?5,model_fit) WHERE agent_id=?1",
+                params![
+                    root.as_str(),
+                    request.verdict.as_str(),
+                    reason,
+                    at,
+                    model_fit
+                ],
             )?;
             at
         };

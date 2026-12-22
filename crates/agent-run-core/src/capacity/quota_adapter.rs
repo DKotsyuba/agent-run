@@ -223,15 +223,17 @@ pub fn admission_candidates_at(
     }
 }
 
-/// [`admission_candidates_at`] for a delegated start, which additionally
-/// requires usable current Quota pace for the account it is admitted on.
+/// [`admission_candidates_at`] for a delegated start, which admits only an
+/// account with usable current Quota pace that does not block it
+/// ([`pace_adapter::delegated_pace`]).
 ///
 /// A refusal the ordinary rules already give (exhausted, owner excluded, no
 /// eligible account, cooldown) is returned unchanged: it proves the row cannot
-/// start now. When the row could start only on an account without usable pace
-/// ([`pace_adapter::unproven_accounts`]), the result is
-/// [`QuotaAdmissionError::QuotaUnavailable`]. Also returns the expiry of the
-/// relied-on evidence.
+/// start now. Otherwise, when nothing else is left, the result is
+/// [`QuotaAdmissionError::QuotaUnavailable`] if the ordinary rules would use an
+/// account without usable pace, and [`QuotaAdmissionError::QuotaExhausted`] if
+/// they would use only blocked ones. Also returns the expiry of the relied-on
+/// evidence.
 #[allow(clippy::too_many_arguments)] // The admission inputs without a pin or exclusions.
 pub fn delegated_candidates_at(
     store: &Store,
@@ -251,17 +253,35 @@ pub fn delegated_candidates_at(
     let definition = catalog
         .provider(provider)
         .ok_or_else(|| invalid("provider is not configured"))?;
-    let (unproven, until) = pace_adapter::unproven_accounts(pace, definition, model, at);
-    if unproven.is_empty() {
+    let pace_adapter::DelegatedPace {
+        unproven,
+        blocked,
+        until,
+    } = pace_adapter::delegated_pace(pace, definition, model, at);
+    let excluded: BTreeSet<_> = unproven.union(&blocked).cloned().collect();
+    if excluded.is_empty() {
         return Ok((ordinary, until));
     }
-    match admit(&unproven) {
+    match admit(&excluded) {
         Ok(output) => Ok((output, until)),
-        Err(Error::QuotaAdmission(_)) => Err(QuotaAdmissionError::QuotaUnavailable {
-            provider: provider.clone(),
-            model: model.to_owned(),
+        Err(Error::QuotaAdmission(_)) => {
+            let usable = &ordinary.candidates.candidates;
+            let only_blocked = !usable
+                .iter()
+                .any(|candidate| unproven.contains(&candidate.account));
+            Err(match usable.first() {
+                Some(candidate) if only_blocked => QuotaAdmissionError::QuotaExhausted {
+                    provider: provider.clone(),
+                    model: model.to_owned(),
+                    account: candidate.account.clone(),
+                },
+                _ => QuotaAdmissionError::QuotaUnavailable {
+                    provider: provider.clone(),
+                    model: model.to_owned(),
+                },
+            }
+            .into())
         }
-        .into()),
         Err(error) => Err(error),
     }
 }

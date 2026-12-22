@@ -105,6 +105,15 @@ pub(crate) fn replay(
     }))
 }
 
+/// Whether `owner_uid` still has a stored choice under `request_id`.
+pub(crate) fn holds_request(conn: &Connection, owner_uid: u32, request_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM model_choices WHERE owner_uid=? AND request_id=?)",
+        params![owner_uid, request_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Writes the choice of a newly admitted agent inside its admission.
 pub(crate) fn insert(
     tx: &Connection,

@@ -16,7 +16,10 @@ use agent_run_domain::{
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tempfile::TempDir;
 
@@ -24,6 +27,9 @@ use tempfile::TempDir;
 struct Launcher {
     home: std::path::PathBuf,
     launches: Arc<Mutex<usize>>,
+    /// Makes every launch delete the stored choices, so that building the
+    /// receipt fails after the admission committed.
+    lose_choices: Arc<AtomicBool>,
 }
 
 impl SystemLauncher for Launcher {
@@ -75,6 +81,13 @@ impl SystemLauncher for Launcher {
         Box<dyn std::future::Future<Output = agent_run_domain::Result<()>> + Send + 'static>,
     > {
         *self.launches.lock().unwrap() += 1;
+        if self.lose_choices.load(Ordering::SeqCst) {
+            agent_run_store::fixture::open(&self.home)
+                .unwrap()
+                .conn
+                .execute_batch("DELETE FROM model_choices")
+                .unwrap();
+        }
         Box::pin(async { Ok(()) })
     }
 }
@@ -101,12 +114,18 @@ struct Rig {
     writer: common::writer::Harness,
     service: Service,
     launches: Arc<Mutex<usize>>,
+    lose_choices: Arc<AtomicBool>,
     uid: u32,
 }
 
 impl Rig {
     fn new() -> Self {
-        let fake = FakeQuota::start(ReplyMode::Known);
+        Self::with(ReplyMode::Known)
+    }
+
+    /// `mode` shapes the plain snapshot; pace replies are set separately.
+    fn with(mode: ReplyMode) -> Self {
+        let fake = FakeQuota::start(mode);
         fake.set_pace(|at| pace(at, |_, _| {}));
         let home = home(Some(&fake.path), 16);
         let config = home.path().join("config.toml");
@@ -115,6 +134,7 @@ impl Rig {
         std::fs::write(config, text).unwrap();
         let writer = common::writer::Harness::start(home.path());
         let launches = Arc::new(Mutex::new(0));
+        let lose_choices = Arc::new(AtomicBool::new(false));
         // SAFETY: geteuid is a read-only process identity query.
         let uid = unsafe { libc::geteuid() };
         let service = Service::new(home.path().to_path_buf())
@@ -122,6 +142,7 @@ impl Rig {
             .with_system_launcher(Arc::new(Launcher {
                 home: home.path().to_path_buf(),
                 launches: launches.clone(),
+                lose_choices: lose_choices.clone(),
             }))
             .with_peer_uid(uid);
         Self {
@@ -130,6 +151,7 @@ impl Rig {
             writer,
             service,
             launches,
+            lose_choices,
             uid,
         }
     }
@@ -301,6 +323,141 @@ async fn request_id_conflicts_between_delegated_and_plain_starts() {
     ));
     assert_eq!(rig.count("agents"), 2);
     assert_eq!(rig.count("model_choices"), 1);
+}
+
+/// A plain start cannot reuse a delegated key from another session or without
+/// one, also after the delegated agent left history.
+#[tokio::test]
+async fn delegated_keys_are_closed_to_plain_starts_of_the_owner() {
+    let rig = Rig::new();
+    rig.start("key", "task", "m", "B").await;
+    let mut other = rig.request("key", "task");
+    other["provider"] = json!("codex");
+    other["model"] = json!("m");
+    other["orchestrator"]["external_session_id"] = json!("another");
+    let mut unbound = other.clone();
+    unbound.as_object_mut().unwrap().remove("orchestrator");
+    for phase in ["in history", "expired from history"] {
+        for plain in [&other, &unbound] {
+            let result = rig.call("start", plain.clone()).await;
+            assert!(
+                matches!(result, Err(Error::Conflict)),
+                "{phase}: {result:?}"
+            );
+        }
+        rig.finish(15.0 * 86_400.0);
+        agent_run_store::fixture::open(rig.root())
+            .unwrap()
+            .prune_history(agent_run_domain::domain::now())
+            .unwrap();
+    }
+    assert_eq!(rig.count("agents"), 0);
+    // A plain start that was there first still replays, and the other
+    // direction across sessions stays separate.
+    let mut plain = other.clone();
+    plain["request_id"] = json!("plain-first");
+    let first = rig.call("start", plain.clone()).await.unwrap();
+    rig.start("plain-first", "task", "m", "B").await;
+    let again = rig.call("start", plain).await.unwrap();
+    assert_eq!(again["created"], false);
+    assert_eq!(again["agent_id"], first["agent_id"]);
+}
+
+/// A failure after the commit is never a code that proves nothing was
+/// admitted, and the supervisor was launched.
+#[tokio::test]
+async fn a_failure_after_the_commit_is_not_a_refusal() {
+    let rig = Rig::new();
+    rig.lose_choices.store(true, Ordering::SeqCst);
+    let error = rig
+        .call(
+            "start_selected",
+            selected(rig.request("lost", "task"), "m", "B"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.public().kind, "RuntimeError", "{error:?}");
+    assert_eq!(rig.count("agents"), 1);
+    assert_eq!(*rig.launches.lock().unwrap(), 1);
+}
+
+/// An account that pace verifiably blocks is never a candidate, also when the
+/// plain snapshot cannot say so.
+#[tokio::test]
+async fn pace_blocked_accounts_are_never_delegated_candidates() {
+    /// Blocks `blocked` accounts and leaves `unknown` ones unverified.
+    fn set(rig: &Rig, blocked: &'static [&'static str], unknown: &'static [&'static str]) {
+        rig.fake.set_pace(move |at| {
+            let mut reply = pace(at, |_, _| {});
+            for account in reply["result"]["accounts"].as_array_mut().unwrap() {
+                let id = account["account"].as_str().unwrap().to_owned();
+                let (eligibility, reason) = if blocked.contains(&id.as_str()) {
+                    ("blocked", "exhausted")
+                } else if unknown.contains(&id.as_str()) {
+                    ("unverified", "stale_observation")
+                } else {
+                    continue;
+                };
+                for binding in account["bindings"].as_array_mut().unwrap() {
+                    binding["eligibility"] = json!(eligibility);
+                    binding["reason_code"] = json!(reason);
+                    binding["base_score"] = Value::Null;
+                    binding["effective_score"] = Value::Null;
+                }
+            }
+            reply
+        });
+    }
+    let rig = Rig::with(ReplyMode::Malformed);
+    let attempt = async |id: &str| {
+        rig.call(
+            "start_selected",
+            selected(rig.request(id, "task"), "m", "B"),
+        )
+        .await
+    };
+    let account_of = |agent: &Value| -> String {
+        agent_run_store::fixture::open(rig.root())
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT selected_account_id FROM attempts WHERE agent_id=?",
+                [agent.as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for (blocked, usable) in [
+        (&["acct-a"] as &[_], "acct-b"),
+        (&["acct-b"] as &[_], "acct-a"),
+    ] {
+        set(&rig, blocked, &[]);
+        let started = attempt(usable).await.unwrap();
+        assert_eq!(account_of(&started["agent_id"]), usable);
+    }
+    set(&rig, &["acct-a", "acct-b"], &[]);
+    let result = attempt("both").await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::QuotaAdmission(
+                QuotaAdmissionError::QuotaExhausted { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    set(&rig, &["acct-a"], &["acct-b"]);
+    let result = attempt("mixed").await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::QuotaAdmission(
+                QuotaAdmissionError::QuotaUnavailable { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(rig.count("agents"), 2);
 }
 
 /// Builds a Quota pace reply for the given evaluation time.
@@ -570,6 +727,18 @@ async fn model_fit_is_rated_and_copied_to_the_choice() {
     );
     rig.rate(&agent, "accept", None).await;
     assert_eq!(rig.choices().await[0]["model_fit"], "too_weak");
+    // Re-rating the older execution does not bring its own stored fit back.
+    rig.call(
+        "rate",
+        json!({"agent_id":agent, "verdict":"reject", "sequence":1}),
+    )
+    .await
+    .unwrap();
+    let choice = &rig.choices().await[0];
+    assert_eq!(
+        (&choice["verdict"], &choice["model_fit"]),
+        (&json!("reject"), &json!("too_weak"))
+    );
 
     let store = agent_run_store::fixture::open(rig.root()).unwrap();
     for id in [root, child] {

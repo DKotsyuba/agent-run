@@ -1456,12 +1456,15 @@ async fn connection(
                             .await
                     } else if matches!(
                         method,
-                        "_lineage_hold_acquire" | "_lineage_hold_release" | "cooldowns_clear"
+                        "_lineage_hold_acquire"
+                            | "_lineage_hold_release"
+                            | "cooldowns_clear"
+                            | "start_selected"
                     ) {
-                        let unknown = if method == "cooldowns_clear" {
-                            "cooldown clear outcome unknown"
-                        } else {
-                            "lineage hold outcome unknown"
+                        let unknown = match method {
+                            "cooldowns_clear" => "cooldown clear outcome unknown",
+                            "start_selected" => "delegated start outcome unknown",
+                            _ => "lineage hold outcome unknown",
                         };
                         let service = service.clone();
                         // An accepted mutation keeps its slot and completes even
@@ -3618,6 +3621,11 @@ async fn client_with_wait_deadlines(
     }
 }
 
+/// The core tests' real writer behind an in-process transport.
+#[cfg(test)]
+#[path = "../../../agent-run-core/tests/common/writer.rs"]
+mod test_writer;
+
 #[cfg(test)]
 mod tests {
     /// Maintenance can report known categories without echoing arbitrary validation text.
@@ -3633,6 +3641,198 @@ mod tests {
             filesystem_maintenance_detail(&Error::Validation("private fixture data".into())),
             ""
         );
+    }
+
+    /// Counts hand-offs of a delegated start without starting an engine.
+    struct CountingLauncher {
+        home: PathBuf,
+        launches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl agent_run_core::system_launch::SystemLauncher for CountingLauncher {
+        fn route(
+            &self,
+            provider: &agent_run_domain::catalog::ProviderId,
+            harness: agent_run_domain::catalog::HarnessId,
+        ) -> agent_run_domain::Result<agent_run_core::system_launch::SystemRoute> {
+            Ok(agent_run_core::system_launch::SystemRoute {
+                provider: provider.clone(),
+                harness,
+                state_home: self.home.clone(),
+                private_home: self.home.clone(),
+                operator_socket: self.home.join("operator.sock"),
+                writer_socket: self.home.join("writer.sock"),
+                worker_socket: self.home.join("worker.sock"),
+                fingerprint: "a".repeat(64).parse().unwrap(),
+            })
+        }
+
+        fn preflight_resume(
+            &self,
+            _parent: agent_run_domain::domain::AgentId,
+            _route: agent_run_core::system_launch::SystemRoute,
+            _recover_after_crash: bool,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = agent_run_domain::Result<String>> + Send>,
+        > {
+            unreachable!("a new start never resumes")
+        }
+
+        fn preflight_scope(
+            &self,
+            _route: agent_run_core::system_launch::SystemRoute,
+            plan: agent_run_core::launch_scope::AccessPlan,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = agent_run_domain::Result<Vec<String>>> + Send>,
+        > {
+            Box::pin(async move { plan.warnings() })
+        }
+
+        fn launch(
+            &self,
+            _home: PathBuf,
+            _id: agent_run_domain::domain::AgentId,
+            _route: agent_run_core::system_launch::SystemRoute,
+            _lane: agent_run_core::broker_writer::BrokerLane,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = agent_run_domain::Result<()>> + Send>>
+        {
+            self.launches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Answers pace reads with one eligible account and everything else with
+    /// an unreadable reply.
+    fn fake_pace(listener: tokio::net::UnixListener) {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                if stream.read_to_end(&mut request).await.is_err() {
+                    continue;
+                }
+                let at = agent_run_domain::domain::now();
+                let reference = json!({"lane":"l","source":"collector","window":"seven_day"});
+                let reply = if String::from_utf8_lossy(&request).contains("pace_snapshot") {
+                    json!({"version":1,"result":{
+                        "schema_version":1,"pace_policy_version":1,
+                        "source_epoch":"0".repeat(32),"revision":1,
+                        "config_revision":"0".repeat(64),"priority_revision":1,
+                        "evaluated_at":at,"reevaluate_at":at + 60.0,
+                        "coverage":{"state":"complete","unobserved":[],"last_collection":null},
+                        "accounts":[{"account":"acct-a","windows":[{
+                            "lane":"l","source":"collector","window":"seven_day","label":"7d",
+                            "scope":"shared","observed_at":at - 60.0,"valid_until":at + 120.0,
+                            "reset_at":at + 3600.0,"last_remaining_percent":50.0,"latched":false,
+                            "pace_state":"steady","reason_code":"on_pace",
+                            "remaining_percent":50.0,"projection_status":"reliable"}],
+                        "bindings":[{
+                            "provider":"codex","model":"m","native_model":"native-m",
+                            "governing_windows":[reference],"binding_window":reference,
+                            "pace_state":"steady","eligibility":"eligible","reason_code":"on_pace",
+                            "base_score":1.0,"effective_multiplier":1.0,"effective_score":1.0,
+                            "valid_until":at + 120.0,"reserve":null,"priority_expires_at":null,
+                            "evidence":"fresh"}]}],
+                    }})
+                    .to_string()
+                } else {
+                    "{invalid}".to_owned()
+                };
+                let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+    }
+
+    /// A caller that stops waiting while the admission is still being written
+    /// does not strand the agent: the owned call commits and hands it off once.
+    #[tokio::test]
+    async fn delegated_start_outlives_its_caller_and_launches_once() {
+        let base =
+            |name: &str| std::env::var_os(name).map_or_else(std::env::temp_dir, PathBuf::from);
+        let temp = tempfile::Builder::new()
+            .prefix("ds-")
+            .tempdir_in(base("AGENT_RUN_TEST_SOCKET_TMP"))
+            .unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        drop(agent_run_store::fixture::initialize(&home).unwrap());
+        std::fs::create_dir_all(home.join("profiles")).unwrap();
+        std::fs::write(home.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
+        let quota = home.join("quota.sock");
+        std::fs::write(home.join("config.toml"), format!("schema_version=2\n[core]\nmax_active_agents=4\n[capacity.quota]\nsocket='{}'\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\nnative_model='native-m'\n[[providers.codex.bindings]]\nlabel='alpha'\naccount='acct-a'\n", quota.display(), home.join("codex").display())).unwrap();
+        agent_run_store::fixture::open(&home)
+            .unwrap()
+            .register_account(&agent_run_domain::catalog::AccountRecord {
+                account_id: "acct-a".parse().unwrap(),
+                auth_family: "openai".parse().unwrap(),
+                secret_ref: "named:codex:acct-a".parse().unwrap(),
+                status: agent_run_domain::catalog::AccountStatus::Enabled,
+            })
+            .unwrap();
+        fake_pace(tokio::net::UnixListener::bind(&quota).unwrap());
+        let writer = super::test_writer::Harness::start(&home);
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = Service::new(home.clone())
+            .with_writer(writer.broker())
+            .with_system_launcher(Arc::new(CountingLauncher {
+                home: home.clone(),
+                launches: launches.clone(),
+            }));
+        let count = || -> i64 {
+            agent_run_store::fixture::open(&home)
+                .unwrap()
+                .conn
+                .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))
+                .unwrap()
+        };
+        // Hold the database so that the writer commits only after the wait ends.
+        let blocker = agent_run_store::fixture::open(&home).unwrap();
+        blocker.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        let (gates, slot) = ordinary_slot();
+        let serving = tokio::spawn(connection(
+            server,
+            service,
+            Lanes::new(1),
+            gates,
+            slot,
+            ServeOptions {
+                request_timeout: Duration::from_secs(1),
+                ..ServeOptions::default()
+            },
+            SocketAccess::Private,
+        ));
+        let (input, mut output) = client.into_split();
+        let mut input = BufReader::new(input);
+        frame::write(
+            &mut output,
+            &json!({"jsonrpc":"2.0","id":1,"method":"start_selected","params":{
+                "request":{"profile":"review","task":"t","workdir":home,"request_id":"lost",
+                    "orchestrator":{"transport":"codex","external_session_id":"caller"}},
+                "choice":{"provider":"codex","model":"m","effort":null},
+                "selection":{"tier":"B","classifier":"c","classifier_model":"c-1","policy":"1",
+                    "protected":false,
+                    "probabilities":{"S":0.0,"A":0.0,"B":1.0,"C":0.0,"D":0.0,"E":0.0,"F":0.0}}}}),
+            MAX_FRAME,
+        )
+        .await
+        .unwrap();
+        let raw = frame::read(&mut input, MAX_FRAME).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(reply["error"]["code"], -32002, "{reply}");
+        assert_eq!(count(), 0, "the wait ended before the commit");
+        drop(output);
+        blocker.conn.execute_batch("COMMIT").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while launches.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the admitted agent reaches its supervisor");
+        serving.await.unwrap().unwrap();
+        assert_eq!(count(), 1);
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A delegated request is checked before a JSON map can erase duplicates.

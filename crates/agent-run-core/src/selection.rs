@@ -32,6 +32,15 @@ pub(crate) fn delegated_digest(request: &ProviderStartRequest) -> Result<String>
     Ok(canonical::sha256_hex(&value, true))
 }
 
+/// The answer to a failure after the delegated admission committed. It is a
+/// `RuntimeError`, never a code that proves nothing was admitted.
+pub(crate) fn admitted_failure(error: &Error) -> Error {
+    Error::Runtime(format!(
+        "delegated start was admitted but its answer failed: {}",
+        error.public().message
+    ))
+}
+
 /// Completes a delegated request with the fields a choice supplies, decoding it
 /// with the strict rules of `start`. The orchestrator is required.
 fn delegated_request(
@@ -90,11 +99,8 @@ impl Service {
                 &mut |_, _| Ok(()),
             )
             .await;
-        let result = match admitted {
-            Ok(mut result) => {
-                self.hand_off_provider(&mut result).await?;
-                result
-            }
+        let mut result = match admitted {
+            Ok(result) => result,
             // A concurrent call with the same intent may have won while this
             // call's own row was being refused: its start is the answer.
             Err(error) => {
@@ -107,7 +113,13 @@ impl Service {
                 }
             }
         };
-        self.selected_receipt(result)
+        // The admission is committed from here on. A replay (`created=false`)
+        // hands nothing off.
+        let answer = async {
+            self.hand_off_provider(&mut result).await?;
+            self.selected_receipt(result)
+        };
+        answer.await.map_err(|error| admitted_failure(&error))
     }
 
     /// What a replay of `start_selected` would return, or null if nothing was
@@ -156,7 +168,7 @@ impl Service {
         let agent: AgentId = serde_json::from_value(result["agent_id"].clone())?;
         let stored = Store::open(&self.home)?
             .model_choice(&agent)?
-            .ok_or(Error::RequestExpired)?;
+            .ok_or_else(|| Error::Runtime("the admitted start has no stored choice".into()))?;
         result["choice"] = json!({
             "provider": stored.provider,
             "model": stored.model,

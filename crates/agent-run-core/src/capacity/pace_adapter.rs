@@ -150,24 +150,34 @@ pub fn owner_excluded_accounts(
         .collect()
 }
 
-/// Accounts of `model` that have no usable current pace, and the earliest
-/// expiry of the evidence of the others.
+/// The accounts of `model` a delegated start must not use, by current pace.
+pub struct DelegatedPace {
+    /// Accounts without usable current pace.
+    pub unproven: BTreeSet<AccountId>,
+    /// Accounts that verified current evidence blocks.
+    pub blocked: BTreeSet<AccountId>,
+    /// Earliest expiry of the evidence of the accounts that have usable pace.
+    pub until: Option<f64>,
+}
+
+/// Splits the accounts of `model` by what current pace proves about them.
 ///
 /// Usable means a binding inside its validity window that Quota either scores
 /// (eligible, with a score and governing windows) or blocks on verified
 /// evidence. Everything [`pace_candidates_at`] would treat as unknown or
 /// unverified has no usable pace. A delegated start requires it.
-pub fn unproven_accounts(
+pub fn delegated_pace(
     snapshot: Option<&PaceSnapshot>,
     definition: &ProviderDefinition,
     model: &str,
     at: f64,
-) -> (BTreeSet<AccountId>, Option<f64>) {
+) -> DelegatedPace {
     let offering = definition
         .models
         .iter()
         .find(|offering| offering.id == model);
     let mut unproven = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
     let mut until: Option<f64> = None;
     for bound in &definition.bindings {
         let account = &bound.account;
@@ -193,6 +203,9 @@ pub fn unproven_accounts(
             });
         match proof {
             Some(binding) => {
+                if binding.eligibility == PaceEligibility::Blocked {
+                    blocked.insert(account.clone());
+                }
                 if let Some(end) = binding.valid_until {
                     until = Some(until.map_or(end, |previous| previous.min(end)));
                 }
@@ -202,7 +215,11 @@ pub fn unproven_accounts(
             }
         }
     }
-    (unproven, until)
+    DelegatedPace {
+        unproven,
+        blocked,
+        until,
+    }
 }
 
 /// Whether a Claude subscription's owner reserve applies even when Quota

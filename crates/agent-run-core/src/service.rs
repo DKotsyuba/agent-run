@@ -1011,10 +1011,24 @@ impl Service {
                 result => break result?,
             }
         };
-        let store = Store::open(&self.home)?;
-        let row = store.get(&admission.agent_id)?;
+        let view = Store::open(&self.home).and_then(|store| {
+            let row = store.get(&admission.agent_id)?;
+            self.view(&store, &row)
+        });
+        let view = match view {
+            Ok(view) => view,
+            // A committed delegated start still reaches its supervisor, and its
+            // failure must not look like a refusal.
+            Err(error) if delegated.is_some() => {
+                if admission.created {
+                    self.hand_off_admitted(&admission.agent_id).await;
+                }
+                return Err(crate::selection::admitted_failure(&error));
+            }
+            Err(error) => return Err(error),
+        };
         let mut result = json!({"agent_id":admission.agent_id,"attempt_id":admission.attempt_id,
-            "created":admission.created,"agent":self.view(&store,&row)?});
+            "created":admission.created,"agent":view});
         if admission.created && !warnings.is_empty() {
             result["warnings"] = json!(warnings);
         }
