@@ -769,7 +769,8 @@ fn boundary(kind: OpKindRef, phase: RejectStage) -> PersistenceOperation {
             | K::CompleteCommand
             | K::ObservedCommandResult
             | K::HandOverCommand
-            | K::BeginCommandWrite,
+            | K::BeginCommandWrite
+            | K::UpdateInput,
             _,
         ) => P::CommandWrite,
         _ => P::WriterApply,

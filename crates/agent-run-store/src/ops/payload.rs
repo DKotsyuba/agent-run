@@ -8,7 +8,7 @@
 //! payloads are constructed in-process by the broker and only serialize for
 //! their digest. Time values are Unix seconds unless named `_ns`.
 
-use crate::worker_input::InputKind;
+use crate::worker_input::{InputChange, InputKind};
 use agent_run_config::config::Config;
 use agent_run_domain::{
     catalog::{
@@ -1908,6 +1908,17 @@ pub struct SettleWorkerWaits {
     pub settled: Vec<crate::worker_wait::WaitSettlement>,
     /// Observation time.
     pub at: f64,
+}
+
+/// 147 — record the broker's progress with, or the end of, one Bridge instruction.
+#[derive(Clone, Serialize)]
+pub struct UpdateInput {
+    /// Execution.
+    pub execution: AgentId,
+    /// Command of the instruction.
+    pub command_id: i64,
+    /// Progress or end to record.
+    pub change: InputChange,
 }
 
 /// Store the orchestrator's verdict on one terminal execution (`rate`).

@@ -140,27 +140,56 @@ pub(crate) fn replay_steer(
     receipt(conn, &owner.parse()?, command).map(Some)
 }
 
+/// Whether an execution in `status` has ended.
+fn terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "succeeded" | "failed" | "cancelled" | "lost" | "timed_out"
+    )
+}
+
+/// Result of a write that started and left no evidence of its end.
+fn write_interrupted() -> Value {
+    json!({"accepted":null,"reason":"write_interrupted"})
+}
+
 /// Builds the current receipt of one steer.
 ///
 /// `result` appears only once the instruction is over. `route` is null until
-/// the launch has fixed it.
+/// the launch has fixed it. An instruction that Bridge has not taken yet is
+/// `pending`, with the reason in `waiting`. A direct instruction whose supervisor
+/// took it and died without a result is reported as possibly delivered.
 pub fn receipt(conn: &Connection, execution: &AgentId, command: i64) -> Result<Value> {
-    let (state, result): (String, Option<String>) = conn.query_row(
-        "SELECT state,result_json FROM commands WHERE id=? AND agent_id=?",
-        params![command, execution.as_str()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (state, result, payload, status): (String, Option<String>, String, String) = conn
+        .query_row(
+            "SELECT c.state,c.result_json,c.payload_json,a.status FROM commands c \
+             JOIN agents a ON a.id=c.agent_id WHERE c.id=? AND c.agent_id=?",
+            params![command, execution.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    let route = route(conn, execution)?;
     let mut receipt = json!({
         "command_id": command,
         "agent_id": execution,
         "kind": "steer",
         "state": state,
-        "route": route(conn, execution)?.map(Route::as_str),
+        "route": route.map(Route::as_str),
     });
-    if state == "completed"
-        && let Some(result) = result
-    {
-        receipt["result"] = serde_json::from_str(&result)?;
+    if state == "completed" {
+        if let Some(result) = result {
+            receipt["result"] = serde_json::from_str(&result)?;
+        }
+    } else if state == "claimed" {
+        if let Some(input) = handed(&serde_json::from_str(&payload)?)? {
+            if !input.delivery.accepted {
+                receipt["state"] = "pending".into();
+                if let Some(waiting) = input.delivery.waiting {
+                    receipt["waiting"] = serde_json::to_value(waiting)?;
+                }
+            }
+        } else if route != Some(Route::Bridge) && terminal(&status) {
+            receipt["result"] = write_interrupted();
+        }
     }
     Ok(receipt)
 }
@@ -258,6 +287,111 @@ pub enum InputWait {
     WaitingForSession,
     /// Bridge did not take the event; the same event is published again.
     BridgeUnavailable,
+}
+
+/// End of an instruction as Bridge reports it, without a result from the carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeEnd {
+    /// The harness accepted a native message.
+    NativeReply,
+    /// A hook put the text into the worker's context.
+    HookSubmitted,
+    /// The event expired before any delivery.
+    Expired,
+    /// The event was never delivered and never will be.
+    NotDelivered,
+    /// The event may have been delivered.
+    Unknown,
+}
+
+/// Broker's change to one instruction on the Bridge route.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChange {
+    /// Records publication progress.
+    Delivery(InputDelivery),
+    /// Ends the instruction.
+    Settle(BridgeEnd),
+}
+
+/// Write recorded for an instruction that has no result yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenWrite {
+    /// No carrier started to write it.
+    None,
+    /// The carrier that started the write still runs and will report.
+    Live,
+    /// The carrier that started the write is gone.
+    Lost,
+}
+
+/// Instruction of a Bridge launch that has no result yet.
+pub struct OpenInput {
+    /// Execution the instruction belongs to.
+    pub execution: AgentId,
+    /// Command of the instruction.
+    pub command: i64,
+    /// Handed text and progress; `None` when the supervisor ended before the hand-over.
+    pub input: Option<HandedInput>,
+    /// Whether the execution has ended.
+    pub terminal: bool,
+    /// Write recorded so far.
+    pub write: OpenWrite,
+}
+
+/// Lists the instructions of Bridge launches that the broker still has to end.
+///
+/// Oldest first. A claimed instruction without a hand-over appears only after
+/// its execution ended, because until then the supervisor hands it over.
+pub fn open_inputs(conn: &Connection) -> Result<Vec<OpenInput>> {
+    read_open(conn, None)
+}
+
+/// Reads all open instructions, or only `command`.
+fn read_open(conn: &Connection, command: Option<i64>) -> Result<Vec<OpenInput>> {
+    let only = if command.is_some() {
+        "c.id=?2"
+    } else {
+        "?2 IS NULL"
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT c.id,c.agent_id,c.payload_json,a.status,c.result_json IS NOT NULL,\
+         EXISTS(SELECT 1 FROM attempts t WHERE t.agent_id=a.id AND t.ownership_active=1 \
+           AND t.id=json_extract(c.result_json,'$.write_started.attempt_id')) \
+         FROM commands c JOIN agents a ON a.id=c.agent_id \
+         WHERE {only} AND c.state='claimed' AND (json_type(c.payload_json,'$.bridge')='object' \
+           OR (c.kind='steer' AND a.status IN ('succeeded','failed','cancelled','lost','timed_out') \
+             AND (SELECT json_extract(e.data_json,'$.route') FROM events e \
+               WHERE e.agent_id=c.agent_id AND e.kind=?1 ORDER BY e.seq DESC LIMIT 1)='bridge')) \
+         ORDER BY c.id",
+    ))?;
+    let rows = statement.query_map(params![ROUTE_EVENT, command], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, bool>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (command, execution, payload, status, started, owned) = row?;
+        let terminal = terminal(&status);
+        Ok(OpenInput {
+            execution: execution.parse()?,
+            command,
+            input: handed(&serde_json::from_str(&payload)?)?,
+            terminal,
+            write: match (started, owned && !terminal) {
+                (false, _) => OpenWrite::None,
+                (true, true) => OpenWrite::Live,
+                (true, false) => OpenWrite::Lost,
+            },
+        })
+    })
+    .collect()
 }
 
 /// Answer to a carrier that asks to write one instruction.
@@ -467,7 +601,88 @@ pub(crate) fn completed(
     )
 }
 
+/// Names why an execution can no longer receive an instruction.
+fn undelivered_reason(conn: &Connection, execution: &AgentId) -> Result<&'static str> {
+    let (finished, cancelled, status): (bool, bool, String) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts t JOIN worker_lifecycle l ON l.attempt_id=t.id \
+           WHERE t.agent_id=a.id AND l.finish_json IS NOT NULL),\
+         EXISTS(SELECT 1 FROM commands c WHERE c.agent_id=a.id AND c.kind='cancel'),a.status \
+         FROM agents a WHERE a.id=?",
+        [execution.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(if finished {
+        "finish_accepted"
+    } else if cancelled {
+        "cancelled"
+    } else if terminal(&status) {
+        "agent_terminal"
+    } else {
+        "refused"
+    })
+}
+
 impl crate::Store<'_> {
+    /// Applies one broker change to an open instruction of a Bridge launch.
+    ///
+    /// Returns false when nothing was changed because the instruction is over or
+    /// a running carrier is writing it; its own result then decides. A write whose
+    /// carrier is gone ends as possibly delivered, whatever `change` says. A
+    /// recorded target or custody is never replaced: that is [`Error::Conflict`].
+    pub fn update_input(
+        &mut self,
+        execution: &AgentId,
+        command: i64,
+        change: &InputChange,
+    ) -> Result<bool> {
+        let tx = crate::writer::WriteTx::begin(&self.conn)?;
+        let Some(open) = read_open(&tx, Some(command))?
+            .into_iter()
+            .find(|open| open.execution == *execution)
+        else {
+            return Ok(false);
+        };
+        match change {
+            InputChange::Delivery(delivery) => {
+                let mut input = open.input.ok_or(Error::Conflict)?;
+                let current = &input.delivery;
+                if (current.target.is_some() && current.target != delivery.target)
+                    || (current.accepted && !delivery.accepted)
+                    || (delivery.accepted && delivery.target.is_none())
+                {
+                    return Err(Error::Conflict);
+                }
+                input.delivery = delivery.clone();
+                let mut row = CommandRow::read(&tx, execution, command)?.ok_or(Error::Conflict)?;
+                store_handed(&tx, command, &mut row.payload, &input)?;
+            }
+            InputChange::Settle(end) => {
+                let result = match (open.write, end) {
+                    (OpenWrite::Live, _) => return Ok(false),
+                    (OpenWrite::Lost, _) => write_interrupted(),
+                    (OpenWrite::None, BridgeEnd::NativeReply) => {
+                        json!({"accepted":true,"evidence":"native_reply"})
+                    }
+                    (OpenWrite::None, BridgeEnd::HookSubmitted) => {
+                        json!({"accepted":true,"evidence":"hook_submitted"})
+                    }
+                    (OpenWrite::None, BridgeEnd::Expired) => {
+                        json!({"accepted":false,"reason":"expired"})
+                    }
+                    (OpenWrite::None, BridgeEnd::NotDelivered) => {
+                        json!({"accepted":false,"reason":undelivered_reason(&tx, execution)?})
+                    }
+                    (OpenWrite::None, BridgeEnd::Unknown) => {
+                        json!({"accepted":null,"reason":"bridge_outcome_unknown"})
+                    }
+                };
+                crate::journal::complete_command_in(&tx, execution, command, &result)?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Hands one claimed command to Bridge delivery and freezes what it says.
     ///
     /// Repeating the identical hand-over is a no-op. Returns false when Bridge

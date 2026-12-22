@@ -82,6 +82,7 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::SettleProcessWatches
             | K::DeclareWorkerWait
             | K::SettleWorkerWaits
+            | K::UpdateInput
             | K::RateExecution
             | K::StoreTaskRecords
             | K::RecordTaskExports
@@ -282,6 +283,7 @@ pub(crate) fn local_facts(op: &LocalOp) -> Facts {
         L::RecordStartupOwner(op) => exec(&op.execution),
         L::BeginSupervisorHandoff(op) => exec(&op.execution),
         L::SetOwner(op) => exec(&op.execution),
+        L::UpdateInput(op) => exec(&op.execution),
         L::RegisterProcessWatch(op) => (
             Some(op.call.run_id.clone()),
             Some(op.call.attempt_id.clone()),
@@ -675,6 +677,7 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
         L::SettleProcessWatches(op) => out(store.settle_process_watches(&op)?),
         L::DeclareWorkerWait(op) => out(store.declare_worker_wait(&op)?),
         L::SettleWorkerWaits(op) => out(store.settle_worker_waits(&op.settled, op.at)?),
+        L::UpdateInput(op) => out(store.update_input(&op.execution, op.command_id, &op.change)?),
         L::RateExecution(op) => out(store.rate_execution(&op.root, &op.request, op.at)?),
         L::StoreTaskRecords(op) => out(store.store_task_records(&op.items, op.at)?),
         L::RecordTaskExports(op) => out(store.record_task_exports(&op.results, &op.producer)?),

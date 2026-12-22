@@ -86,6 +86,7 @@ pub mod supervisor;
 /// Frozen routes and launch boundary for the optional system broker.
 pub mod system_launch;
 pub mod worker_finish;
+pub mod worker_input;
 pub mod worker_wait;
 /// The single resident writer service and its submission handle.
 pub mod writer;

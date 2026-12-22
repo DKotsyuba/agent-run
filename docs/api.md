@@ -749,7 +749,8 @@ keep running, and a closed output pipe terminates the process.
 
 `steer` queues one command and returns its receipt:
 `{command_id, agent_id, kind, state, route}`, plus `result` once the command is
-completed. `route` is `direct` when the supervisor writes to the harness,
+completed. An instruction Agent Bridge has not taken yet is `pending`; `waiting`
+then says why: `waiting_for_session` or `bridge_unavailable`. `route` is `direct` when the supervisor writes to the harness,
 `direct_no_carrier` when it does so because the launch has no session Bridge can
 address, `bridge` when Agent Bridge delivers, and null until the launch has
 fixed it. The optional `request_id` makes the call safe to repeat: the same id
@@ -768,7 +769,12 @@ to send under bounded backlog pressure (`accepted:false`,
 `backlog_pressure_unsent` — provably nothing was written), and every bounded
 end after a possible write (`accepted:null` with the finite reason, e.g.
 `uncertain_timeout` or `uncertain_backlog_pressure` — the input may have been
-taken). Interleaved engine notifications are never dropped to make room for
+taken). On the `bridge` route `reason` also names an instruction that was not
+delivered (`expired`, `finish_accepted`, `cancelled`, `agent_terminal`,
+`refused`) and two unknown outcomes: `write_interrupted`, when the supervisor
+died during the write, and `bridge_outcome_unknown`. `write_interrupted` is also
+shown for a direct instruction whose supervisor died without a result. An
+unknown instruction is never sent again. Interleaved engine notifications are never dropped to make room for
 a control exchange: retention is fixed and bounded, a full backlog stops the
 exchange before reading, and a late correlated reply is recorded as
 metadata only.

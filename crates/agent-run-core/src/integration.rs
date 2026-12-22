@@ -217,41 +217,47 @@ impl Service {
             Some(sequence) => agent_identity::resolve_sequence(&store, agent_id, sequence)?,
             None => agent_identity::resolve(&store, agent_id, None)?,
         };
-        let (row, before) = capture(&store, &selected.id)?;
+        let (row, communication) = self.observe(&store, &selected.id)?;
+        self.integration_result(&store, &row, communication)
+    }
+
+    /// Resolves the Bridge address of a running worker's exact native session.
+    /// `None` covers every reason without one, such as a session Bridge does not
+    /// know yet, an unreachable Bridge or an ended worker. Blocks on socket I/O.
+    pub(crate) fn worker_address(&self, execution: &AgentId) -> Result<Option<String>> {
+        let store = Store::open(&self.home)?;
+        Ok(match self.observe(&store, execution)?.1 {
+            Communication::Observed { address, .. } => Some(address),
+            _ => None,
+        })
+    }
+
+    /// Asks Bridge for one execution's address between two identical local
+    /// snapshots, so a replaced process or session never gets an older address.
+    fn observe(&self, store: &Store, id: &AgentId) -> Result<(Record, Communication)> {
+        let (row, before) = capture(store, id)?;
         let before = match before {
             Ok(value) => value,
-            Err(refusal) => return self.integration_result(&store, &row, refusal),
+            Err(refusal) => return Ok((row, refusal)),
         };
         let (config, _) = self.current_provider_config()?;
         let Some(bridge) = config.delivery.bridge else {
-            return self.integration_result(
-                &store,
-                &row,
-                unsupported(UnsupportedReason::ObserverUnconfigured),
-            );
+            return Ok((row, unsupported(UnsupportedReason::ObserverUnconfigured)));
         };
         let Some(token_file) = bridge.observation_token_file.as_ref() else {
-            return self.integration_result(
-                &store,
-                &row,
-                unsupported(UnsupportedReason::ObserverUnconfigured),
-            );
+            return Ok((row, unsupported(UnsupportedReason::ObserverUnconfigured)));
         };
         let communication = match crate::delivery::bridge::client_with_token(&bridge, token_file) {
             Ok((client, _)) => {
                 // Credential/config I/O cannot make an earlier local snapshot
                 // authoritative: check the same tuple immediately before lookup.
-                let (current, checked) = capture(&store, &selected.id)?;
+                let (current, checked) = capture(store, id)?;
                 match checked {
                     Ok(checked) if checked == before => {}
                     Ok(_) => {
-                        return self.integration_result(
-                            &store,
-                            &current,
-                            unknown(UnknownReason::IdentityChanged),
-                        );
+                        return Ok((current, unknown(UnknownReason::IdentityChanged)));
                     }
-                    Err(refusal) => return self.integration_result(&store, &current, refusal),
+                    Err(refusal) => return Ok((current, refusal)),
                 }
                 let host = match before.native.harness {
                     agent_run_domain::HarnessId::Codex => Host::Codex,
@@ -306,13 +312,13 @@ impl Service {
             }
             Err(_) => unknown(UnknownReason::Unavailable),
         };
-        let (row, after) = capture(&store, &selected.id)?;
+        let (row, after) = capture(store, id)?;
         let communication = match after {
             Ok(after) if before == after => communication,
             Ok(_) => unknown(UnknownReason::IdentityChanged),
             Err(reason) => reason,
         };
-        self.integration_result(&store, &row, communication)
+        Ok((row, communication))
     }
 
     /// Projects the existing stable AgentView with private cleanup PID redacted.
@@ -341,7 +347,7 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use agent_run_config::provider_config::ProviderConfig;
     use agent_run_domain::{AccountRecord, AccountStatus, HarnessId, ProviderStartRequest};
@@ -358,15 +364,15 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// Disposable real owned process and durable provider records; no model is launched.
-    struct Fixture {
+    pub(crate) struct Fixture {
         /// Home lifetime; all credentials/configuration are synthetic.
-        temp: tempfile::TempDir,
+        pub(crate) temp: tempfile::TempDir,
         /// Service observes only this fixture home.
         service: Service,
         /// Exact first execution identity.
-        id: AgentId,
+        pub(crate) id: AgentId,
         /// Exact owned attempt.
-        attempt: String,
+        pub(crate) attempt: String,
         /// Private child process, killed/reaped by this fixture only.
         child: Child,
     }
@@ -374,7 +380,7 @@ mod tests {
     impl Fixture {
         /// Builds a valid frozen role/admission and records native evidence through
         /// supported store operations, with this test process as its supervisor.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().canonicalize().unwrap();
             agent_run_store::fixture::initialize(&home).unwrap();
@@ -504,7 +510,7 @@ mod tests {
         }
 
         /// Opens an isolated fixture connection; tests may deliberately corrupt facts.
-        fn store(&self) -> Store<'static> {
+        pub(crate) fn store(&self) -> Store<'static> {
             agent_run_store::fixture::open(self.temp.path()).unwrap()
         }
 
@@ -575,7 +581,7 @@ mod tests {
 
     /// Accepts a synthetic authenticated finish through the normal store operation,
     /// preserving the real immutable payload/lifecycle constraints in race fixtures.
-    fn finish(store: &mut Store, id: &AgentId, attempt: &str) {
+    pub(crate) fn finish(store: &mut Store, id: &AgentId, attempt: &str) {
         store
             .accept_worker_finish(
                 id,

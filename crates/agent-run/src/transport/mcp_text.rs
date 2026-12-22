@@ -280,6 +280,8 @@ struct CommandTextView {
     kind: String,
     /// Validated durable queue state.
     state: String,
+    /// Why Bridge has not taken the instruction yet.
+    waiting: Option<String>,
     /// How the instruction ended, once it is over.
     outcome: Option<String>,
 }
@@ -1509,7 +1511,7 @@ fn render(name: &str, value: &Value, limit: usize) -> Result<String> {
             name,
             &projected::<CommandTextView>(json!({
                 "agent_id": value["agent_id"], "command_id": value["command_id"], "kind": value["kind"], "state": value["state"],
-                "outcome": steer_outcome(&value["result"])
+                "waiting": value["waiting"], "outcome": steer_outcome(&value["result"])
             }))?,
             limit,
         ),
@@ -2547,6 +2549,9 @@ mod tests {
             let steer = text("steer", &replay);
             assert!(steer.contains(line), "{steer}");
         }
+        let mut waiting = row.clone();
+        waiting["waiting"] = json!("bridge_unavailable");
+        assert!(text("steer", &waiting).contains("- Waiting: bridge_unavailable\n"));
         let mut terminal = agent_view();
         terminal["status"] = json!("cancelled");
         let finished = text("cancel", &terminal);

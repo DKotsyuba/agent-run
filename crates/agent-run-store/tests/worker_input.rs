@@ -3,12 +3,16 @@ use crate::common;
 
 use agent_run_domain::{
     Error,
+    bridge::BridgeOwner,
     domain::{AgentId, Outcome},
     worker::{FinishGuard, FinishRequest, FinishStatus},
 };
 use agent_run_store::{
     Store,
-    worker_input::{self, InputKind, WriteRefusal, WriteStart, event_id, scope},
+    worker_input::{
+        self, BridgeEnd, InputChange, InputDelivery, InputKind, InputTarget, InputWait, OpenWrite,
+        WriteRefusal, WriteStart, event_id, scope,
+    },
 };
 use serde_json::{Value, json};
 
@@ -436,5 +440,121 @@ fn undelivered_steer_is_reported_once() {
     assert!(
         notices(&store, &id).is_empty(),
         "the direct route is unchanged"
+    );
+}
+
+/// Destination the broker would freeze for a test instruction.
+fn target(address: &str) -> InputTarget {
+    InputTarget {
+        owner: BridgeOwner {
+            registration_socket: "/bridge/registration.sock".into(),
+            core_socket: "/bridge/core.sock".into(),
+            token_file: "/bridge/token".into(),
+            credential_sha256: "a".repeat(64),
+            producer: "agent-run".into(),
+        },
+        address: address.into(),
+    }
+}
+
+/// Ends the running attempt the way terminal cleanup does.
+fn end(store: &Store, id: &AgentId) {
+    for sql in [
+        "UPDATE agents SET status='failed',finished_at=2 WHERE id=?",
+        "UPDATE attempts SET ownership_active=0,finished_at=2 WHERE agent_id=?",
+    ] {
+        store.conn.execute(sql, [id.as_str()]).unwrap();
+    }
+}
+
+/// Publication progress shows in the receipt; the destination and custody, once
+/// recorded, are never replaced.
+#[test]
+fn publication_progress_is_monotone() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    let mut update = |target: Option<InputTarget>, accepted, waiting| {
+        store.update_input(
+            &id,
+            command,
+            &InputChange::Delivery(InputDelivery {
+                target,
+                accepted,
+                waiting,
+            }),
+        )
+    };
+    let here = || Some(target("local/claude-code/worker/session"));
+    assert!(update(None, false, Some(InputWait::WaitingForSession)).unwrap());
+    assert!(matches!(update(None, true, None), Err(Error::Conflict)));
+    assert!(update(here(), false, None).unwrap());
+    assert!(update(here(), true, None).unwrap());
+    for (target, accepted) in [
+        (None, true),
+        (Some(target("local/claude-code/worker/other")), true),
+        (here(), false),
+    ] {
+        assert!(matches!(
+            update(target, accepted, None),
+            Err(Error::Conflict)
+        ));
+    }
+    let receipt = worker_input::receipt(&store.conn, &id, command).unwrap();
+    assert_eq!(receipt["state"], "claimed");
+    assert!(receipt.get("waiting").is_none());
+}
+
+/// A live carrier's write is left alone; once the carrier is gone the
+/// instruction is possibly delivered, even if Bridge claims it was refused.
+#[test]
+fn settlement_never_contradicts_a_started_write() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    begin(&mut store, &id, command);
+    let settle = InputChange::Settle(BridgeEnd::NotDelivered);
+    assert_eq!(open_write(&store), [OpenWrite::Live]);
+    assert!(!store.update_input(&id, command, &settle).unwrap());
+    end(&store, &id);
+    assert_eq!(open_write(&store), [OpenWrite::Lost]);
+    assert!(store.update_input(&id, command, &settle).unwrap());
+    assert!(open_write(&store).is_empty());
+    let receipt = worker_input::receipt(&store.conn, &id, command).unwrap();
+    assert_eq!(
+        receipt["result"],
+        json!({"accepted":null,"reason":"write_interrupted"})
+    );
+    assert_eq!(notices(&store, &id).len(), 1);
+    assert!(!store.update_input(&id, command, &settle).unwrap());
+    assert_eq!(notices(&store, &id).len(), 1);
+}
+
+/// Write state of every open instruction.
+fn open_write(store: &Store) -> Vec<OpenWrite> {
+    worker_input::open_inputs(&store.conn)
+        .unwrap()
+        .iter()
+        .map(|open| open.write)
+        .collect()
+}
+
+/// A direct launch never enters the broker's list. Its instruction that was
+/// taken by a supervisor that died is reported as possibly delivered.
+#[test]
+fn direct_instruction_of_a_dead_supervisor_is_unknown() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("direct"));
+    run(&mut store, &id, ATTEMPT);
+    store.enqueue(&id, "steer", &json!({"text":"go"})).unwrap();
+    let (command, _, _) = store.claim_command(&id).unwrap().unwrap();
+    end(&store, &id);
+    assert!(open_write(&store).is_empty());
+    let receipt = worker_input::receipt(&store.conn, &id, command).unwrap();
+    assert_eq!(
+        receipt["result"],
+        json!({"accepted":null,"reason":"write_interrupted"})
     );
 }

@@ -7,6 +7,7 @@ use agent_run_domain::{
     worker::WorkerMessageKind,
 };
 use agent_run_platform::fs::Dir;
+use agent_run_store::worker_input::{HandedInput, InputTarget};
 use bridge_sdk::{Client, ClientError, TransportOutcome, bridge_protocol::*};
 use std::{io::Read, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
@@ -60,18 +61,9 @@ pub(super) fn intent(
         ))
         .map_err(|_| invalid("invalid Bridge destination"))?
         .canonical();
-        let (_, credential_sha256) = client(config)
+        let owner = owner(config)
             .map_err(|_| invalid("protected Bridge producer credential unavailable"))?;
-        (
-            BridgeOwner {
-                registration_socket: config.registration_socket.clone(),
-                core_socket: config.core_socket.clone(),
-                token_file: config.token_file.clone(),
-                credential_sha256,
-                producer: "agent-run".into(),
-            },
-            address,
-        )
+        (owner, address)
     };
     let identity = agent_run_platform::fs::sha256(claim.delivery_id.as_bytes());
     let ttl = u64::from(claim.policy.notice_ttl_seconds);
@@ -86,6 +78,45 @@ pub(super) fn intent(
         message,
         expires_at_ms,
         urgent: false,
+        delivery_scope_key: None,
+        predecessor: None,
+        intent_hash: String::new(),
+    };
+    intent.intent_hash = publication_intent_fingerprint(
+        &params(&intent).map_err(|_| invalid("invalid Bridge publication intent"))?,
+    )
+    .map_err(|_| invalid("invalid Bridge publication fingerprint"))?;
+    Ok(intent)
+}
+
+/// Freezes the configured deployment and its credential as the owner of new publications.
+pub(crate) fn owner(config: &BridgeDelivery) -> std::result::Result<BridgeOwner, ClientError> {
+    let (_, credential_sha256) = client(config)?;
+    Ok(BridgeOwner {
+        registration_socket: config.registration_socket.clone(),
+        core_socket: config.core_socket.clone(),
+        token_file: config.token_file.clone(),
+        credential_sha256,
+        producer: "agent-run".into(),
+    })
+}
+
+/// Rebuilds the publication of one handed instruction. Every field comes from
+/// frozen facts, so each call returns the identical intent.
+pub(crate) fn input_intent(input: &HandedInput, target: &InputTarget) -> Result<BridgeIntent> {
+    let mut intent = BridgeIntent {
+        owner: target.owner.clone(),
+        request_id: format!(
+            "ar-input-{}",
+            agent_run_platform::fs::sha256(input.event_id.as_bytes())
+        ),
+        event_id: input.event_id.clone(),
+        address: target.address.clone(),
+        kind: input.kind.event_kind().into(),
+        message: input.text.clone(),
+        expires_at_ms: input.expires_at_ms,
+        urgent: input.kind.urgent(),
+        delivery_scope_key: Some(input.scope.clone()),
         predecessor: None,
         intent_hash: String::new(),
     };
@@ -116,7 +147,7 @@ fn params(intent: &BridgeIntent) -> std::result::Result<PublishParams, ClientErr
         metadata,
         expires_at_ms: intent.expires_at_ms,
         ttl_ms: None,
-        delivery_scope_key: None,
+        delivery_scope_key: intent.delivery_scope_key.clone(),
         urgent: intent.urgent,
     })
 }
@@ -235,23 +266,68 @@ fn custody(
     Ok(receipt)
 }
 
-/// Fresh publication uses only its frozen deployment/credential association.
-/// Unknown custody or changed key performs read-only same-owner status reconciliation;
-/// absence is held, never republished. Positive exact history survives grant tightening
-/// and verified same-publisher key rotation; changing endpoints/files never re-homes it.
-fn publish(
+/// Refuses a configuration that names another Bridge than the frozen owner.
+fn same_deployment(
     config: &BridgeDelivery,
-    intent: &BridgeIntent,
-    was_unknown: bool,
-) -> std::result::Result<EventReceipt, ClientError> {
-    if config.registration_socket != intent.owner.registration_socket
-        || config.core_socket != intent.owner.core_socket
-        || config.token_file != intent.owner.token_file
+    owner: &BridgeOwner,
+) -> std::result::Result<(), ClientError> {
+    if config.registration_socket != owner.registration_socket
+        || config.core_socket != owner.core_socket
+        || config.token_file != owner.token_file
     {
         return Err(ClientError::InvalidConfig(
             "Bridge deployment owner changed",
         ));
     }
+    Ok(())
+}
+
+/// Reads what Bridge knows about a published event; `None` means it never took it.
+///
+/// `retire` first closes the event's delivery scope, so that nothing undelivered
+/// in it is handed off later. Both steps are safe to repeat.
+pub(crate) fn event_status(
+    config: &BridgeDelivery,
+    intent: &BridgeIntent,
+    retire: bool,
+) -> std::result::Result<Option<EventStatus>, ClientError> {
+    same_deployment(config, &intent.owner)?;
+    let (client, _) = client(config)?;
+    if retire && let Some(scope_key) = &intent.delivery_scope_key {
+        client.retire_delivery_scope(
+            format!(
+                "ar-retire-{}",
+                agent_run_platform::fs::sha256(scope_key.as_bytes())
+            ),
+            RetireDeliveryScopeParams {
+                scope_key: scope_key.clone(),
+                action: RetirementAction::RetireUnhanded,
+            },
+        )?;
+    }
+    let status = client.status(
+        format!("{}-status", intent.request_id),
+        StatusSelector::Event {
+            event_id: intent.event_id.clone(),
+        },
+    )?;
+    let StatusResult::Event { event: Some(event) } = status else {
+        return Ok(None);
+    };
+    custody(intent, event.receipt.clone())?;
+    Ok(Some(event))
+}
+
+/// Fresh publication uses only its frozen deployment/credential association.
+/// Unknown custody or changed key performs read-only same-owner status reconciliation;
+/// absence is held, never republished. Positive exact history survives grant tightening
+/// and verified same-publisher key rotation; changing endpoints/files never re-homes it.
+pub(crate) fn publish(
+    config: &BridgeDelivery,
+    intent: &BridgeIntent,
+    was_unknown: bool,
+) -> std::result::Result<EventReceipt, ClientError> {
+    same_deployment(config, &intent.owner)?;
     let parameters = params(intent)?;
     if publication_intent_fingerprint(&parameters).map_err(ClientError::InvalidRequest)?
         != intent.intent_hash
@@ -302,6 +378,7 @@ fn publish(
             .iter()
             .any(|kind| kind == "*" || kind == &intent.kind)
         || intent.message.len() as u64 > capabilities.limits.payload_bytes
+        || (intent.delivery_scope_key.is_some() && !capabilities.features.delivery_scopes)
     {
         return Err(ClientError::InvalidConfig(
             "producer grant does not support frozen delivery",

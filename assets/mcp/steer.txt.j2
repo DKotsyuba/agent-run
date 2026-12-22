@@ -2,6 +2,9 @@ agent-run steer accepted
 
 - Agent: {{ agent_id }}
 - Command: {{ kind }} #{{ command_id }} ({{ state }}){% if state == "pending" %} — durable, applies to the active run{% endif %}{{ "" }}
+{% if waiting %}
+- Waiting: {{ waiting }}
+{% endif %}
 {% if outcome %}
 - Outcome: {{ outcome }}
 {% endif %}

@@ -268,6 +268,34 @@ before its lease can be retried. A missing or malformed configuration at that
 point leaves the delivery unsent; a change after the lease never discards an
 acknowledgement or its evidence.
 
+## Instructions through Bridge
+
+On the `bridge` input route the supervisor never writes a claimed instruction
+itself. It freezes the event in the command's `payload_json.bridge`: the
+identity `agent-run.input:<execution>:<command>`, the scope
+`agent-run:input:<execution>`, the kind, the text and an optional expiry. The
+route is fixed when the worker launches and is never a fallback for a Bridge
+failure.
+
+The broker runs one pass a second over open instructions. It records the
+session address before the first publication, publishes the frozen event and
+records custody, so a crash at any point repeats the identical event. Only one
+steer per execution is open at Bridge, which keeps steers in order. Bridge then
+calls the supervisor's owner socket. The supervisor commits `write_started`
+before its single native write and the result after it.
+
+An instruction ends in one of three ways:
+
+- the supervisor stores the result of its write;
+- the broker finds a started write whose supervisor is gone and stores
+  `accepted:null`, `write_interrupted`, without asking Bridge;
+- no write was started, so the broker reads the event status from Bridge. After
+  the execution has ended it first retires the scope, which stops every delivery
+  Bridge has not begun.
+
+While Bridge is unreachable an open instruction waits. A stored result is never
+replaced and an event with a started write is never written again.
+
 ## Capacity and diagnostics
 
 Agent Quota collects observations, computes quota standings and presents

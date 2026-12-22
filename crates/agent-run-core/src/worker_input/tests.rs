@@ -1,0 +1,808 @@
+//! Recovery of Bridge instructions with a real store, killed processes and a synthetic Bridge.
+//!
+//! The parent test plays Bridge and inspects the store. Children of the test
+//! binary play the supervisor and the broker and are killed at a chosen step.
+
+use super::*;
+use crate::{
+    integration::tests::{Fixture, finish},
+    writer_test_harness::{Harness, block_on},
+};
+use agent_run_store::{
+    Store,
+    worker_input::{self, WriteStart},
+};
+use bridge_sdk::bridge_protocol::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+};
+
+/// Address of the fixture worker's native session.
+const ADDRESS: &str = "local/claude-code/worker-private/native-session";
+
+/// Step at which the synthetic Bridge stops answering, so a child can be killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Before the session address is returned.
+    Resolve,
+    /// Before the publication request is sent.
+    Capabilities,
+    /// With the publication received and not stored.
+    PublishReceived,
+    /// With the publication stored and its reply lost.
+    PublishStored,
+    /// With the scope retired and its reply lost.
+    Retire,
+    /// Before the event status is returned.
+    Status,
+}
+
+/// One event Bridge holds.
+struct Event {
+    /// Exact accepted publication.
+    params: PublishParams,
+    /// Status Bridge reports.
+    status: EventStatus,
+}
+
+/// State of the synthetic Bridge.
+#[derive(Default)]
+struct BridgeState {
+    /// Accepted events in order.
+    events: Vec<Event>,
+    /// Scopes closed for delivery.
+    retired: Vec<String>,
+    /// Bridge knows the worker's session.
+    registered: bool,
+    /// Next step that gets no answer.
+    stop: Option<Stop>,
+}
+
+/// Synthetic Bridge that answers the SDK protocol on one socket.
+struct Bridge {
+    /// Shared state.
+    state: Arc<Mutex<BridgeState>>,
+    /// Receives each step that got no answer.
+    stopped: mpsc::Receiver<Stop>,
+    /// Socket path.
+    socket: PathBuf,
+}
+
+impl Bridge {
+    /// Starts answering on the home's configured socket.
+    fn start(home: &Path) -> Self {
+        let socket = home.join("b.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let state = Arc::new(Mutex::new(BridgeState {
+            registered: true,
+            ..Default::default()
+        }));
+        let (sender, stopped) = mpsc::channel();
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut line = String::new();
+                if stream.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let request = decode_request(line.trim_end().as_bytes()).unwrap();
+                match answer(&mut shared.lock().unwrap(), &request) {
+                    Ok(response) => {
+                        let mut bytes = encode_response(&response).unwrap();
+                        bytes.push(b'\n');
+                        let _ = stream.get_mut().write_all(&bytes);
+                    }
+                    Err(stop) => {
+                        let _ = sender.send(stop);
+                        // Ends when the client is killed or gives up.
+                        let _ = stream.read(&mut [0]);
+                    }
+                }
+            }
+        });
+        Self {
+            state,
+            stopped,
+            socket,
+        }
+    }
+
+    /// Changes or reads the state.
+    fn with<T>(&self, read: impl FnOnce(&mut BridgeState) -> T) -> T {
+        read(&mut self.state.lock().unwrap())
+    }
+
+    /// Reports `delivery` for the only event.
+    fn deliver(&self, delivery: DeliveryState) {
+        self.with(|state| state.events[0].status.delivery.delivery = delivery);
+    }
+}
+
+/// Answers one request, or names the step that gets no answer.
+fn answer(state: &mut BridgeState, request: &Request) -> std::result::Result<Response, Stop> {
+    let stop = |state: &mut BridgeState, step| {
+        if state.stop == Some(step) {
+            state.stop = None;
+            return Err(step);
+        }
+        Ok(())
+    };
+    let result = match &request.operation {
+        Operation::ResolveRecipient(_) => {
+            stop(state, Stop::Resolve)?;
+            OperationResult::ResolveRecipient(ResolveRecipientResult {
+                sampled_at_ms: 1,
+                resolution: if state.registered {
+                    RecipientResolution::Resolved {
+                        address: ADDRESS.into(),
+                    }
+                } else {
+                    RecipientResolution::Unavailable
+                },
+            })
+        }
+        Operation::Capabilities(_) => {
+            stop(state, Stop::Capabilities)?;
+            OperationResult::Capabilities(capabilities())
+        }
+        Operation::PublishUrgent(params) => {
+            stop(state, Stop::PublishReceived)?;
+            let known = state
+                .events
+                .iter()
+                .find(|event| event.params.event_id == params.event_id);
+            let replayed = known.is_some();
+            let receipt = match known {
+                Some(event) => {
+                    assert_eq!(&event.params, params, "a repeated event must be identical");
+                    event.status.receipt.clone()
+                }
+                None => {
+                    let scope = params.delivery_scope_key.as_ref().unwrap();
+                    assert!(!state.retired.contains(scope), "published after retirement");
+                    let receipt = receipt(params);
+                    state.events.push(Event {
+                        params: params.clone(),
+                        status: status(receipt.clone()),
+                    });
+                    receipt
+                }
+            };
+            stop(state, Stop::PublishStored)?;
+            OperationResult::PublishUrgent(PublishResult { receipt, replayed })
+        }
+        Operation::RetireDeliveryScope(params) => {
+            state.retired.push(params.scope_key.clone());
+            for event in &mut state.events {
+                let delivery = &mut event.status.delivery.delivery;
+                if *delivery == DeliveryState::Unhanded {
+                    *delivery = DeliveryState::Disposed;
+                }
+            }
+            stop(state, Stop::Retire)?;
+            OperationResult::RetireDeliveryScope(RetireResult {
+                receipt: RetireReceipt {
+                    producer: "agent-run".into(),
+                    request_id: request.request_id.clone(),
+                    scope_key: params.scope_key.clone(),
+                    action: params.action,
+                    retired_at_ms: 1,
+                    disposed: 0,
+                    already_terminal: 0,
+                    preserved_possible_effect: 0,
+                    preserved_unhanded: 0,
+                },
+                replayed: false,
+            })
+        }
+        Operation::Status(params) => {
+            stop(state, Stop::Status)?;
+            let StatusSelector::Event { event_id } = &params.selector else {
+                panic!("only event status is read");
+            };
+            OperationResult::Status(StatusResult::Event {
+                event: state
+                    .events
+                    .iter()
+                    .find(|event| event.params.event_id == *event_id)
+                    .map(|event| event.status.clone()),
+            })
+        }
+        other => panic!("unexpected operation {other:?}"),
+    };
+    Ok(Response::ok(&request.request_id, result))
+}
+
+/// Capabilities of a Bridge that supports the whole route.
+fn capabilities() -> Capabilities {
+    Capabilities {
+        api_version: 1,
+        supported_versions: vec![1],
+        operations: vec![
+            "publish".into(),
+            "status".into(),
+            URGENT_PUBLICATION_CAPABILITY.into(),
+        ],
+        evidence_variants: vec![],
+        native_contracts: vec![],
+        modes: vec![Mode::Message, Mode::Inject],
+        policies: vec![PolicyKind::KeepAll],
+        reply_policies: vec![ReplyPolicy::SelfActor],
+        limits: Limits {
+            registration_request_bytes: 524288,
+            core_request_bytes: 524288,
+            response_bytes: 524288,
+            payload_bytes: 65536,
+            metadata_entries: 16,
+            rendered_manifest_bytes: 98304,
+            open_routes: 0,
+            assertions: 0,
+        },
+        grant: ProducerConstraints {
+            allowed_modes: vec![Mode::Message, Mode::Inject],
+            allowed_policies: vec![PolicyKind::KeepAll],
+            allowed_kinds: vec!["agent-run.steer".into()],
+            reply_policies: vec![ReplyPolicy::SelfActor],
+            native_scopes: vec![],
+            direct_address: true,
+        },
+        features: Features {
+            consume_assertion: false,
+            delivery_scopes: true,
+            host_observations: false,
+        },
+        retention: Retention {
+            durable_keys: true,
+            closed_tombstones: true,
+            credential_independent_identity: true,
+        },
+    }
+}
+
+/// Custody receipt of one publication.
+fn receipt(params: &PublishParams) -> EventReceipt {
+    EventReceipt {
+        event_id: params.event_id.clone(),
+        producer: "agent-run".into(),
+        destination: FrozenDestination {
+            address: ADDRESS.into(),
+            route_key: None,
+            caller_scope: None,
+            destination_scope: None,
+        },
+        envelope_hash: "a".repeat(64),
+        accepted_at_ms: 1,
+        acceptance_seq: 1,
+        intent_hash: publication_intent_fingerprint(params).unwrap(),
+    }
+}
+
+/// Status of an event Bridge has just accepted.
+fn status(receipt: EventReceipt) -> EventStatus {
+    EventStatus {
+        receipt,
+        custody_state: CustodyState::Pending,
+        delivery: DeliveryStatus {
+            delivery: DeliveryState::Unhanded,
+            attempt_state: None,
+            effective_mode: None,
+            note: None,
+            attempts_made: 0,
+            attempt: None,
+            tiers: vec![],
+            incident: None,
+            hold_reason: None,
+            blocked_by: None,
+        },
+    }
+}
+
+/// Running worker of a Bridge launch, with Bridge configured but not started.
+fn worker() -> Fixture {
+    let fixture = Fixture::new();
+    let home = fixture.temp.path();
+    let socket = home.join("b.sock");
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(home.join("config.toml"))
+        .unwrap();
+    let tokens = ["publisher", "observer"].map(|name| {
+        let path = home.join(name);
+        fs::write(&path, format!("synthetic-{name}-only")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    });
+    write!(config, "\n[delivery.bridge]\nregistration_socket={socket:?}\ncore_socket={socket:?}\ntoken_file={:?}\nobservation_token_file={:?}\nhost_id='local'\nclaude_store='parent'\n", tokens[0], tokens[1]).unwrap();
+    fixture
+        .store()
+        .event(
+            &fixture.id,
+            worker_input::ROUTE_EVENT,
+            &json!({"route":"bridge"}),
+        )
+        .unwrap();
+    fixture
+}
+
+/// Enqueues one steer, takes it as the supervisor does and hands it to Bridge delivery.
+fn hand_over(store: &mut Store, id: &AgentId, text: &str) -> i64 {
+    store.enqueue(id, "steer", &json!({"text":text})).unwrap();
+    let (command, _, _) = store.claim_command(id).unwrap().unwrap();
+    assert!(
+        store
+            .hand_over_command(id, command, InputKind::Steer, text, None)
+            .unwrap()
+    );
+    command
+}
+
+/// Writes one Bridge event as a carrier does; false when the store forbids the write.
+fn carry(store: &mut Store, home: &Path, id: &AgentId, attempt: &str, command: i64) -> bool {
+    let event = worker_input::event_id(id, command);
+    let scope = worker_input::scope(id);
+    let started = store
+        .begin_command_write(id, attempt, &event, Some(&scope))
+        .unwrap();
+    if !matches!(started, WriteStart::Started { .. }) {
+        return false;
+    }
+    let mut native = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("native"))
+        .unwrap();
+    writeln!(native, "{command}").unwrap();
+    true
+}
+
+/// Number of native writes made by any carrier.
+fn native_writes(home: &Path) -> usize {
+    fs::read_to_string(home.join("native")).map_or(0, |text| text.lines().count())
+}
+
+/// Ends the execution the way terminal cleanup of a dead supervisor does.
+fn end_execution(fixture: &Fixture) {
+    let mut store = fixture.store();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='failed',finished_at=2 WHERE id=?",
+            [fixture.id.as_str()],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute("UPDATE attempts SET ownership_active=0,finished_at=2", [])
+        .unwrap();
+    store.complete_terminal_commands(&fixture.id, 2.).unwrap();
+}
+
+/// Current receipt of one command.
+fn receipt_of(fixture: &Fixture, command: i64) -> Value {
+    worker_input::receipt(&fixture.store().conn, &fixture.id, command).unwrap()
+}
+
+/// Runs one fresh broker pass in this process.
+fn pass(fixture: &Fixture) -> usize {
+    broker_pass(fixture.temp.path())
+}
+
+/// Runs one fresh broker pass over `home` with its own writer.
+fn broker_pass(home: &Path) -> usize {
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        InputBroker::default().tick(&service).await.unwrap()
+    })
+}
+
+/// Starts a child test process with one role; the caller kills or awaits it.
+fn child(role: &str, fixture: &Fixture) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "worker_input::tests::process_role",
+            "--nocapture",
+        ])
+        .env("AGENT_RUN_INPUT_ROLE", role)
+        .env("AGENT_RUN_INPUT_HOME", fixture.temp.path())
+        .env("AGENT_RUN_INPUT_ID", fixture.id.as_str())
+        .env("AGENT_RUN_INPUT_ATTEMPT", &fixture.attempt)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Kills a child without letting it clean up.
+fn kill(mut child: Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// Child process of these tests; an ordinary run does nothing.
+///
+/// `broker` runs one pass. Any other role is a supervisor that works up to the
+/// named step, reports it and waits to be killed.
+#[test]
+fn process_role() {
+    let Ok(role) = std::env::var("AGENT_RUN_INPUT_ROLE") else {
+        return;
+    };
+    let home = PathBuf::from(std::env::var_os("AGENT_RUN_INPUT_HOME").unwrap());
+    if role == "broker" {
+        broker_pass(&home);
+        return;
+    }
+    let id: AgentId = std::env::var("AGENT_RUN_INPUT_ID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let attempt = std::env::var("AGENT_RUN_INPUT_ATTEMPT").unwrap();
+    let mut store = agent_run_store::fixture::open(&home).unwrap();
+    supervise(&mut store, &home, &id, &attempt, &role);
+    println!("reached {role}");
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Runs a supervisor's steps for one steer up to `last`.
+fn supervise(store: &mut Store, home: &Path, id: &AgentId, attempt: &str, last: &str) {
+    store
+        .enqueue(id, "steer", &json!({"text":"go on","request_id":"one"}))
+        .unwrap();
+    if last == "pending" {
+        return;
+    }
+    let (command, _, _) = store.claim_command(id).unwrap().unwrap();
+    if last == "claimed" {
+        return;
+    }
+    store
+        .hand_over_command(id, command, InputKind::Steer, "go on", None)
+        .unwrap();
+    if last == "handed" {
+        return;
+    }
+    if last == "started" {
+        let event = worker_input::event_id(id, command);
+        store
+            .begin_command_write(id, attempt, &event, None)
+            .unwrap();
+        return;
+    }
+    assert!(carry(store, home, id, attempt, command));
+    if last == "written" {
+        return;
+    }
+    store
+        .complete_command(
+            id,
+            command,
+            &json!({"accepted":true,"evidence":"stdin_written"}),
+        )
+        .unwrap();
+}
+
+/// A supervisor killed after any step leaves an instruction that ends once with
+/// the truth: not delivered before the write, unknown after it, delivered once
+/// the result is stored. No later delivery of the event writes again.
+#[test]
+fn killed_supervisor_leaves_a_final_instruction() {
+    for (step, accepted, reason, writes) in [
+        ("pending", json!(false), Some("agent_terminal"), 0),
+        ("claimed", json!(false), Some("agent_terminal"), 0),
+        ("handed", json!(false), Some("agent_terminal"), 0),
+        ("started", json!(null), Some("write_interrupted"), 0),
+        ("written", json!(null), Some("write_interrupted"), 1),
+        ("stored", json!(true), None, 1),
+    ] {
+        let fixture = worker();
+        let bridge = Bridge::start(fixture.temp.path());
+        let mut supervisor = child(step, &fixture);
+        let mut output = BufReader::new(supervisor.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("reached") {
+            line.clear();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0, "{step}");
+        }
+        kill(supervisor);
+        end_execution(&fixture);
+        pass(&fixture);
+        let receipt = receipt_of(&fixture, 1);
+        assert_eq!(receipt["state"], "completed", "{step}: {receipt}");
+        assert_eq!(receipt["result"]["accepted"], accepted, "{step}: {receipt}");
+        assert_eq!(receipt["result"]["reason"].as_str(), reason, "{step}");
+        let mut store = fixture.store();
+        assert!(!carry(
+            &mut store,
+            fixture.temp.path(),
+            &fixture.id,
+            &fixture.attempt,
+            1
+        ));
+        assert_eq!(native_writes(fixture.temp.path()), writes, "{step}");
+        assert_eq!(bridge.with(|state| state.events.len()), 0, "{step}");
+        // The caller that lost the first reply reads the end with its request id.
+        let repeated = store
+            .enqueue(
+                &fixture.id,
+                "steer",
+                &json!({"text":"go on","request_id":"one"}),
+            )
+            .unwrap();
+        assert_eq!(repeated, receipt, "{step}");
+    }
+}
+
+/// A broker killed at any step of a publication leaves one identical event at
+/// Bridge after the next pass, and the worker gets the text once.
+#[test]
+fn killed_broker_publishes_one_event() {
+    for step in [
+        Stop::Resolve,
+        Stop::Capabilities,
+        Stop::PublishReceived,
+        Stop::PublishStored,
+    ] {
+        let fixture = worker();
+        let home = fixture.temp.path();
+        let bridge = Bridge::start(home);
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        bridge.with(|state| state.stop = Some(step));
+        let broker = child("broker", &fixture);
+        assert_eq!(
+            bridge.stopped.recv_timeout(Duration::from_secs(60)),
+            Ok(step)
+        );
+        kill(broker);
+        assert_eq!(receipt_of(&fixture, command)["state"], "pending");
+        pass(&fixture);
+        assert_eq!(receipt_of(&fixture, command)["state"], "claimed");
+        bridge.with(|state| {
+            assert_eq!(state.events.len(), 1, "{step:?}");
+            let params = &state.events[0].params;
+            assert_eq!(params.kind, "agent-run.steer");
+            assert!(params.urgent);
+            assert_eq!(
+                params.event_id,
+                worker_input::event_id(&fixture.id, command)
+            );
+            assert_eq!(
+                params.delivery_scope_key,
+                Some(worker_input::scope(&fixture.id))
+            );
+        });
+        let mut store = fixture.store();
+        for first in [true, false] {
+            assert_eq!(
+                carry(&mut store, home, &fixture.id, &fixture.attempt, command),
+                first
+            );
+        }
+        let result = json!({"accepted":true,"evidence":"stdin_written"});
+        store
+            .complete_command(&fixture.id, command, &result)
+            .unwrap();
+        // Bridge lost the carrier's receipt; the stored result stays.
+        bridge.deliver(DeliveryState::Review);
+        assert_eq!(pass(&fixture), 0);
+        assert_eq!(receipt_of(&fixture, command)["result"], result);
+        assert_eq!(native_writes(home), 1);
+    }
+}
+
+/// When the worker ends while the broker is dead, the next broker closes the
+/// scope before it reports the instruction as not delivered.
+#[test]
+fn killed_broker_closes_an_ended_worker() {
+    for step in [
+        Stop::PublishReceived,
+        Stop::PublishStored,
+        Stop::Retire,
+        Stop::Status,
+    ] {
+        let fixture = worker();
+        let bridge = Bridge::start(fixture.temp.path());
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        if matches!(step, Stop::Retire | Stop::Status) {
+            pass(&fixture);
+            end_execution(&fixture);
+        }
+        bridge.with(|state| state.stop = Some(step));
+        let broker = child("broker", &fixture);
+        assert_eq!(
+            bridge.stopped.recv_timeout(Duration::from_secs(60)),
+            Ok(step)
+        );
+        kill(broker);
+        if matches!(step, Stop::PublishReceived | Stop::PublishStored) {
+            end_execution(&fixture);
+        }
+        assert!(receipt_of(&fixture, command).get("result").is_none());
+        pass(&fixture);
+        let receipt = receipt_of(&fixture, command);
+        assert_eq!(
+            receipt["result"],
+            json!({"accepted":false,"reason":"agent_terminal"}),
+            "{step:?}"
+        );
+        assert!(bridge.with(|state| state.retired.contains(&worker_input::scope(&fixture.id))));
+    }
+}
+
+/// Without Bridge an instruction waits and says why; nothing is written, and it
+/// is published once Bridge and the worker's session are there.
+#[test]
+fn instruction_waits_for_bridge_and_session() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+    assert_eq!(pass(&fixture), 1);
+    assert_eq!(pass(&fixture), 0);
+    assert_eq!(
+        receipt_of(&fixture, command)["waiting"],
+        "bridge_unavailable"
+    );
+    let bridge = Bridge::start(home);
+    bridge.with(|state| state.registered = false);
+    pass(&fixture);
+    let receipt = receipt_of(&fixture, command);
+    assert_eq!(receipt["state"], "pending");
+    assert_eq!(receipt["waiting"], "waiting_for_session");
+    bridge.with(|state| state.registered = true);
+    pass(&fixture);
+    let receipt = receipt_of(&fixture, command);
+    assert_eq!(receipt["state"], "claimed");
+    assert!(receipt.get("waiting").is_none());
+    assert_eq!(native_writes(home), 0);
+
+    // Bridge going away after custody changes nothing until it is back.
+    fs::remove_file(&bridge.socket).unwrap();
+    end_execution(&fixture);
+    assert_eq!(pass(&fixture), 0);
+    assert!(receipt_of(&fixture, command).get("result").is_none());
+}
+
+/// A later steer is published only after the earlier one is over.
+#[test]
+fn steers_keep_their_order() {
+    let fixture = worker();
+    let bridge = Bridge::start(fixture.temp.path());
+    let first = hand_over(&mut fixture.store(), &fixture.id, "one");
+    let second = hand_over(&mut fixture.store(), &fixture.id, "two");
+    pass(&fixture);
+    pass(&fixture);
+    assert_eq!(bridge.with(|state| state.events.len()), 1);
+    assert_eq!(receipt_of(&fixture, second)["state"], "pending");
+    bridge.deliver(DeliveryState::HookSubmitted);
+    pass(&fixture);
+    assert_eq!(
+        receipt_of(&fixture, first)["result"],
+        json!({"accepted":true,"evidence":"hook_submitted"})
+    );
+    assert_eq!(bridge.with(|state| state.events.len()), 2);
+}
+
+/// Bridge's refusal is reported with the reason Run knows, and a running
+/// carrier's write is never ended by the broker.
+#[test]
+fn refusals_name_the_local_reason_and_live_writes_wait() {
+    let fixture = worker();
+    let bridge = Bridge::start(fixture.temp.path());
+    let command = hand_over(&mut fixture.store(), &fixture.id, "one");
+    pass(&fixture);
+    finish(&mut fixture.store(), &fixture.id, &fixture.attempt);
+    bridge.deliver(DeliveryState::Refused);
+    pass(&fixture);
+    assert_eq!(
+        receipt_of(&fixture, command)["result"],
+        json!({"accepted":false,"reason":"finish_accepted"})
+    );
+
+    let fixture = worker();
+    let bridge = Bridge::start(fixture.temp.path());
+    let command = hand_over(&mut fixture.store(), &fixture.id, "one");
+    pass(&fixture);
+    carry(
+        &mut fixture.store(),
+        fixture.temp.path(),
+        &fixture.id,
+        &fixture.attempt,
+        command,
+    );
+    bridge.deliver(DeliveryState::Review);
+    assert_eq!(pass(&fixture), 0);
+    assert!(receipt_of(&fixture, command).get("result").is_none());
+}
+
+/// Every Bridge state maps to one honest end or stays open.
+#[test]
+fn bridge_states_map_to_honest_ends() {
+    use AttemptState as A;
+    use DeliveryState as D;
+    let input = |expires_at_ms, accepted| HandedInput {
+        event_id: "event".into(),
+        scope: "scope".into(),
+        kind: InputKind::Health,
+        text: "text".into(),
+        expires_at_ms,
+        delivery: InputDelivery {
+            accepted,
+            ..Default::default()
+        },
+    };
+    let plain = input(None, true);
+    let end = |delivery, attempt_state, terminal| {
+        let mut status = status(EventReceipt {
+            event_id: "event".into(),
+            producer: "agent-run".into(),
+            destination: FrozenDestination {
+                address: ADDRESS.into(),
+                route_key: None,
+                caller_scope: None,
+                destination_scope: None,
+            },
+            envelope_hash: "a".repeat(64),
+            accepted_at_ms: 1,
+            acceptance_seq: 1,
+            intent_hash: "b".repeat(64),
+        });
+        status.delivery.delivery = delivery;
+        status.delivery.attempt_state = attempt_state;
+        bridge_end(Some(&status), &plain, terminal)
+    };
+    for (delivery, attempt, running, ended) in [
+        (D::Unhanded, None, None, Some(BridgeEnd::NotDelivered)),
+        (
+            D::Reserved,
+            Some(A::Reserved),
+            None,
+            Some(BridgeEnd::NotDelivered),
+        ),
+        (D::Invoking, Some(A::Invoking), None, None),
+        (D::Held, Some(A::NativeHeld), None, Some(BridgeEnd::Unknown)),
+        (
+            D::Review,
+            Some(A::OutcomeUnknown),
+            Some(BridgeEnd::Unknown),
+            Some(BridgeEnd::Unknown),
+        ),
+        (
+            D::Accepted,
+            Some(A::NativeAccepted),
+            Some(BridgeEnd::NativeReply),
+            Some(BridgeEnd::NativeReply),
+        ),
+        (
+            D::Disposed,
+            Some(A::OutcomeUnknown),
+            Some(BridgeEnd::Unknown),
+            Some(BridgeEnd::Unknown),
+        ),
+        (
+            D::Disposed,
+            Some(A::KnownUnsent),
+            Some(BridgeEnd::NotDelivered),
+            Some(BridgeEnd::NotDelivered),
+        ),
+    ] {
+        assert_eq!(end(delivery, attempt, false), running, "{delivery:?}");
+        assert_eq!(end(delivery, attempt, true), ended, "{delivery:?}");
+    }
+    // An event Bridge confirmed and then lost has no evidence left.
+    assert_eq!(bridge_end(None, &plain, false), Some(BridgeEnd::Unknown));
+    assert_eq!(
+        bridge_end(None, &input(Some(1), false), false),
+        Some(BridgeEnd::Expired)
+    );
+}

@@ -50,6 +50,9 @@ pub struct BridgeIntent {
     /// Negotiated wire urgency. Historical intentions default to ordinary publication.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
+    /// Producer lifetime key that lets the publisher retire undelivered events together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_scope_key: Option<String>,
     /// Ordering metadata from an already frozen legacy publication, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor: Option<String>,

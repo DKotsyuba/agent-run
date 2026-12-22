@@ -258,6 +258,7 @@ inventory! {
     144 RecordContextSample "record_context_sample" R B n;
     145 HandOverCommand "hand_over_command" R C y;
     146 BeginCommandWrite "begin_command_write" R C y;
+    147 UpdateInput "update_input" L N y;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -361,6 +362,7 @@ op! {
     SettleProcessWatches => ();
     DeclareWorkerWait => serde_json::Value;
     SettleWorkerWaits => u64;
+    UpdateInput => bool;
     RateExecution => agent_run_domain::task_record::RateResult;
     StoreTaskRecords => Vec<crate::task_records::StoredRecord>;
     RecordTaskExports => ();
@@ -559,6 +561,7 @@ op_enum! {
         SettleProcessWatches,
         DeclareWorkerWait,
         SettleWorkerWaits,
+        UpdateInput,
         RateExecution,
         StoreTaskRecords,
         RecordTaskExports,
