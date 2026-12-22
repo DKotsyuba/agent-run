@@ -48,6 +48,23 @@ pub(crate) async fn take(
     decision.block
 }
 
+/// Durably records that the launch's brief hook failed or cannot run
+/// (`reason`, see [`State::hook_failure`]). The brief is not delivered another
+/// way and the run continues.
+pub(crate) async fn hook_failed(
+    process: &mut Process,
+    store: &mut Persist,
+    record: &Record,
+    trigger: Trigger,
+    reason: &str,
+) {
+    if let Some(event) = process.memory_brief.hook_failure(trigger, reason) {
+        let _ = process
+            .observing(store.event_durable(&record.id, EVENT, &event))
+            .await;
+    }
+}
+
 /// Marks an observed native compaction; the first mark before the next turn
 /// records a pending event, or a delegated one when Bridge delivers.
 pub(crate) async fn compaction(process: &mut Process, store: &mut Persist, id: &AgentId) {

@@ -829,6 +829,18 @@ fn materialize_with_provider(
         mcp.insert(name.clone(), entry);
     }
     let mut hooks = super::plugins::hook_groups(runtime, &plugins.roots)?;
+    // A managed home's only `SessionStart` hook is the memory brief's.
+    if managed {
+        for group in hooks
+            .get_mut("SessionStart")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            group["hooks"][0]["timeout"] =
+                json!(super::managed_role::MANAGED_BRIEF_HOOK_TIMEOUT_SECS);
+        }
+    }
     if kind == Adapter::Codex && !research {
         let trusted = profile
             .mcp

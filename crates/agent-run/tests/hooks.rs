@@ -238,6 +238,45 @@ fn hook_output(home: &Path, args: &[&str], payload: &Value) -> Output {
     child.wait_with_output().expect("hook output")
 }
 
+/// A quiet failure the log drops, by level or by an unusable log directory,
+/// reaches stderr and still leaves the host `{}` and exit 0.
+#[test]
+fn quiet_bind_failure_the_log_drops_reaches_stderr() {
+    for (level, blocked) in [("ERROR", false), ("DEBUG", true)] {
+        let (home, _) = fake_agent_home();
+        if blocked {
+            let logs = home.path().join("logs");
+            let _ = std::fs::remove_dir_all(&logs);
+            std::fs::write(&logs, "not a directory").expect("block logs");
+        }
+        let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_agent-run"))
+            .args(["--home", home.path().to_str().expect("UTF-8 temp path")])
+            .args(["hook", "bind", "--quiet", "--transport", "codex_queue"])
+            .env("AGENT_RUN_LOG_LEVEL", level)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hook subprocess");
+        // No broker runs, so recording the restart wait fails.
+        let payload = json!({"hook_event_name":"PostToolUse","session_id":"dropped","tool_response":{"accepted":false,"agent_run_restart_id":7}});
+        child
+            .stdin
+            .take()
+            .expect("hook stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("hook payload");
+        let output = child.wait_with_output().expect("hook output");
+        assert_eq!(output.status.code(), Some(0), "{level}");
+        assert_eq!(output.stdout.as_slice(), b"{}\n", "{level}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("hook_bind_failed ").count(), 1, "{stderr}");
+        if !blocked {
+            assert!(logged_bind_failures(home.path()).is_empty());
+        }
+    }
+}
+
 /// Asserts one quiet hook gave the host session nothing: exit 0, an empty JSON
 /// object and no stderr, whether or not the binding succeeded.
 fn assert_quiet_ok(output: &Output) {

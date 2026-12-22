@@ -255,6 +255,19 @@ impl State {
         Some(event)
     }
 
+    /// The content-free event saying that the launch's `SessionStart` hook did
+    /// not do its part (`reason`: `hook_failed` or `hooks_disabled`), or
+    /// `None` when the launch carries no generation. `delivery` names who
+    /// delivers the brief in this attempt; under `run` delivery the hook only
+    /// serves Bridge's shadow plan.
+    pub fn hook_failure(&self, trigger: Trigger, reason: &str) -> Option<serde_json::Value> {
+        self.pull_generation?;
+        let mut event = self.undelivered(trigger, None).event();
+        event["outcome"] = "failed".into();
+        event["reason"] = reason.into();
+        Some(event)
+    }
+
     /// Whether a compaction was marked since the last Run-sent turn.
     pub fn pending(&self) -> bool {
         self.compacted

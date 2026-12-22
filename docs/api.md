@@ -918,8 +918,11 @@ context (also for a restart wait). A failure never reaches the host session
 either: the hook still prints `{}`, leaves stderr empty and exits 0, and each
 failed binding is one `hook_bind_failed` warning in the Run log. An operator
 call and an invocation that cannot be parsed have no log; they write that
-record to stderr, still with exit 0. The session learns about failures from
-`hook bridge-pull`, whose `run.bind_error` item carries every failed binding
+record to stderr, still with exit 0. The same happens when the log drops the
+record (`AGENT_RUN_LOG_LEVEL=ERROR`, an unusable or full log file, a busy
+lock), so a failure always leaves one trace. `--quiet` belongs beside a
+deliver-mode `hook bridge-pull`: the session learns about failures from
+it, whose `run.bind_error` item carries every failed binding
 and a restart wait that was not recorded. Without `--quiet`, and on the existing
 `hook context` and `hook bind` commands, payload handling, output, exit behavior
 and OpenCode transport support are unchanged.

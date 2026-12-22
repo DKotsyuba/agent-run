@@ -16,7 +16,7 @@ use crate::{
 use agent_run_adapters::{
     EngineResult, LaunchPlan,
     codex::session::{Session, failure_kind as structured_failure_kind},
-    io::{Event, Process},
+    io::{Event, Process, RpcDisposition},
     redact::StreamingRedactor,
 };
 use serde::{Deserialize, Serialize};
@@ -1040,19 +1040,34 @@ async fn run_inner(
     }
     // Managed and research checks above already require both switches. For
     // ordinary launches the sealed bytes distinguish new homes from legacy ones.
-    let plugin_free_config = if managed.is_none()
-        && !role.research_tools_only()
-        && agent_run_adapters::codex::expects_plugin_free_config(home)?
-    {
-        let config = process
-            .rpc(
-                "config/read",
-                json!({"cwd": record.request.workdir}),
-                Duration::from_secs(30),
-            )
-            .await?;
-        agent_run_adapters::codex::verify_plugin_free_config(&config)?;
-        Some(config)
+    let ordinary = managed.is_none() && !role.research_tools_only();
+    let plugin_free = ordinary && agent_run_adapters::codex::expects_plugin_free_config(home)?;
+    let brief_hook = ordinary && agent_run_adapters::codex::carries_brief_hook(home)?;
+    let plugin_free_config = if plugin_free || brief_hook {
+        let params = json!({"cwd": record.request.workdir});
+        let wait = Duration::from_secs(30);
+        // Only a launch that needs the reply anyway may fail on it; the
+        // brief's advisory check alone never does.
+        let config = if plugin_free || record.request.explicit_finish {
+            Some(process.rpc("config/read", params, wait).await?)
+        } else {
+            match process.rpc_exchange("config/read", params, wait).await? {
+                RpcDisposition::Replied(config) => Some(config),
+                _ => None,
+            }
+        };
+        if let Some(config) = &config {
+            if plugin_free {
+                agent_run_adapters::codex::verify_plugin_free_config(config)?;
+            }
+            // A checkout may turn hooks off; the brief hook then never runs.
+            if brief_hook && agent_run_adapters::codex::hooks_disabled(config) {
+                let trigger = crate::memory_brief::initial_trigger(record);
+                let reason = "hooks_disabled";
+                crate::memory_brief::hook_failed(process, store, record, trigger, reason).await;
+            }
+        }
+        config
     } else {
         None
     };
@@ -1421,7 +1436,6 @@ async fn run_inner(
         let event = tokio::select! {
             biased;
             call = agent_run_adapters::native_owner_v2::Owner::receive(&mut native_owner_v2) => {
-                use agent_run_adapters::io::RpcDisposition;
                 if call.stale {let reply=crate::native_owner::stale_v2(process,store,logical_record,&call.request,Some(&tid)).await;call.answer(reply);continue;}
                 let prepared = crate::native_owner::prepare_v2(process,store,logical_record,&call.request,call.deadline,&call.transport,Some(&tid),idle,closing_at.is_some()).await;
                 let token = match prepared {

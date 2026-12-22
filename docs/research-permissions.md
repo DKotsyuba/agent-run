@@ -19,12 +19,14 @@ Global MCP servers and plugin execution paths are excluded.
 
 Codex research uses native hosted web and the native isolated composition host.
 Generated controls disable shell tools, local REPLs, apps, plugins, hooks,
-permission expansion and skill installation. The one hook exception is below. `agents.enabled=false` disables
-both direct and composed delegation; feature flags alone are insufficient when
-model metadata selects the newer agent tool implementation. Empty sticky
-`environments=[]` on thread start/resume removes environment tools, including
-patching and local filesystem access. The built-in read-only permission grant
-has raw command networking disabled; hosted web needs no command-network grant.
+permission expansion and skill installation. The one hook exception is below.
+`agents.enabled=false` disables both direct and composed delegation; feature
+flags alone are insufficient when model metadata selects the newer agent tool
+implementation. Threads start and resume with empty sticky `environments=[]`.
+Research still lists `apply_patch` and `view_image`, but both are unusable
+because no execution environment is selected, so there is no patching or local
+filesystem access. The built-in read-only permission grant has raw command
+networking disabled; hosted web needs no command-network grant.
 
 Before a model turn, the runner verifies the native effective configuration and
 requires exactly the connected first-party worker server with its six reviewed
@@ -41,7 +43,8 @@ Research homes carry no operator hook. The one exception, only while
 [project memory brief](memory-brief.md#managed-pool-and-research-launches). The
 Codex `hooks` feature is then on, and before a thread starts the runner
 requires `hooks/list` to report that hook as the only one that can run.
-Untrusted hooks of the checkout never run and do not refuse the launch.
+Untrusted hooks of the checkout never run and do not refuse the launch. The
+hook binary is the operator's configured path and is not digest-pinned.
 
 ## Confined reports
 

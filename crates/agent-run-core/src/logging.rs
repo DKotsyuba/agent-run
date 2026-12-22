@@ -1,7 +1,8 @@
 //! Private UTC-daily operational logs: at most 4 MiB per component/day across
 //! cooperating writers and 8 KiB per record. Lock contention, overflow and unsafe
-//! sinks drop whole records; I/O failures may retain a bounded prefix. Nothing
-//! is redirected to stderr, and failed writes never truncate existing bytes.
+//! sinks drop whole records; I/O failures may retain a bounded prefix. The logger
+//! itself redirects nothing to stderr (a caller told of a drop may), and failed
+//! writes never truncate existing bytes.
 //! Existing logs and the separate 30-day retention policy are preserved.
 
 use agent_run_platform::fs;
@@ -80,21 +81,20 @@ pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 /// Attempts one finite nonblocking append under a descriptor-scoped advisory lock.
 /// Busy locks, unsafe metadata and full files drop the whole record silently.
 /// I/O failures may retain a bounded prefix; existing bytes are never truncated,
-/// rotated or redirected to stderr.
-fn append_bounded(file: &mut File, record: &[u8]) {
+/// rotated or redirected to stderr. `true` only when the whole record was written.
+fn append_bounded(file: &mut File, record: &[u8]) -> bool {
     if fs2::FileExt::try_lock_exclusive(file).is_err() {
-        return;
+        return false;
     }
-    if file.metadata().is_ok_and(|metadata| {
+    let written = file.metadata().is_ok_and(|metadata| {
         metadata.is_file() && metadata.nlink() == 1
             // SAFETY: geteuid reads this process's effective uid without retaining state.
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.permissions().mode() & 0o777 == 0o600
             && metadata.len().saturating_add(record.len() as u64) <= MAX_DAILY_BYTES
-    }) {
-        let _ = file.write_all(record);
-    }
+    }) && file.write_all(record).is_ok();
     let _ = fs2::FileExt::unlock(file);
+    written
 }
 
 /// Returns the process-wide logger slot without opening files.
@@ -221,22 +221,24 @@ impl Logger {
 
     /// Appends one record within the shared UTC-day and individual-record bounds.
     /// Busy, full, oversized or unsafe sinks silently drop the record; no stderr spill.
-    pub fn log(&self, level: Level, message: &str) {
-        self.log_on(level, message, &utc_day());
+    /// `true` only when the record reached the file; the level filter also counts
+    /// as a drop.
+    pub fn log(&self, level: Level, message: &str) -> bool {
+        self.log_on(level, message, &utc_day())
     }
 
     /// Applies record bounds and writes on an injected UTC day for deterministic tests.
     /// A failed rollover preserves the old file and suppresses this day's record.
-    fn log_on(&self, level: Level, message: &str, day: &str) {
+    fn log_on(&self, level: Level, message: &str, day: &str) -> bool {
         if level < self.level {
-            return;
+            return false;
         }
         if message.len() > MAX_RECORD_BYTES {
-            return;
+            return false;
         }
         let line = format!("{level:?} {} {message}\n", self.component);
         if line.len() > MAX_RECORD_BYTES {
-            return;
+            return false;
         }
         let mut sink = self.sink.lock().expect("logger lock is not poisoned");
         match &mut *sink {
@@ -251,12 +253,12 @@ impl Logger {
                             *file = next;
                             *active = day.to_owned();
                         }
-                        Err(_) => return,
+                        Err(_) => return false,
                     }
                 }
-                append_bounded(file, line.as_bytes());
+                append_bounded(file, line.as_bytes())
             }
-            Sink::Discard => {}
+            Sink::Discard => false,
         }
     }
 }
@@ -314,9 +316,9 @@ mod tests {
         let path = home.path().join("logs/cli.2026-10-05.log");
         let record = "Info cli boundary\n";
         std::fs::write(&path, vec![b'x'; MAX_DAILY_BYTES as usize - record.len()]).unwrap();
-        logger.log_on(Level::Info, "boundary", "2026-10-05");
+        assert!(logger.log_on(Level::Info, "boundary", "2026-10-05"));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_DAILY_BYTES);
-        logger.log_on(Level::Info, "suppressed", "2026-10-05");
+        assert!(!logger.log_on(Level::Info, "suppressed", "2026-10-05"));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_DAILY_BYTES);
         let next = writer(home.path(), "2026-10-06");
         next.log_on(Level::Info, &"x".repeat(MAX_RECORD_BYTES), "2026-10-06");
@@ -373,12 +375,12 @@ mod tests {
         let locked = OpenOptions::new().append(true).open(&path).unwrap();
         fs2::FileExt::lock_exclusive(&locked).unwrap();
         let started = std::time::Instant::now();
-        second.log_on(Level::Info, "busy", "2026-10-05");
+        assert!(!second.log_on(Level::Info, "busy", "2026-10-05"));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         fs2::FileExt::unlock(&locked).unwrap();
         std::fs::write(&path, "preserved").unwrap();
         std::fs::hard_link(&path, home.path().join("foreign-alias")).unwrap();
-        first.log_on(Level::Info, "unsafe", "2026-10-05");
+        assert!(!first.log_on(Level::Info, "unsafe", "2026-10-05"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserved");
         assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
         assert!(first.uses_file());

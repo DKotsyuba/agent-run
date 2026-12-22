@@ -643,7 +643,8 @@ fn collect_ids(value: &Value, field: &str, ids: &mut BTreeSet<String>) -> Result
 /// Records one failed quiet binding in the existing bounded log, for a host
 /// session that must not see it. Only the confirmation diagnostic built by
 /// `loud` is kept as text; any other error is reduced to closed metadata.
-/// With no configured sink (operator mode) the record goes to stderr.
+/// With no configured sink (operator mode), or when the log drops the record
+/// (level, size, busy or unusable file), it goes to stderr instead.
 pub fn log_failure(error: &Error) {
     let mut metadata = crate::supervisor::execution_error_metadata(error);
     metadata["stage"] = json!("hook_bind");
@@ -652,10 +653,11 @@ pub fn log_failure(error: &Error) {
         metadata["message"] = json!(message);
     }
     let message = format!("hook_bind_failed {metadata}");
-    if let Some(logger) = crate::logging::configured() {
-        logger.log(crate::logging::Level::Warning, &message);
-    } else {
-        eprintln!("{message}");
+    let logged = crate::logging::configured()
+        .is_some_and(|logger| logger.log(crate::logging::Level::Warning, &message));
+    if !logged {
+        // A closed stderr must not turn the quiet hook into a failure.
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{message}\n"));
     }
 }
 

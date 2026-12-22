@@ -3784,3 +3784,102 @@ fn pull_generation_is_rendered_on_the_session_start_bridge_hook() {
         }
     }
 }
+
+/// A managed home bounds the memory brief's hook well inside the managed
+/// preflight deadline; every other hook keeps its timeout.
+#[test]
+fn managed_brief_hook_ends_inside_the_preflight_deadline() {
+    use agent_run_config::provider_config::ManagedAttemptBinding;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut config = config(&root, &fake_engine(&root));
+    fs::create_dir_all(root.join("accounts/codex/work")).unwrap();
+    fs::write(root.join("accounts/codex/work/auth.json"), "{}\n").unwrap();
+    let pool = root.join("pool-frontend");
+    let hook = root.join("bridge-hook");
+    fs::copy("/usr/bin/true", &pool).unwrap();
+    fs::copy("/usr/bin/false", &hook).unwrap();
+    fs::set_permissions(&pool, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    config.mcp.insert("pool".into(),serde_json::from_value(serde_json::json!({"transport":"stdio","command":pool,"args":["mcp","--config",root.join("pool.toml")],"env_from":[],"approval_mode":"approve","allowed_tools":["pool_get"]})).unwrap());
+    for (id, harness) in config.harnesses.iter_mut() {
+        let command = hook.to_string_lossy().into_owned();
+        harness.hooks = vec![
+            agent_run_config::config::Hook {
+                event: "PreToolUse".into(),
+                command: vec![command.clone()],
+                matcher: Some("mcp__pool__.*".into()),
+            },
+            agent_run_config::config::Hook {
+                event: "SessionStart".into(),
+                command: vec![command, "/run/bridge.sock".into(), id.to_string()],
+                matcher: None,
+            },
+        ];
+    }
+    config.memory_brief.pull_generation = Some(8);
+    config.managed_attempt_binding = Some(Box::new(ManagedAttemptBinding {
+        enabled: true,
+        role_name: "managed".into(),
+        pool_server: "pool".into(),
+        pool_executable_sha256: agent_run_platform::fs::sha256(&fs::read(&pool).unwrap()),
+        bridge_hook_sha256: agent_run_platform::fs::sha256(&fs::read(&hook).unwrap()),
+        host_id: "host".into(),
+        pool_resident_executable: None,
+        pool_resident_sha256: None,
+        transport: None,
+        codex_code_mode_host_sha256: None,
+        bridge_receipt_readers: vec![],
+        bridge_custody_readers: vec![],
+    }));
+    let profile = Profile {
+        name: "managed".into(),
+        body: "fixture".into(),
+        write: false,
+        network: false,
+        revision: "1".into(),
+        canonical: true,
+        allow_external_read_roots: false,
+        read_roots: vec![],
+        skills: vec![],
+        mcp: vec!["pool".into()],
+        mcp_tools: BTreeMap::new(),
+        required_constraints: BTreeSet::from([Constraint::WebToolsDisabled]),
+        subagents: false,
+    };
+    let role = resolve_role_plan(&profile, &root, &config.mcp, "account", Some("work")).unwrap();
+    for (provider, model, account) in [
+        ("codex-plus", "gpt", "acct-native"),
+        ("claude-main", "sonnet", "acct-claude"),
+    ] {
+        let home = root.join(provider);
+        materialize_selected(
+            &config,
+            &catalog(&config),
+            &provider.parse().unwrap(),
+            model,
+            &account.parse().unwrap(),
+            &role,
+            &root,
+            &home,
+            &root,
+        )
+        .unwrap();
+        let native: serde_json::Value = if provider == "codex-plus" {
+            let text = fs::read_to_string(home.join("config.toml")).unwrap();
+            serde_json::to_value(toml::from_str::<toml::Value>(&text).unwrap()).unwrap()
+        } else {
+            serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap()
+        };
+        let timeout = |event: &str| {
+            native["hooks"][event][0]["hooks"][0]["timeout"]
+                .as_u64()
+                .unwrap()
+        };
+        // The managed preflight allows 30 s, MCP settling included.
+        let brief = timeout("SessionStart");
+        let preflight = agent_run_adapters::managed_role::CLAUDE_PREFLIGHT_SECS;
+        assert!(brief > 2 && brief <= preflight / 2, "{provider}: {brief}");
+        assert_eq!(timeout("PreToolUse"), 600, "{provider}");
+    }
+}

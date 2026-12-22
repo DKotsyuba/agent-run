@@ -76,3 +76,14 @@ the probe-only `openai_base_url` is removed.
   blocked it; one with `mcp__agent-pool__.*` did not fire).
 - `codex-0.167.0-models-cache-tool-modes.json`: `slug` and `tool_mode` of the
   account's model catalog that Codex cached in the failed attempt's home.
+
+codex-cli 0.179.0 captures, 2026-12-22: `codex-0.179.0-run-config.toml` is a
+managed home Run generated with a Pull generation, and
+`codex-0.179.0-config-read-managed.json` is the `config/read` result of
+`app-server` on it (`initialize` and `config/read` only, placeholder `{}`
+`auth.json`, no thread or model call). Scratch paths and fixture binaries are
+replaced with stable paths; hook trust hashes are those of the captured
+commands. Without `mcp_connection_sharing`, `mcp_lazy_stdio_startup` and
+`mcp_shared_repl_cwd` written `false`, 0.177.1, 0.178.0 and 0.179.0 report all
+three enabled and the launch is refused. 0.167.0 accepts the same generated
+home and echoes the keys it does not know.
