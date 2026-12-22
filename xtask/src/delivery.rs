@@ -529,19 +529,6 @@ pub(crate) fn create_json(path: &Path, value: &impl Serialize) -> Result<(), Str
         .map_err(|_| "evidence directory sync failed".into())
 }
 
-/// Last part of a check's output for the operator log, from a line start.
-fn log_tail(output: &[u8]) -> String {
-    const LIMIT: usize = 16 * 1024;
-    let mut start = output.len().saturating_sub(LIMIT);
-    if start > 0 {
-        start += output[start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(0, |end| end + 1);
-    }
-    String::from_utf8_lossy(&output[start..]).into_owned()
-}
-
 /// Records an actually executed check against one immutable source/run identity.
 /// Failed outcomes are persisted but cannot be used to create a release manifest.
 /// Errors disclose only the closed check category and direct exit code, never
@@ -598,10 +585,6 @@ pub fn accept(
     if code == 0 {
         Ok(())
     } else {
-        // The evidence keeps no output, so the log is the only place for the cause.
-        for (name, output) in [("stdout", &stdout), ("stderr", &stderr)] {
-            eprintln!("--- {name} tail of check={check_id}\n{}", log_tail(output));
-        }
         Err(format!(
             "acceptance check failed: check={check_id} exit={code}; failed evidence retained"
         ))
@@ -1324,15 +1307,6 @@ mod tests {
 
     /// Secret/private argv and arbitrary output are hashed, never made public;
     /// the actual custom exit code is preserved and cannot qualify packaging.
-    #[test]
-    fn log_tail_is_bounded_and_starts_at_a_line() {
-        assert_eq!(log_tail(b"short"), "short");
-        let long = "0123456789\n".repeat(4000);
-        let tail = log_tail(long.as_bytes());
-        assert!(tail.len() <= 16 * 1024 && tail.starts_with("0123456789\n"));
-        assert!(long.ends_with(&tail));
-    }
-
     #[test]
     fn acceptance_drops_arbitrary_argv_and_output() {
         let argv = vec![
