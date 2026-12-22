@@ -212,6 +212,10 @@ pub enum InputEnd<'a> {
 /// Agent Run itself also needs its command row: a stored outcome is returned as
 /// it is, and the start of the write is durable before this returns
 /// [`InputStart::Write`]. A storage failure refuses the write.
+///
+/// The caller must have no other owner write in progress. A recorded start
+/// without a result is then left over, for example because the store's answer
+/// was lost, and ends here as possibly delivered.
 pub async fn begin_input(
     process: &mut Process,
     store: &mut Persist,
@@ -243,6 +247,15 @@ pub async fn begin_input(
                     text: input.text,
                 });
             }
+            Ok(Err(WriteStart::Interrupted { command_id })) => {
+                let result = json!({"accepted":null,"reason":"write_interrupted"});
+                let stored = store.complete_command(&record.id, command_id, &result);
+                return match process.observing(stored).await {
+                    Ok(()) => InputStart::Answer(Reply::unknown(id)),
+                    // Bridge asks again, so the result is stored then.
+                    Err(_) => unsent("unavailable"),
+                };
+            }
             Ok(Err(over)) => return InputStart::Answer(write_reply(id, &over)),
             Err(_) => return unsent("unavailable"),
         }
@@ -260,7 +273,17 @@ pub async fn begin_input(
             instruction: handed,
         },
         Ok(over) => InputStart::Answer(write_reply(id, &over)),
-        Err(_) => unsent("unavailable"),
+        Err(_) => {
+            // The start may be stored although its reply was lost. Nothing is
+            // written, so the instruction goes back to Bridge.
+            if let Some(own) = &handed {
+                let result = json!({"accepted":false,"reason":"native_rejected"});
+                let _ = store
+                    .complete_command(&record.id, own.command, &result)
+                    .await;
+            }
+            unsent("unavailable")
+        }
     }
 }
 
@@ -354,7 +377,7 @@ fn write_reply(call_id: &str, over: &WriteStart) -> Reply {
                 WriteRefusal::Stale => "unavailable",
             },
         ),
-        WriteStart::Started { .. } | WriteStart::Interrupted => Reply::unknown(call_id),
+        WriteStart::Started { .. } | WriteStart::Interrupted { .. } => Reply::unknown(call_id),
     }
 }
 

@@ -442,7 +442,10 @@ pub enum WriteStart {
         result: Value,
     },
     /// An earlier write started and left no result; nothing may be written.
-    Interrupted,
+    Interrupted {
+        /// Command without a result.
+        command_id: i64,
+    },
     /// Nothing was recorded and nothing may be written now.
     Refused {
         /// Why the execution does not take the instruction.
@@ -515,7 +518,9 @@ pub fn find_write(
     };
     Ok(match row.result {
         None => Ok((command, input)),
-        Some(_) if row.claimed => Err(WriteStart::Interrupted),
+        Some(_) if row.claimed => Err(WriteStart::Interrupted {
+            command_id: command,
+        }),
         Some(result) => Err(WriteStart::Finished { result }),
     })
 }

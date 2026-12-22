@@ -567,7 +567,10 @@ async fn death_after_the_write_never_repeats_it() {
         let again = store
             .begin_command_write(&id, "attempt", &event, Some(&scope))
             .unwrap();
-        assert_eq!(again, WriteStart::Interrupted, "{host:?}");
+        let interrupted = WriteStart::Interrupted {
+            command_id: open.command,
+        };
+        assert_eq!(again, interrupted, "{host:?}");
         store
             .conn
             .execute("UPDATE attempts SET ownership_active=0", [])

@@ -1259,8 +1259,9 @@ async fn run_inner(
                     use crate::native_owner::{InputEnd,InputStart,begin_input,finish_input};
                     let id=call.request.call_id.clone();
                     if let Err(reply)=native_calls.reserve(&call.request) {call.answer(reply);continue;}
-                    let idle=native_idle && native_pending.is_none() && native_pending_v2.is_none();
-                    let own=match begin_input(process,store,logical_record,&call,session.as_deref(),idle,closing_at.is_some()).await {
+                    // An unanswered wake is still being written; its deadline ends it first.
+                    if native_pending.is_some() {let reply=agent_run_adapters::native_owner::Reply::unsent(&id,"not_idle");native_calls.finish(reply.clone());call.answer(reply);continue;}
+                    let own=match begin_input(process,store,logical_record,&call,session.as_deref(),native_idle && native_pending_v2.is_none(),closing_at.is_some()).await {
                         InputStart::Answer(reply)=>{native_calls.finish(reply.clone());call.answer(reply);continue;}
                         InputStart::Write{instruction}=>instruction,
                     };

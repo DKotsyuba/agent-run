@@ -271,7 +271,12 @@ fn one_event_starts_one_write() {
     );
     drop(store);
     let mut store = home.store();
-    assert_eq!(begin(&mut store, &id, command), WriteStart::Interrupted);
+    assert_eq!(
+        begin(&mut store, &id, command),
+        WriteStart::Interrupted {
+            command_id: command
+        }
+    );
     let result = json!({"accepted":true,"evidence":"native_reply"});
     store.complete_command(&id, command, &result).unwrap();
     assert_eq!(
