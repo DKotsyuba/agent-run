@@ -228,7 +228,9 @@ fn codex_0_167_0_config_read_accepts_only_disabled_drift() {
         &hooks["PermissionRequest"],
         &hooks["state"],
     );
-    let verify = |response: &Value| verify_managed_config(response, pre, permission, state, false);
+    let verify = |response: &Value| {
+        verify_managed_config(response, pre, permission, &Value::Null, state, false)
+    };
     // The b0b65a1 generation reported no disabled tool switches and pinned
     // the raw Pool id, which no Codex tool name matches: both refuse.
     let previous = native_config("codex-0.167.0-run-config.toml")["hooks"].clone();
@@ -237,6 +239,7 @@ fn codex_0_167_0_config_read_accepts_only_disabled_drift() {
             &json_fixture("codex-0.167.0-config-read-managed.json"),
             &previous["PreToolUse"],
             &previous["PermissionRequest"],
+            &Value::Null,
             &previous["state"],
             false,
         )
@@ -265,7 +268,7 @@ fn codex_0_167_0_config_read_accepts_only_disabled_drift() {
     }
     let managed = json_fixture("codex-0.167.0-config-read-managed-v2.json");
     assert!(!codex_config_code_mode(&managed["config"]).unwrap());
-    assert!(verify_managed_config(&managed, pre, permission, state, true).is_err());
+    assert!(verify_managed_config(&managed, pre, permission, &Value::Null, state, true).is_err());
     let accepted = verify(&managed).unwrap();
     let unknown: BTreeSet<_> = accepted["unknown_features"]
         .as_object()
@@ -369,9 +372,10 @@ fn codex_0_167_0_code_mode_config_read_is_exact() {
     let generated = native_config("codex-0.167.0-run-config-code-mode.toml");
     assert!(codex_config_code_mode(&generated).unwrap());
     let response = json_fixture("codex-0.167.0-config-read-code-mode.json");
-    let accepted = verify_managed_config(&response, pre, permission, state, true).unwrap();
+    let accepted =
+        verify_managed_config(&response, pre, permission, &Value::Null, state, true).unwrap();
     assert_eq!(accepted["code_mode"], json!(true));
-    assert!(verify_managed_config(&response, pre, permission, state, false).is_err());
+    assert!(verify_managed_config(&response, pre, permission, &Value::Null, state, false).is_err());
     assert_eq!(
         response["config"]["features"]["code_mode"],
         json!({"enabled":false,"excluded_tool_namespaces":["clock","functions"]})
@@ -393,7 +397,7 @@ fn codex_0_167_0_code_mode_config_read_is_exact() {
         let mut widened = response.clone();
         widened["config"]["features"][feature] = value;
         assert!(
-            verify_managed_config(&widened, pre, permission, state, true).is_err(),
+            verify_managed_config(&widened, pre, permission, &Value::Null, state, true).is_err(),
             "{feature}"
         );
     }
@@ -401,7 +405,9 @@ fn codex_0_167_0_code_mode_config_read_is_exact() {
         let mut overridden = response.clone();
         overridden["origins"][format!("tools.{tool}.enabled")]["name"] =
             json!({"type":"project","file":"/work/.codex/config.toml","profile":null});
-        assert!(verify_managed_config(&overridden, pre, permission, state, true).is_err());
+        assert!(
+            verify_managed_config(&overridden, pre, permission, &Value::Null, state, true).is_err()
+        );
     }
 }
 

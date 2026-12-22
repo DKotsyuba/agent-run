@@ -245,9 +245,21 @@ async fn research_is_rejected_when_native_controls_are_missing() {
 /// Valid research reaches a turn only with empty environments and the exact
 /// private worker catalog. An inherited MCP prevents the turn/session binding;
 /// both owned fake servers exit through EOF without host command execution.
+/// A home with the memory brief's hook must also prove, before a thread
+/// starts, that no other hook can run.
 #[tokio::test]
 async fn research_verifies_controls_and_private_catalog_before_turn() {
-    for extra_mcp in [false, true] {
+    let command = "/opt/bridge-hook /run/bridge.sock codex --pull-gen 8";
+    let own = json!({"eventName":"sessionStart","source":"user","trustStatus":"trusted",
+        "enabled":true,"command":command});
+    let foreign = json!({"eventName":"stop","source":"system","trustStatus":"managed",
+        "enabled":true,"command":"/foreign"});
+    for (extra_mcp, listed) in [
+        (false, None),
+        (true, None),
+        (false, Some(json!([own]))),
+        (false, Some(json!([own, foreign]))),
+    ] {
         let fixture = common::Home::new();
         let mut request = fixture.request();
         request.workdir = PathBuf::from(scratch());
@@ -267,8 +279,30 @@ async fn research_verifies_controls_and_private_catalog_before_turn() {
         role.allow_external_read_roots = false;
         role.required_constraints
             .insert(agent_run_domain::domain::Constraint::ResearchToolsOnly);
-        let controls =
-            json!({"id":2,"result":{"config":agent_run_adapters::codex::research_settings()}});
+        let mut config = agent_run_adapters::codex::research_settings(listed.is_some());
+        if listed.is_some() {
+            config["hooks"] = json!({
+                "SessionStart":[{"hooks":[{"type":"command","command":command,"timeout":600}]}],
+                "state":{"key":{"trusted_hash":"sha256:a"}},
+            });
+            let home: toml::Table = serde_json::from_value(config.clone()).unwrap();
+            std::fs::write(
+                app_home.join("config.toml"),
+                toml::to_string(&home).unwrap(),
+            )
+            .unwrap();
+        }
+        let controls = json!({"id":2,"result":{"config":config}});
+        // The hook inventory is one more request before the thread starts.
+        let shift = usize::from(listed.is_some());
+        let refused = listed.as_ref().is_some_and(|hooks| hooks != &json!([own]));
+        let hook_list = match &listed {
+            Some(hooks) => format!(
+                "4) case \"$line\" in *hooks/list*) printf '%s\\n' '{}' ;; esac ;;",
+                json!({"id":3,"result":{"data":[{"cwd":scratch(),"hooks":hooks}]}})
+            ),
+            None => String::new(),
+        };
         let tools: serde_json::Map<String, serde_json::Value> =
             agent_run_domain::worker::research_tools_json()
                 .into_iter()
@@ -279,18 +313,26 @@ async fn research_verifies_controls_and_private_catalog_before_turn() {
         if extra_mcp {
             servers.push(json!({"name":"execution","tools":{},"runtimeStatus":"connected"}));
         }
-        let inventory = json!({"id":5,"result":{"data":servers,"nextCursor":null}});
+        let inventory = json!({"id":5 + shift,"result":{"data":servers,"nextCursor":null}});
         let script = format!(
             r#"n=0; while IFS= read -r line; do n=$((n+1)); case "$n" in
 1) printf '%s\n' '{{"id":1,"result":{{}}}}' ;;
 3) printf '%s\n' '{controls}' ;;
-4) printf '%s\n' '{{"id":3,"result":{{"data":[{{"id":"fixture"}}]}}}}' ;;
-5) case "$line" in *'"environments":[]'*) printf '%s\n' '{{"id":4,"result":{{"model":"fixture","cwd":"{cwd}","runtimeWorkspaceRoots":[],"sandbox":{{"type":"readOnly","networkAccess":false}},"approvalPolicy":"never","activePermissionProfile":{{"id":":read-only"}},"threadId":"thread"}}}}' ;; *) printf '%s\n' '{{"id":4,"error":{{"code":-32602,"message":"missing empty environments"}}}}' ;; esac ;;
-6) printf '%s\n' '{inventory}' ;;
-7) printf '%s\n' '{{"id":6,"result":{{"turn":{{"id":"turn"}}}}}}';
+{hook_list}
+{models}) printf '%s\n' '{{"id":{models_id},"result":{{"data":[{{"id":"fixture"}}]}}}}' ;;
+{start}) case "$line" in *'"environments":[]'*) printf '%s\n' '{{"id":{start_id},"result":{{"model":"fixture","cwd":"{cwd}","runtimeWorkspaceRoots":[],"sandbox":{{"type":"readOnly","networkAccess":false}},"approvalPolicy":"never","activePermissionProfile":{{"id":":read-only"}},"threadId":"thread"}}}}' ;; *) printf '%s\n' '{{"id":{start_id},"error":{{"code":-32602,"message":"missing empty environments"}}}}' ;; esac ;;
+{mcp}) printf '%s\n' '{inventory}' ;;
+{turn}) printf '%s\n' '{{"id":{turn_id},"result":{{"turn":{{"id":"turn"}}}}}}';
 printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"turn","status":"completed","items":[{{"type":"agentMessage","id":"answer","text":"research fixture complete"}}]}}}}}}' ;;
 esac; done"#,
-            cwd = scratch()
+            cwd = scratch(),
+            models = 4 + shift,
+            models_id = 3 + shift,
+            start = 5 + shift,
+            start_id = 4 + shift,
+            mcp = 6 + shift,
+            turn = 7 + shift,
+            turn_id = 6 + shift,
         );
         let mut plan = fake_plan();
         plan.args = vec!["-c".into(), script];
@@ -306,13 +348,14 @@ esac; done"#,
         )
         .await;
         persist.flush().await.unwrap();
-        if extra_mcp {
+        if extra_mcp || refused {
+            let inventory = if refused { "hook" } else { "MCP" };
             assert!(
                 result
                     .err()
                     .unwrap()
                     .to_string()
-                    .contains("MCP inventory did not verify")
+                    .contains(&format!("{inventory} inventory did not verify"))
             );
             assert!(store.get(&id).unwrap().runtime_session_id.is_none());
         } else {

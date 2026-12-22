@@ -838,17 +838,37 @@ fn managed_claude_session(
     Ok((session.to_owned(), denied))
 }
 
+/// Whether `frame` only reports the progress of a `SessionStart` hook.
+fn session_start_hook_frame(frame: &Value) -> bool {
+    frame["type"] == "system"
+        && frame["hook_event"] == "SessionStart"
+        && matches!(
+            frame["subtype"].as_str(),
+            Some("hook_started" | "hook_progress" | "hook_response")
+        )
+}
+
 /// Bare control frames do not submit a model prompt or alter native hooks.
+/// Claude runs `SessionStart` hooks before it answers the first one; their
+/// frames are skipped only for a launch that carries such a hook
+/// (`session_hook`).
 async fn managed_claude_control(
     process: &mut Process,
     subtype: &str,
+    session_hook: bool,
     deadline: tokio::time::Instant,
 ) -> Result<Value> {
     let id = uuid::Uuid::new_v4().to_string();
     let frame = json!({"type":"control_request","request_id":id,"request":{"subtype":subtype}});
     let result = async {
         process.text(&format!("{frame}\n")).await?;
-        match process.next().await {
+        let event = loop {
+            match process.next().await {
+                Event::Json(frame) if session_hook && session_start_hook_frame(&frame) => {}
+                event => break event,
+            }
+        };
+        match event {
             Event::Json(reply)
                 if reply.get("type").and_then(Value::as_str) == Some("control_response")
                     && reply.pointer("/response/subtype").and_then(Value::as_str)
@@ -886,10 +906,11 @@ async fn managed_claude_control(
 /// return that reply for the caller's single exact verification.
 async fn managed_claude_status_settled(
     process: &mut Process,
+    session_hook: bool,
     deadline: tokio::time::Instant,
 ) -> Result<Value> {
     loop {
-        let status = managed_claude_control(process, "mcp_status", deadline).await?;
+        let status = managed_claude_control(process, "mcp_status", session_hook, deadline).await?;
         let pending = status
             .pointer("/response/response/mcpServers")
             .and_then(Value::as_array)
@@ -943,8 +964,9 @@ async fn run_inner(
                 return Err(invalid("native managed session did not verify"));
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let initialize = managed_claude_control(process,"initialize",deadline).await?;
-            let status = managed_claude_status_settled(process,deadline).await?;
+            let session_hook = selection.pull_hook.is_some();
+            let initialize = managed_claude_control(process,"initialize",session_hook,deadline).await?;
+            let status = managed_claude_status_settled(process,session_hook,deadline).await?;
             let reported = agent_run_adapters::managed_role::verify_claude_control_inventory(&initialize,&status,&selection.inventory,catalogs,catalog_sha256,&disallowed)?;
             let evidence = json!({
                 "initialize_sha256":agent_run_domain::canonical::sha256_hex(&initialize,true),
@@ -2445,10 +2467,10 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
             };
             let mut process = agent_run_adapters::io::Process::spawn(&plan).unwrap();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            let init = super::managed_claude_control(&mut process, "initialize", deadline)
+            let init = super::managed_claude_control(&mut process, "initialize", false, deadline)
                 .await
                 .unwrap();
-            let status = super::managed_claude_control(&mut process, "mcp_status", deadline)
+            let status = super::managed_claude_control(&mut process, "mcp_status", false, deadline)
                 .await
                 .unwrap();
             let catalogs = allowed.clone();
@@ -2614,8 +2636,9 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
         let mut process = agent_run_adapters::io::Process::spawn(&plan.launch).unwrap();
         let session = super::managed_claude_session(&plan.launch.args, &live.selection, &catalogs);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        let initialize = super::managed_claude_control(&mut process, "initialize", deadline).await;
-        let status = super::managed_claude_status_settled(&mut process, deadline).await;
+        let initialize =
+            super::managed_claude_control(&mut process, "initialize", false, deadline).await;
+        let status = super::managed_claude_status_settled(&mut process, false, deadline).await;
         let reported = match (&initialize, &status, &session) {
             (Ok(initialize), Ok(status), Ok((_, disallowed))) => {
                 Some(managed::verify_claude_control_inventory(
@@ -2759,7 +2782,7 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
             let mut process = agent_run_adapters::io::Process::spawn(&plan).unwrap();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             assert!(
-                super::managed_claude_control(&mut process, "initialize", deadline)
+                super::managed_claude_control(&mut process, "initialize", false, deadline)
                     .await
                     .is_err()
             );
@@ -2781,6 +2804,7 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
                 command: vec!["/fixture/bridge-hook".into()],
                 matcher: Some("mcp__pool__.*".into()),
             },
+            pull_hook: None,
             codex: None,
         };
         let mut args =
@@ -2840,6 +2864,9 @@ print(json.dumps({{'type':'system','subtype':'init','session_id':'session','tool
             "bad-init",
             "bad-extra",
             "bad-digest",
+            "session-hook",
+            "bad-session-hook",
+            "bad-other-hook",
         ] {
             let home = tempfile::tempdir().unwrap();
             let root = home.path().canonicalize().unwrap();
@@ -2848,6 +2875,10 @@ mode=sys.argv[1]
 names=['initialize']+['mcp_status']*(3 if mode=='pending' else 1)
 for index,name in enumerate(names):
     req=json.loads(sys.stdin.readline())
+    if index==0 and mode.endswith('-hook'):
+        event='Stop' if mode=='bad-other-hook' else 'SessionStart'
+        for subtype in ['hook_started','hook_response']:
+            print(json.dumps({'type':'system','subtype':subtype,'hook_event':event,'session_id':'native'}),flush=True)
     status='failed' if mode=='bad-status' else 'pending' if index<len(names)-1 else 'connected'
     body={'commands':[],'agents':[{'name':'Explore'}]} if name=='initialize' else {'mcpServers':[{'name':'pool','status':status}]}
     if name=='mcp_status' and mode in ('catalog','bad-extra','bad-digest'):
@@ -2875,6 +2906,15 @@ if line:
                     command: vec!["/fixture/bridge-hook".into()],
                     matcher: Some("mcp__pool__.*".into()),
                 },
+                // Only a launch that carries the memory brief's hook may
+                // report it before the first control reply.
+                pull_hook: matches!(mode, "session-hook" | "bad-other-hook").then(|| {
+                    agent_run_config::config::Hook {
+                        event: "SessionStart".into(),
+                        command: vec!["/fixture/bridge-hook".into()],
+                        matcher: None,
+                    }
+                }),
                 codex: None,
             };
             // As discovered from a real Pool: the deny complement is not empty.
@@ -2962,7 +3002,10 @@ if line:
             )
             .await
             .unwrap();
-            let accepted = matches!(mode, "ok" | "pending" | "lifecycle" | "catalog");
+            let accepted = matches!(
+                mode,
+                "ok" | "pending" | "lifecycle" | "catalog" | "session-hook"
+            );
             assert_eq!(result.is_ok(), accepted, "{mode}");
             assert_eq!(
                 root.join("model-input").exists(),

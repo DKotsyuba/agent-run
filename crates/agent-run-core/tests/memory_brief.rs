@@ -35,27 +35,21 @@ pub(crate) fn printing_state(dir: &Path) -> State {
         dir,
         &format!("printf '%s\\n' '{}'", BRIEF.replace('\n', "' '")),
     );
-    State::new(
-        Some(&MemoryBrief {
-            binary,
-            ..MemoryBrief::default()
-        }),
-        true,
-    )
+    State::new(Some(&MemoryBrief {
+        binary,
+        ..MemoryBrief::default()
+    }))
 }
 
 /// State of an attempt whose brief Bridge delivers. The configured tool would
 /// leave `ran` in `dir`; nothing in the fixture plays Bridge.
 pub(crate) fn bridge_state(dir: &Path) -> State {
-    State::new(
-        Some(&MemoryBrief {
-            binary: fake_binary(dir, &format!("touch '{}'", dir.join("ran").display())),
-            delivery: BriefDelivery::Bridge,
-            pull_generation: Some(8),
-            ..MemoryBrief::default()
-        }),
-        true,
-    )
+    State::new(Some(&MemoryBrief {
+        binary: fake_binary(dir, &format!("touch '{}'", dir.join("ran").display())),
+        delivery: BriefDelivery::Bridge,
+        pull_generation: Some(8),
+        ..MemoryBrief::default()
+    }))
 }
 
 /// The events of one start and one compaction under [`bridge_state`].
@@ -193,29 +187,20 @@ async fn start_appends_block_to_initial_input() {
 #[tokio::test]
 async fn failed_timeout_and_disabled_brief_never_block_the_run() {
     let dir = tempfile::tempdir().unwrap();
-    let failing = State::new(
-        Some(&MemoryBrief {
-            binary: fake_binary(dir.path(), "echo 'digest 0011223344556677'; exit 1"),
-            ..MemoryBrief::default()
-        }),
-        true,
-    );
+    let failing = State::new(Some(&MemoryBrief {
+        binary: fake_binary(dir.path(), "echo 'digest 0011223344556677'; exit 1"),
+        ..MemoryBrief::default()
+    }));
     let slow_dir = tempfile::tempdir().unwrap();
-    let slow = State::new(
-        Some(&MemoryBrief {
-            binary: fake_binary(slow_dir.path(), "sleep 10"),
-            timeout_ms: 300,
-            ..MemoryBrief::default()
-        }),
-        true,
-    );
-    let disabled = State::new(
-        Some(&MemoryBrief {
-            enabled: false,
-            ..MemoryBrief::default()
-        }),
-        true,
-    );
+    let slow = State::new(Some(&MemoryBrief {
+        binary: fake_binary(slow_dir.path(), "sleep 10"),
+        timeout_ms: 300,
+        ..MemoryBrief::default()
+    }));
+    let disabled = State::new(Some(&MemoryBrief {
+        enabled: false,
+        ..MemoryBrief::default()
+    }));
     for (state, reason) in [
         (failing, "failed"),
         (slow, "timeout"),

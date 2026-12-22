@@ -114,11 +114,29 @@ direction. A lineage from before the switch keeps the Run path until it ends.
 A release older than this setting cannot read the configuration of a lineage
 launched with a non-default value.
 
-### Workers without the hook
+### Managed Pool and research launches
 
-Managed Pool launches and research roles have no configured `SessionStart`
-hook. Under `bridge` they get no brief; Run records `skipped` with reason
-`no_hook`. OpenCode workers receive no brief on either path.
+Managed Pool launches and research roles drop the operator's harness hooks.
+Whenever a generation is configured, shadow or deliver, their homes keep one
+exception: this `SessionStart` Bridge hook. Nothing else changes for them: no
+other hook, plugin or tool. A managed launch requires the hook binary to match
+`bridge_hook_sha256`; a Codex research launch also requires the native
+`hooks/list` to show no other active hook before its thread starts (see
+[research permissions](research-permissions.md#supported-harness-and-native-enforcement)).
+
+The hook registers the session with Bridge, and Bridge may answer with items
+of every Pull producer configured for that generation, not only Memory. The
+session gets no Bridge tool and no hook that proves a caller, so it cannot
+send messages. A research session has no inbound message route either: Claude
+Code opens no inbox under `--restricted`, and a Linux Codex research home has
+no socket or owner Bridge could use. On other platforms Bridge can queue
+messages into a registered Codex thread, so there Codex research homes never
+carry the hook: a shadow generation is left out, and `bridge` delivery refuses
+the launch.
+
+A launch that would get no brief because it lacks a usable hook is refused
+before its engine starts. `enabled = false` turns the brief off for every
+launch. OpenCode workers receive no brief on either path.
 
 ## Events and configuration
 
@@ -136,7 +154,7 @@ rendered. `delegated` says that Run left the brief to Bridge, not that Bridge
 delivered it; the delivery evidence is Bridge's `pull_result` log.
 
 Skip reasons are `disabled`, `empty`, `timeout`, `unavailable`, `failed`,
-`malformed`, `duplicate` and `no_hook`. The brief text is never stored. Configuration is
+`malformed` and `duplicate`. The brief text is never stored. Configuration is
 the `[memory_brief]` section of [provider configuration](provider-config-v2.md#project-memory-brief);
 it is omitted from snapshots at its defaults. Legacy schema-1 launches and
 OpenCode workers receive no brief.

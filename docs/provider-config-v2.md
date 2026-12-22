@@ -584,7 +584,9 @@ roles. Of the harness hooks, a managed launch receives exactly one: the
 hook, pinned by `bridge_hook_sha256`). Hooks with any other matcher, such as a
 pool-leader hook, are delivered only to ordinary launches; a missing or
 duplicated Pool-matcher hook, or one on another event, refuses the managed
-role. The selected Pool command must be the pinned binary with exactly
+role. While `[memory_brief]` configures a Pull generation, the launch also
+receives the harness's `SessionStart` Bridge hook, pinned by the same digest
+([memory brief](memory-brief.md#managed-pool-and-research-launches)). The selected Pool command must be the pinned binary with exactly
 `mcp --config <absolute-path>` and an explicit safe tool subset; the private
 worker surface is limited to `finish` and `health_reply`: the supervisor sets
 `AGENT_RUN_WORKER_MANAGED=1` and the worker MCP then serves only those two
@@ -687,10 +689,12 @@ default in `config/read` and ignores the historical `tools.view_image`.
 feature is accepted only while false, null or `{enabled = false}`, and
 `view_image` must be reported false through `tools.view_image` or
 `features.view_image` (at least one, neither true). 0.167.0 lists every hook
-event: events other than `PreToolUse`, `PermissionRequest` and `state` are
-accepted only with no handler groups. The two pinned hook groups must match
-every configured field; the echoed handler fields `commandWindows`, `async`
-and `statusMessage` are accepted only at `null`, `false` and `null`. The
+event: events other than `PreToolUse`, `PermissionRequest`, `state` and, when
+the home carries the memory brief's hook, `SessionStart` are accepted only
+with no handler groups. The pinned hook groups must match every configured
+field; the echoed handler fields `commandWindows`, `async` and `statusMessage`
+are accepted only at `null`, `false` and `null`, and a `matcher` the home does
+not set only at `null`. The
 accepted feature values and empty hook events are bound into the config digest
 and journaled as `managed_native_drift_v1`. Ordinary Codex launches are
 unchanged. Actual provider and hook qualification requires a separate native run on the
@@ -801,8 +805,9 @@ the execution identity keeps its admission snapshot. Role semantics stay frozen:
 digest Run attests to Pool), harness kind, explicit finish, the selector's
 `role_name`, `pool_server` and `host_id`, the `[mcp.<pool_server>]`
 declaration including `allowed_tools`, and the harness hook declarations
-carrying the Pool matcher (other harness hooks never reach a managed launch,
-so adding or changing them does not refuse a frozen managed role). A
+carrying the Pool matcher (other current harness hooks never reach a managed
+launch, so adding or changing them does not refuse a frozen managed role; the
+memory brief's hook comes from the frozen configuration). A
 resume whose current configuration changes any of these is refused as
 `managed role changed since admission` rather than adopting it; start a new
 member instead. System routes keep their admission snapshot. Preserve old
@@ -869,8 +874,8 @@ The `pool-leader` profile's front matter selects only that server, for example
 `mcp = ["agent-pool-leader"]`, and the leader starts with explicit completion
 (the default; do not pass `--legacy-completion`). Run then materializes both
 hooks into every ordinary Claude Code launch on that harness; each hook fires
-only for calls to its own server. A managed attempt still receives exactly the
-Pool hook (see Managed attempt selector above), so the selector's hook contract
+only for calls to its own server. A managed attempt still receives no leader
+hook (see Managed attempt selector above), so the selector's hook contract
 and pins are unchanged.
 
 Leaders are Claude Code only for now. Run rewrites only the managed Pool

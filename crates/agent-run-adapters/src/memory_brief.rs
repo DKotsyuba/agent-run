@@ -80,9 +80,6 @@ pub enum Skip {
     Malformed,
     /// The same digest was already delivered in this attempt.
     Duplicate,
-    /// Bridge owns delivery, but this launch carries no `SessionStart` hook
-    /// (managed Pool and research roles), so nobody delivers the brief.
-    NoHook,
 }
 
 impl Skip {
@@ -96,7 +93,6 @@ impl Skip {
             Self::Failed => "failed",
             Self::Malformed => "malformed",
             Self::Duplicate => "duplicate",
-            Self::NoHook => "no_hook",
         }
     }
 }
@@ -178,11 +174,8 @@ enum Mode {
     /// Configured with `enabled = false`: start/resume record `disabled`.
     Disabled,
     On(Settings),
-    /// Bridge delivers. `hooked` tells whether this launch carries the
-    /// `SessionStart` Bridge hook that asks for the brief.
-    Bridge {
-        hooked: bool,
-    },
+    /// Bridge delivers, asked by the launch's `SessionStart` hook.
+    Bridge,
 }
 
 /// Per-attempt brief state, owned by the engine process of that attempt.
@@ -201,13 +194,11 @@ pub struct State {
 
 impl State {
     /// State for `config`: enabled, disabled or (for `None`) not configured.
-    /// `hooked` tells whether this launch carries the harness's `SessionStart`
-    /// hook, which Bridge delivery and a shadow Pull generation depend on.
-    pub fn new(config: Option<&MemoryBrief>, hooked: bool) -> Self {
+    pub fn new(config: Option<&MemoryBrief>) -> Self {
         let mode = match config {
             None => Mode::Off,
             Some(config) if !config.enabled => Mode::Disabled,
-            Some(config) if config.delivery == BriefDelivery::Bridge => Mode::Bridge { hooked },
+            Some(config) if config.delivery == BriefDelivery::Bridge => Mode::Bridge,
             Some(config) => Mode::On(Settings {
                 binary: config.binary.clone(),
                 budget_bytes: config.budget_bytes,
@@ -216,7 +207,7 @@ impl State {
         };
         Self {
             mode,
-            pull_generation: config.and_then(MemoryBrief::pull).filter(|_| hooked),
+            pull_generation: config.and_then(MemoryBrief::pull),
             ..Self::default()
         }
     }
@@ -230,16 +221,11 @@ impl State {
             bytes: 0,
             skipped,
             delivery: match self.mode {
-                Mode::Bridge { .. } => BriefDelivery::Bridge,
+                Mode::Bridge => BriefDelivery::Bridge,
                 Mode::Off | Mode::Disabled | Mode::On(_) => BriefDelivery::Run,
             },
             pull_generation: self.pull_generation,
         }
-    }
-
-    /// Bridge's part in `trigger`: delegated, or skipped without a hook.
-    fn delegated(&self, trigger: Trigger, hooked: bool) -> Decision {
-        self.undelivered(trigger, (!hooked).then_some(Skip::NoHook))
     }
 
     /// Fetches the initial brief before the engine is spawned, so the bounded
@@ -260,8 +246,7 @@ impl State {
         }
         let mut event = match self.mode {
             Mode::Off | Mode::Disabled => return None,
-            Mode::On(_) => self.undelivered(Trigger::Compaction, None).event(),
-            Mode::Bridge { hooked } => self.delegated(Trigger::Compaction, hooked).event(),
+            Mode::On(_) | Mode::Bridge => self.undelivered(Trigger::Compaction, None).event(),
         };
         if matches!(self.mode, Mode::On(_)) {
             event["outcome"] = "pending".into();
@@ -289,14 +274,13 @@ impl State {
                 return (trigger != Trigger::Compaction)
                     .then(|| self.undelivered(trigger, Some(Skip::Disabled)));
             }
-            Mode::Bridge { hooked } => {
-                let hooked = *hooked;
+            Mode::Bridge => {
                 if trigger == Trigger::Compaction {
                     // [`Self::note_compaction`] recorded this one already.
                     self.compacted = false;
                     return None;
                 }
-                return Some(self.delegated(trigger, hooked));
+                return Some(self.undelivered(trigger, None));
             }
             Mode::On(settings) => settings.clone(),
         };
@@ -557,7 +541,7 @@ mod tests {
                 args.display()
             ),
         );
-        let mut state = State::new(Some(&config(binary, 2000)), true);
+        let mut state = State::new(Some(&config(binary, 2000)));
         state.prefetch(Path::new("/work/dir"));
         let decision = state.decide(Trigger::Start, Path::new("/x")).await.unwrap();
         assert_eq!(
@@ -585,7 +569,7 @@ mod tests {
     async fn dedupe_by_digest_and_compaction_resends() {
         let dir = tempfile::tempdir().unwrap();
         let binary = script(dir.path(), "echo 'digest 00112233aabbccdd'; echo body");
-        let mut state = State::new(Some(&config(binary, 2000)), true);
+        let mut state = State::new(Some(&config(binary, 2000)));
         let cwd = dir.path();
         assert!(
             state
@@ -614,40 +598,40 @@ mod tests {
         let cwd = dir.path();
         let slow = script(cwd, "sleep 5; echo 'digest 00112233aabbccdd'");
         let started = Instant::now();
-        let mut state = State::new(Some(&config(slow, 200)), true);
+        let mut state = State::new(Some(&config(slow, 200)));
         let decision = state.decide(Trigger::Start, cwd).await.unwrap();
         assert_eq!(decision.skipped, Some(Skip::Timeout));
         assert!(started.elapsed() < Duration::from_secs(3));
         let failing = script(cwd, "echo 'digest 00112233aabbccdd'; exit 3");
-        let mut state = State::new(Some(&config(failing, 2000)), true);
+        let mut state = State::new(Some(&config(failing, 2000)));
         assert_eq!(
             state.decide(Trigger::Start, cwd).await.unwrap().skipped,
             Some(Skip::Failed)
         );
         let empty = script(cwd, "exit 0");
-        let mut state = State::new(Some(&config(empty, 2000)), true);
+        let mut state = State::new(Some(&config(empty, 2000)));
         assert_eq!(
             state.decide(Trigger::Start, cwd).await.unwrap().skipped,
             Some(Skip::Empty)
         );
-        let mut state = State::new(Some(&config(cwd.join("missing"), 2000)), true);
+        let mut state = State::new(Some(&config(cwd.join("missing"), 2000)));
         assert_eq!(
             state.decide(Trigger::Start, cwd).await.unwrap().skipped,
             Some(Skip::Unavailable)
         );
         let mut disabled = config(cwd.join("missing"), 2000);
         disabled.enabled = false;
-        let mut state = State::new(Some(&disabled), true);
+        let mut state = State::new(Some(&disabled));
         let decision = state.decide(Trigger::Start, cwd).await.unwrap();
         assert_eq!(decision.skipped, Some(Skip::Disabled));
         assert_eq!(decision.event()["reason"], "disabled");
         assert!(state.note_compaction().is_none());
-        let mut off = State::new(None, false);
+        let mut off = State::new(None);
         assert!(off.decide(Trigger::Start, cwd).await.is_none());
     }
 
     /// Bridge delivery never runs the tool or yields a block; every trigger is
-    /// recorded once as delegated, or as skipped when no hook can ask Bridge.
+    /// recorded once as delegated.
     #[tokio::test]
     async fn bridge_delivery_only_records_the_delegated_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -656,36 +640,22 @@ mod tests {
         let mut bridge = config(script(cwd, &format!("touch '{}'", ran.display())), 2000);
         bridge.delivery = BriefDelivery::Bridge;
         bridge.pull_generation = Some(8);
-        for (hooked, expected) in [
-            (
-                true,
-                serde_json::json!({"version":1,"delivery":"bridge","outcome":"delegated",
-                    "bytes":0,"pull_generation":8}),
-            ),
-            (
-                false,
-                serde_json::json!({"version":1,"delivery":"bridge","outcome":"skipped",
-                    "bytes":0,"reason":"no_hook"}),
-            ),
-        ] {
-            let event = |trigger: &str| {
-                let mut event = expected.clone();
-                event["trigger"] = trigger.into();
-                event
-            };
-            let mut state = State::new(Some(&bridge), hooked);
-            state.prefetch(cwd);
-            for trigger in [Trigger::Start, Trigger::Resume] {
-                let decision = state.decide(trigger, cwd).await.unwrap();
-                assert_eq!(decision.block, None);
-                assert_eq!(decision.event(), event(trigger.label()));
-            }
-            for _ in 0..2 {
-                assert_eq!(state.note_compaction(), Some(event("compaction")));
-                assert_eq!(state.note_compaction(), None);
-                assert!(state.decide(Trigger::Compaction, cwd).await.is_none());
-                assert!(!state.pending());
-            }
+        let event = |trigger: &str| {
+            serde_json::json!({"version":1,"delivery":"bridge","outcome":"delegated",
+                "bytes":0,"pull_generation":8,"trigger":trigger})
+        };
+        let mut state = State::new(Some(&bridge));
+        state.prefetch(cwd);
+        for trigger in [Trigger::Start, Trigger::Resume] {
+            let decision = state.decide(trigger, cwd).await.unwrap();
+            assert_eq!(decision.block, None);
+            assert_eq!(decision.event(), event(trigger.label()));
+        }
+        for _ in 0..2 {
+            assert_eq!(state.note_compaction(), Some(event("compaction")));
+            assert_eq!(state.note_compaction(), None);
+            assert!(state.decide(Trigger::Compaction, cwd).await.is_none());
+            assert!(!state.pending());
         }
         assert!(!ran.exists());
     }
@@ -696,7 +666,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut shadow = config(script(dir.path(), "echo 'digest 00112233aabbccdd'"), 2000);
         shadow.pull_generation = Some(7);
-        let mut state = State::new(Some(&shadow), true);
+        let mut state = State::new(Some(&shadow));
         let decision = state.decide(Trigger::Start, dir.path()).await.unwrap();
         assert!(decision.block.is_some());
         assert_eq!(decision.event()["delivery"], "run");

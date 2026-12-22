@@ -11,8 +11,11 @@ pub struct Selection {
     pub role_digest: String,
     pub inventory: BTreeMap<String, BTreeSet<String>>,
     /// The single Pool Bridge hook declaration (see [`bridge_hook`]); the
-    /// managed home receives exactly this hook and no other harness hook.
+    /// managed home receives this hook, `pull_hook` and no other harness hook.
     pub bridge_hook: agent_run_config::config::Hook,
+    /// The memory brief's `SessionStart` Bridge hook, delivered beside
+    /// `bridge_hook` when a Pull generation is configured.
+    pub pull_hook: Option<agent_run_config::config::Hook>,
     /// Codex-only native facts; `None` for every other harness.
     pub codex: Option<CodexSelection>,
 }
@@ -121,7 +124,8 @@ pub fn launch_build_pins(
     let value = |value: Option<Value>| value.unwrap_or(Value::Null);
     // Only the declarations a managed launch can receive are semantic: the
     // hooks carrying the Pool matcher. Other harness hooks (for example an
-    // ordinary pool-leader profile's) never reach a managed home.
+    // ordinary pool-leader profile's) never reach a managed home. The memory
+    // brief's SessionStart hook does, always from the frozen snapshot.
     let matcher = bridge_hook_matcher(&original.pool_server);
     let hooks = |config: &agent_run_config::provider_config::ProviderConfig| {
         value(config.harnesses.get(&harness).and_then(|runtime| {
@@ -173,8 +177,8 @@ pub fn bridge_hook_matcher(pool_server: &str) -> String {
     format!("mcp__{pool_server}__.*")
 }
 
-/// The one harness hook a managed launch receives: the declaration whose
-/// matcher is exactly [`bridge_hook_matcher`]. Hooks with any other matcher
+/// The one Pool hook a managed launch receives: the declaration whose matcher
+/// is exactly [`bridge_hook_matcher`]. Hooks with any other matcher
 /// are ordinary-launch hooks and are ignored here; none, or more than one,
 /// Pool-matcher declaration is refused, as is one that is not a PreToolUse
 /// command hook.
@@ -195,7 +199,7 @@ pub fn bridge_hook<'a>(
     Ok(hook)
 }
 
-/// Whether `hook` is the selected managed Bridge hook declaration.
+/// Whether `hook` is the `selected` Bridge hook declaration.
 pub fn is_bridge_hook(
     hook: &agent_run_config::config::Hook,
     selected: &agent_run_config::config::Hook,
@@ -207,8 +211,10 @@ pub fn is_bridge_hook(
 
 /// Select only the explicitly named restricted role. Every enabled selection
 /// rejects plugins, skills, broad tools, extra MCPs and unpinned executables,
-/// and delivers exactly the one Pool Bridge hook ([`bridge_hook`]); other
-/// harness hooks stay with ordinary launches. An absent/disabled switch or a
+/// and delivers exactly the one Pool Bridge hook ([`bridge_hook`]) and the
+/// memory brief's hook ([`super::provider::pull_hook`]), both pinned to the
+/// same build; other harness hooks stay with ordinary launches. An
+/// absent/disabled switch or a
 /// different role always stays ordinary.
 pub fn select(
     config: &agent_run_config::provider_config::ProviderConfig,
@@ -252,6 +258,13 @@ pub fn select(
         std::path::Path::new(&hook.command[0]),
         &settings.bridge_hook_sha256,
     )?;
+    let pull_hook = super::provider::pull_hook(config, harness, role)?;
+    if let Some(pull) = &pull_hook {
+        trusted_binary(
+            std::path::Path::new(&pull.command[0]),
+            &settings.bridge_hook_sha256,
+        )?;
+    }
     let server = &role.mcp[0];
     let configured = config
         .mcp
@@ -369,6 +382,7 @@ pub fn select(
             (agent_run_domain::worker::SERVER_NAME.into(), names),
         ]),
         bridge_hook: hook.clone(),
+        pull_hook,
         codex,
     }))
 }
@@ -555,7 +569,8 @@ fn codex_disabled(value: &Value) -> bool {
 /// Compare one live hook event with the pinned declaration. Every pinned
 /// group and handler field must be equal, in order. codex-cli 0.167.0 echoes
 /// each handler with `commandWindows`, `async` and `statusMessage`; only their
-/// inert defaults are accepted, so an asynchronous (non-gating) or otherwise
+/// inert defaults, and a null `matcher` on a group declared without one, are
+/// accepted, so an asynchronous (non-gating) or otherwise
 /// widened handler is refused.
 fn codex_hook_groups_match(live: &Value, pinned: &Value) -> bool {
     let (Some(live), Some(pinned)) = (live.as_array(), pinned.as_array()) else {
@@ -594,7 +609,7 @@ fn codex_hook_groups_match(live: &Value, pinned: &Value) -> bool {
             live_group["hooks"] = Value::Null;
             pinned_group["hooks"] = Value::Null;
             !pinned_handlers.is_empty()
-                && live_group == pinned_group
+                && object_matches(&live_group, &pinned_group, &[("matcher", Value::Null)])
                 && live_handlers.len() == pinned_handlers.len()
                 && live_handlers
                     .iter()
@@ -605,7 +620,9 @@ fn codex_hook_groups_match(live: &Value, pinned: &Value) -> bool {
 
 /// Verify a live config/read result against the exact trusted hook groups.
 /// The caller supplies the already authenticated hook declarations; an empty,
-/// missing or widened group is never accepted. Returns the accepted native
+/// missing or widened group is never accepted. `session_start` is null for a
+/// launch without the memory brief's hook, which then must report none.
+/// Returns the accepted native
 /// drift (unrecognized disabled features and empty hook events) for the
 /// caller's qualification evidence. `code_mode` selects which of the two
 /// exact feature sets of [`codex_settings`] the launch must report.
@@ -613,6 +630,7 @@ pub fn verify_managed_config(
     response: &Value,
     pre_tool_use: &Value,
     permission_request: &Value,
+    session_start: &Value,
     trusted_state: &Value,
     code_mode: bool,
 ) -> Result<Value> {
@@ -674,7 +692,11 @@ pub fn verify_managed_config(
     for (event, pinned) in [
         ("PreToolUse", pre_tool_use),
         ("PermissionRequest", permission_request),
+        ("SessionStart", session_start),
     ] {
+        if event == "SessionStart" && pinned.is_null() {
+            continue;
+        }
         if !response
             .pointer(&format!("/config/hooks/{event}"))
             .is_some_and(|live| codex_hook_groups_match(live, pinned))
@@ -690,7 +712,9 @@ pub fn verify_managed_config(
     // has no handler group; any configured handler there is refused.
     let mut empty_hook_events = BTreeSet::new();
     for (event, groups) in hooks {
-        if matches!(event.as_str(), "PreToolUse" | "PermissionRequest" | "state") {
+        if matches!(event.as_str(), "PreToolUse" | "PermissionRequest" | "state")
+            || (event == "SessionStart" && !session_start.is_null())
+        {
             continue;
         }
         if !(groups.is_null() || groups.as_array().is_some_and(Vec::is_empty)) {
@@ -1080,7 +1104,10 @@ mod tests {
         let pre = &response["config"]["hooks"]["PreToolUse"];
         let permission = &response["config"]["hooks"]["PermissionRequest"];
         let trust = &response["config"]["hooks"]["state"];
-        verify_managed_config(&response, pre, permission, trust, false).unwrap();
+        let verify = |response: &Value| {
+            verify_managed_config(response, pre, permission, &Value::Null, trust, false)
+        };
+        verify(&response).unwrap();
         for feature in CODEX_DISABLED_FEATURES
             .iter()
             .chain([&"code_mode", &"hooks"])
@@ -1090,46 +1117,36 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove(*feature);
-            assert!(
-                verify_managed_config(&missing, pre, permission, trust, false).is_err(),
-                "{feature}"
-            );
+            assert!(verify(&missing).is_err(), "{feature}");
             let mut widened = response.clone();
             widened["config"]["features"][*feature] = if *feature == "hooks" {
                 json!(false)
             } else {
                 json!(true)
             };
-            assert!(
-                verify_managed_config(&widened, pre, permission, trust, false).is_err(),
-                "{feature}"
-            );
+            assert!(verify(&widened).is_err(), "{feature}");
         }
         let mut extra_default = response.clone();
         extra_default["config"]["features"]["fast_mode"] = json!(true);
-        assert!(verify_managed_config(&extra_default, pre, permission, trust, false).is_ok());
+        assert!(verify(&extra_default).is_ok());
         for disabled in [json!(false), json!(null), json!({"enabled":false})] {
             extra_default["config"]["features"]["unknown_future"] = disabled.clone();
-            let accepted =
-                verify_managed_config(&extra_default, pre, permission, trust, false).unwrap();
+            let accepted = verify(&extra_default).unwrap();
             assert_eq!(accepted["unknown_features"]["unknown_future"], disabled);
         }
         for enabled in [json!(true), json!("on"), json!({"enabled":true}), json!(1)] {
             extra_default["config"]["features"]["unknown_future"] = enabled;
-            assert!(verify_managed_config(&extra_default, pre, permission, trust, false).is_err());
+            assert!(verify(&extra_default).is_err());
         }
         for feature in CODEX_MANAGED_DISABLED_IF_KNOWN {
             let mut enabled = response.clone();
             enabled["config"]["features"][*feature] = json!(true);
-            assert!(
-                verify_managed_config(&enabled, pre, permission, trust, false).is_err(),
-                "{feature}"
-            );
+            assert!(verify(&enabled).is_err(), "{feature}");
             enabled["config"]["features"]
                 .as_object_mut()
                 .unwrap()
                 .remove(*feature);
-            verify_managed_config(&enabled, pre, permission, trust, false).unwrap();
+            verify(&enabled).unwrap();
         }
         // view_image: either report false, at least one present, none true.
         let mut view = response.clone();
@@ -1137,27 +1154,27 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("view_image");
-        verify_managed_config(&view, pre, permission, trust, false).unwrap();
+        verify(&view).unwrap();
         view["config"]["features"]
             .as_object_mut()
             .unwrap()
             .remove("view_image");
-        assert!(verify_managed_config(&view, pre, permission, trust, false).is_err());
+        assert!(verify(&view).is_err());
         view["config"]["tools"]["view_image"] = json!(false);
-        verify_managed_config(&view, pre, permission, trust, false).unwrap();
+        verify(&view).unwrap();
         view["config"]["features"]["view_image"] = json!(true);
-        assert!(verify_managed_config(&view, pre, permission, trust, false).is_err());
+        assert!(verify(&view).is_err());
         for pointer in ["PreToolUse", "PermissionRequest"] {
             let mut changed = response.clone();
             changed["config"]["hooks"][pointer][0]["hooks"][0]["command"] = json!("/foreign");
-            assert!(verify_managed_config(&changed, pre, permission, trust, false).is_err());
+            assert!(verify(&changed).is_err());
             // Echoed handler defaults are inert; any other value or field is not.
             let mut echoed = response.clone();
             let handler = &mut echoed["config"]["hooks"][pointer][0]["hooks"][0];
             handler["commandWindows"] = json!(null);
             handler["async"] = json!(false);
             handler["statusMessage"] = json!(null);
-            verify_managed_config(&echoed, pre, permission, trust, false).unwrap();
+            verify(&echoed).unwrap();
             for (field, value) in [
                 ("async", json!(true)),
                 ("commandWindows", json!("C:\\foreign.exe")),
@@ -1166,44 +1183,63 @@ mod tests {
             ] {
                 let mut widened = echoed.clone();
                 widened["config"]["hooks"][pointer][0]["hooks"][0][field] = value;
-                assert!(
-                    verify_managed_config(&widened, pre, permission, trust, false).is_err(),
-                    "{field}"
-                );
+                assert!(verify(&widened).is_err(), "{field}");
             }
             let mut removed = response.clone();
             removed["config"]["hooks"][pointer][0]["hooks"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove("timeout");
-            assert!(verify_managed_config(&removed, pre, permission, trust, false).is_err());
+            assert!(verify(&removed).is_err());
             let mut doubled = response.clone();
             let group = doubled["config"]["hooks"][pointer][0].clone();
             doubled["config"]["hooks"][pointer]
                 .as_array_mut()
                 .unwrap()
                 .push(group);
-            assert!(verify_managed_config(&doubled, pre, permission, trust, false).is_err());
+            assert!(verify(&doubled).is_err());
             let mut matcher = response.clone();
             matcher["config"]["hooks"][pointer][0]["matcher"] = json!(".*");
-            assert!(verify_managed_config(&matcher, pre, permission, trust, false).is_err());
+            assert!(verify(&matcher).is_err());
             let mut missing = response.clone();
             missing["config"]["hooks"]
                 .as_object_mut()
                 .unwrap()
                 .remove(pointer);
-            assert!(verify_managed_config(&missing, pre, permission, trust, false).is_err());
+            assert!(verify(&missing).is_err());
         }
         let mut widened = response.clone();
         widened["config"]["agents"]["enabled"] = json!(true);
-        assert!(verify_managed_config(&widened, pre, permission, trust, false).is_err());
+        assert!(verify(&widened).is_err());
         let mut missing = response.clone();
         missing["config"].as_object_mut().unwrap().remove("agents");
-        assert!(verify_managed_config(&missing, pre, permission, trust, false).is_err());
+        assert!(verify(&missing).is_err());
+        // The memory brief's hook: exactly the pinned group, or none.
+        let start =
+            json!([{"hooks":[{"type":"command","command":"/fixture/bridge","timeout":600}]}]);
+        let with_start = |live: &Value, start: &Value| {
+            verify_managed_config(live, pre, permission, start, trust, false)
+        };
+        let mut briefed = response.clone();
+        briefed["config"]["hooks"]["SessionStart"] = start.clone();
+        with_start(&briefed, &start).unwrap();
+        // codex-cli 0.179.0 echoes the absent matcher; a set one narrows it.
+        briefed["config"]["hooks"]["SessionStart"][0]["matcher"] = json!(null);
+        with_start(&briefed, &start).unwrap();
+        briefed["config"]["hooks"]["SessionStart"][0]["matcher"] = json!("resume");
+        assert!(with_start(&briefed, &start).is_err());
+        briefed["config"]["hooks"]["SessionStart"][0]["matcher"] = json!(null);
+        assert!(verify(&briefed).is_err());
+        assert!(with_start(&response, &start).is_err());
+        let foreign = json!([{"hooks":[{"type":"command","command":"/foreign","timeout":600}]}]);
+        assert!(with_start(&briefed, &foreign).is_err());
+        let mut doubled = briefed.clone();
+        doubled["config"]["hooks"]["SessionStart"] = json!([start[0], foreign[0]]);
+        assert!(with_start(&doubled, &start).is_err());
         let mut empty = response.clone();
         empty["config"]["hooks"]["PostToolUse"] = json!([]);
         empty["config"]["hooks"]["Stop"] = json!(null);
-        let accepted = verify_managed_config(&empty, pre, permission, trust, false).unwrap();
+        let accepted = verify(&empty).unwrap();
         assert_eq!(
             accepted["empty_hook_events"],
             json!(["PostToolUse", "Stop"])
@@ -1216,14 +1252,14 @@ mod tests {
         ] {
             let mut widened = response.clone();
             widened["config"]["hooks"]["PostToolUse"] = groups;
-            assert!(verify_managed_config(&widened, pre, permission, trust, false).is_err());
+            assert!(verify(&widened).is_err());
         }
         let mut widened = response.clone();
         widened["config"]["hooks"]["state"]["bridge"]["trusted_hash"] = json!("foreign");
-        assert!(verify_managed_config(&widened, pre, permission, trust, false).is_err());
+        assert!(verify(&widened).is_err());
         let mut widened = response.clone();
         widened["config"]["plugins"]["foreign"]["enabled"] = json!(true);
-        assert!(verify_managed_config(&widened, pre, permission, trust, false).is_err());
+        assert!(verify(&widened).is_err());
         for method in ["thread/start", "thread/resume"] {
             let mut params = json!({"method":method,"environments":[{"id":"foreign"}]});
             codex_thread_parameters(&mut params).unwrap();
@@ -1351,7 +1387,7 @@ mod tests {
             json!({"config":config,"origins":user_origins()})
         };
         let verify = |response: &Value, code_mode: bool| {
-            verify_managed_config(response, &pre, &permission, &trust, code_mode)
+            verify_managed_config(response, &pre, &permission, &Value::Null, &trust, code_mode)
         };
         let (legacy, constrained) = (response(false), response(true));
         assert_eq!(verify(&legacy, false).unwrap()["code_mode"], json!(false));

@@ -80,15 +80,13 @@ pub(crate) fn append(text: &str, block: &str) -> String {
 
 /// Configures the attempt's brief from frozen provider configuration and, for
 /// Run delivery, fetches the initial brief before the engine is spawned.
-/// `hooked` tells whether the launch carries the harness's `SessionStart`
-/// hook. Blocking for at most the configured timeout; any failure is retained
-/// as a skip.
+/// Blocking for at most the configured timeout; any failure is retained as a
+/// skip.
 pub(crate) fn prepare(
     config: &agent_run_config::provider_config::MemoryBrief,
     workdir: &std::path::Path,
-    hooked: bool,
 ) -> State {
-    let mut state = State::new(Some(config), hooked);
+    let mut state = State::new(Some(config));
     state.prefetch(workdir);
     state
 }

@@ -14,10 +14,7 @@ use crate::{
     state::Store,
     verify,
 };
-use agent_run_config::{
-    provider_config::{BriefDelivery, MemoryBrief},
-    role_plan::ResolvedRolePlan,
-};
+use agent_run_config::{provider_config::BriefDelivery, role_plan::ResolvedRolePlan};
 use agent_run_domain::catalog::{AccountId, HarnessId};
 use agent_run_store::{ops, writer::StoreReader};
 use rusqlite::OptionalExtension;
@@ -2047,19 +2044,17 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &planned.role,
             row.request.explicit_finish,
         )?;
-        // Managed and research homes carry no ordinary harness hook.
-        let session_hooks = managed_selection.is_none() && !planned.role.research_tools_only();
-        // Bridge delivers this worker's memory brief or nobody does, so a hook
-        // that would silently ignore the Pull generation refuses the launch.
-        // Checked per attempt: the program behind a frozen path can change.
-        if session_hooks
-            && identity.authority.harness != HarnessId::OpenCode
-            && config.memory_brief.enabled
-            && config.memory_brief.delivery == BriefDelivery::Bridge
+        // Bridge delivers this worker's memory brief or nobody does, so a launch
+        // without the SessionStart hook, or with one that would silently ignore
+        // the Pull generation, is refused. Checked per attempt: the program
+        // behind a frozen path can change.
+        let pull_hook =
+            adapters::provider::pull_hook(&config, identity.authority.harness, &planned.role)?;
+        if config.memory_brief.delivery == BriefDelivery::Bridge
+            && let Some(hook) = &pull_hook
         {
             let id = identity.authority.harness;
-            let hook = MemoryBrief::pull_hook(id, &harness.hooks)?;
-            let hook = std::path::PathBuf::from(&harness.hooks[hook].command[0]);
+            let hook = std::path::PathBuf::from(&hook.command[0]);
             tokio::task::spawn_blocking(move || {
                 adapters::memory_brief::check_pull_support(&hook, id)
             })
@@ -2476,13 +2471,13 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         let memory_brief = if identity.authority.harness == HarnessId::OpenCode {
             adapters::memory_brief::State::default()
         } else {
-            let config = (*identity.provider_config.memory_brief).clone();
+            let mut config = (*identity.provider_config.memory_brief).clone();
+            // Events name the generation only when this launch carries it.
+            config.pull_generation = config.pull_generation.filter(|_| pull_hook.is_some());
             let workdir = row.request.workdir.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::memory_brief::prepare(&config, &workdir, session_hooks)
-            })
-            .await
-            .unwrap_or_default()
+            tokio::task::spawn_blocking(move || crate::memory_brief::prepare(&config, &workdir))
+                .await
+                .unwrap_or_default()
         };
         let mut process =
             match planned.launch_process(kind, &runtime_home, harness, config_owner_uid) {
@@ -2621,6 +2616,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                     let managed = crate::codex::ManagedCodexRole {
                         pre_tool_use: &hooks["PreToolUse"],
                         permission_request: &hooks["PermissionRequest"],
+                        session_start: &hooks["SessionStart"],
                         hook_state: &hooks["state"],
                         inventory: &selection.inventory,
                         selection,
