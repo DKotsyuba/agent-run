@@ -1437,6 +1437,113 @@ async fn provider_start_completes_one_owned_fake_engine_attempt() {
     assert_eq!(replay["agent_id"], admitted["agent_id"]);
 }
 
+/// The supervisor fixes the input route at launch. A Bridge launch hands a steer
+/// over instead of writing it, and a launch without an owner socket, or with the
+/// default setting, writes it itself.
+#[tokio::test]
+async fn provider_supervisor_fixes_the_worker_input_route() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    for (setting, owner, route) in [
+        ("direct", true, "direct"),
+        ("bridge", false, "direct_no_carrier"),
+        ("bridge", true, "bridge"),
+    ] {
+        let (_temp, home) = home();
+        let bridge = home.join("b");
+        agent_run::fs::private_dir(&bridge).unwrap();
+        let channel = bridge.join("c.sock");
+        let _listener = UnixListener::bind(&channel).unwrap();
+        fs::set_permissions(&channel, fs::Permissions::from_mode(0o600)).unwrap();
+        let owners = bridge.join("o");
+        agent_run::fs::private_dir(&owners).unwrap();
+        let mut config = fs::read_to_string(home.join("config.toml")).unwrap();
+        if owner {
+            config = config.replace(
+                "[harnesses.claude-code]\n",
+                "[harnesses.claude-code]\nenvironment = \"owner\"\n",
+            );
+            config.push_str(&format!(
+                "[environments.owner.variables]\nBRIDGE_NATIVE_OWNER_CHANNEL={channel:?}\nBRIDGE_NATIVE_OWNER_DIRECTORY={owners:?}\n"
+            ));
+        }
+        // No daemon answers these sockets: the hand-over does not need one.
+        let absent = bridge.join("absent.sock");
+        let observer = bridge.join("observer.token");
+        config.push_str(&format!(
+            "[memory_brief]\nenabled=false\n[delivery.bridge]\nregistration_socket={absent:?}\ncore_socket={absent:?}\ntoken_file={absent:?}\nobservation_token_file={observer:?}\nhost_id='local'\nclaude_store='parent'\nworker_input='{setting}'\n"
+        ));
+        fs::write(home.join("config.toml"), config).unwrap();
+        let _cleanup = ServiceProcesses(home.clone());
+        let service = fixture_service(home.clone()).await;
+        let mut request = request(&home);
+        request.explicit_finish = true;
+        request.task = "fixture:hang".into();
+        let admitted = service
+            .admit_provider_trusted(request, candidates(committed(&home)))
+            .await
+            .unwrap();
+        let id: AgentId = serde_json::from_value(admitted["agent_id"].clone()).unwrap();
+        let mut child = supervisor(&home, &id).await;
+        let store = agent_run_store::fixture::open(&home).unwrap();
+        // Waits for one value of the running execution.
+        let read = async |sql: &str| {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let value: Option<String> = store
+                        .conn
+                        .query_row(sql, [id.as_str()], |row| row.get(0))
+                        .optional()
+                        .unwrap()
+                        .flatten();
+                    if let Some(value) = value {
+                        break value;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{route}: no result for {sql}"))
+        };
+        let recorded = read(
+            "SELECT json_extract(data_json,'$.route') FROM events WHERE agent_id=? AND kind='worker_input_route'",
+        )
+        .await;
+        assert_eq!(recorded, route);
+        read("SELECT status FROM agents WHERE id=? AND status='running'").await;
+        store_of(&home)
+            .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
+            .unwrap();
+        if route == "bridge" {
+            let text = read(
+                "SELECT json_extract(payload_json,'$.bridge.text') FROM commands WHERE agent_id=? AND kind='steer'",
+            )
+            .await;
+            assert_eq!(text, "go on");
+            let state = read("SELECT state FROM commands WHERE agent_id=? AND kind='steer'").await;
+            assert_eq!(state, "claimed", "nothing was written for Bridge");
+        } else {
+            read("SELECT result_json FROM commands WHERE agent_id=? AND kind='steer' AND state='completed'").await;
+            let handed = read(
+                "SELECT COALESCE(json_type(payload_json,'$.bridge'),'none') FROM commands WHERE agent_id=? AND kind='steer'",
+            )
+            .await;
+            assert_eq!(handed, "none", "{route}");
+        }
+        store_of(&home)
+            .enqueue(&id, "cancel", &serde_json::json!({}))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// Opens a separate fixture connection to `home`.
+fn store_of(home: &Path) -> agent_run_store::Store<'static> {
+    agent_run_store::fixture::open(home).unwrap()
+}
+
 /// Missing managed-only identity evidence must not fail an ordinary launch.
 #[cfg(target_os = "linux")]
 #[tokio::test]
