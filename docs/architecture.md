@@ -292,8 +292,19 @@ moves an existing execution.
 - the native owner settings in each harness environment, and the `bridge-hook`
   (OpenCode: the Bridge lifecycle plugin) that registers the worker's session.
 
-`agent-run doctor` reports what it can check of this list. It cannot see whether
-the installed Bridge release writes into a running turn.
+`agent-run doctor` checks a selected `"bridge"` setting: its `worker_input_*`
+findings name missing Bridge features and grants, harness environments without
+native owner settings and harnesses without a `bridge-hook`. It cannot see
+whether the installed Bridge release writes into a running turn, so confirm that
+release yourself. An older Run release refuses a configuration that contains the
+`worker_input` key: remove it before a rollback.
+
+A `steer` receipt that is still `pending` names the cause in `waiting`.
+`bridge_unavailable`: Bridge did not take the instruction; Run publishes it
+again and never writes it directly. `waiting_for_session`: Bridge does not know
+the worker's session; check the `bridge-hook` or OpenCode plugin of its harness.
+An instruction also stays `pending` while an earlier one of the same kind is
+open.
 
 The launch records the route in one `worker_input_route` event, and a relaunch
 of the same execution keeps it. With `"bridge"` selected, a launch without an

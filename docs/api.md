@@ -927,6 +927,11 @@ and a restart wait that was not recorded. Without `--quiet`, and on the existing
 `hook context` and `hook bind` commands, payload handling, output, exit behavior
 and OpenCode transport support are unchanged.
 
+For exact-payload qualification of `hook context`, set
+`AGENT_RUN_CONTEXT_TEST_BINARY` to the sealed candidate's `bin/agent-run`, then
+run the `context_hook_process` integration test with the project's approved
+temporary directories. These tests launch no model and use disposable homes.
+
 ## Typical integration loop
 
 Open a Unix stream socket in the client language, write one compact JSON-RPC

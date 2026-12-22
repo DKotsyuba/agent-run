@@ -24,20 +24,9 @@ slow or empty brief is skipped and never fails the run; each decision is a
 content-free `memory_brief_v1` event. Legacy path; for Bridge delivery see
 `docs/memory-brief.md`.
 
-`[delivery.bridge] worker_input = "direct"` is the default: the supervisor
-writes `steer` and other instructions to the harness itself. With `"bridge"`,
-Agent Bridge delivers them. It needs `observation_token_file`; `[memory_brief]
-delivery = "bridge"` or `enabled = false`; a Bridge release that writes into a
-running turn, with grants for urgent publication, delivery scopes, 64 KiB
-messages to an address and every `agent-run.*` instruction kind; and, per
-harness, the native owner settings and the `bridge-hook` or OpenCode plugin.
-Run `agent-run doctor` after selecting it. Launches without an owner socket
-stay direct: runs without an explicit finish, research-only and IPC-isolated
-roles and managed attempts. While such Bridge workers run and Bridge does not
-answer, `restart` refuses to begin; `restart --force` restarts anyway and
-interrupts them without a warning. A changed value applies to new launches
-only. An older Run release refuses a configuration that contains the key, so
-remove it before a rollback.
+`[delivery.bridge] worker_input = "bridge"` hands `steer` to Agent Bridge
+(default `"direct"`). See `docs/architecture.md` first; remove the key before a
+rollback.
 
 ```toml
 schema_version = 2
@@ -152,11 +141,7 @@ requires workspace roots and retains the harness's normal approval policy.
 
 The broker checks configuration every 60 seconds and at request boundaries.
 Invalid revisions retain the last valid configuration. Existing runs keep their
-frozen settings; new runs receive the validated revision. Agent Quota owns quota
-collection; see its operator documentation to configure collection. Use
-Agent Quota (for example `agent-quota limits`) to inspect available quota and
-its completeness marker. The delegation guide can flag an eligible Codex
-paid-credit fallback.
-The old `agent-run capacity collect` and `capacity launchd` commands are no
-longer available. Existing scheduled jobs are not changed automatically;
-moving a macOS launchd job requires a separate migration.
+frozen settings; new runs receive the validated revision. Inspect quota and its
+completeness with `agent-quota limits`; the delegation guide can flag an eligible
+Codex paid-credit fallback. The old `agent-run capacity collect` and
+`capacity launchd` commands are gone.

@@ -90,11 +90,8 @@ No hook migrates an incompatible store. After an accepted installation, project
 both external clients' hook commands from Crew against the same compatible
 sealed release; do not retain a separately pinned old context binary.
 
-For exact-payload qualification, set `AGENT_RUN_CONTEXT_TEST_BINARY` to the sealed
-candidate's `bin/agent-run`, then run the `context_hook_process` integration test
-with the project's approved temporary directories. These tests launch no model
-and use disposable homes. Native delivery additionally requires independent
-receiver evidence; Bridge custody alone is insufficient.
+Native delivery needs independent receiver evidence; Bridge custody alone is
+insufficient.
 
 ## Delivery binding
 
@@ -112,20 +109,10 @@ been frozen retains its original address.
 
 ## Steer is pending
 
-Repeat the same `steer` with its `request_id` to read the current receipt. On
-the `bridge` route `waiting` names the cause. `bridge_unavailable`: Bridge did
-not take the instruction; Run publishes it again and never writes it directly.
-`waiting_for_session`: Bridge does not know the worker's session; check the
-`bridge-hook` or OpenCode plugin of its harness. A result with `accepted: null`
-means the worker may have received the instruction. Read its transcript before
-sending it again. Run never sends it again itself. An instruction also stays
-`pending` while an earlier one of the same kind is open.
-
-Doctor checks this route only when `worker_input = "bridge"` is selected. Its
-`worker_input_*` findings name missing Bridge features and grants, harness
-environments without native owner settings, and harnesses without a
-`bridge-hook`. Bridge does not report whether its release can write into a
-running turn, so confirm that release yourself.
+Repeat `steer` with its `request_id` for the current receipt; `waiting` names
+the cause. `accepted: null` means the worker may have the text: read its
+transcript before sending it again. On the `bridge` route run `doctor`, then see
+`docs/architecture.md`.
 
 ## Delivery attempt evidence
 
