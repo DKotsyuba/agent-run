@@ -557,7 +557,6 @@ impl Service {
         let lookup = id.clone();
         let row = self.read(move |store| store.get(&lookup)).await?;
         let identity = ProviderLaunchIdentity::read(&row)?;
-        crate::worker_input::retire_before(self, id).await?;
         match (&self.system_launcher, identity.system_route) {
             (None, None) => supervisor::launch(&self.home, id, lane).await,
             (Some(launcher), Some(route)) => {
@@ -2101,6 +2100,7 @@ impl Service {
                 parent.id
             )));
         }
+        crate::worker_input::retire_before(self, &parent.id).await?;
         let session = parent
             .runtime_session_id
             .as_deref()
@@ -2462,17 +2462,21 @@ impl Service {
                     false,
                 )
                 .await;
-            // Quota snapshots can expire, and a binding cooldown can clear.
-            // Capacity exhaustion remains a refusal: old slots are released
-            // when the parents stop, and current limits may have been lowered.
-            let retryable = matches!(
-                result,
+            // Quota snapshots can expire, a binding cooldown can clear and
+            // Agent Bridge can come back. Capacity exhaustion remains a
+            // refusal: old slots are released when the parents stop, and
+            // current limits may have been lowered.
+            let retryable = match &result {
                 Err(Error::QuotaAdmission(
                     QuotaAdmissionError::SelectionBusy { .. }
-                        | QuotaAdmissionError::QuotaDecisionStale
-                        | QuotaAdmissionError::BindingCooldown { .. }
-                ))
-            );
+                    | QuotaAdmissionError::QuotaDecisionStale
+                    | QuotaAdmissionError::BindingCooldown { .. },
+                )) => true,
+                Err(Error::Unsupported(message)) => {
+                    message == crate::worker_input::SCOPE_OPEN_REFUSAL
+                }
+                _ => false,
+            };
             let next = tokio::time::Instant::now() + delay + stagger;
             if !retryable || next >= deadline {
                 break result;

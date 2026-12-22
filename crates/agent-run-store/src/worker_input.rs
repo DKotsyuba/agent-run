@@ -3,6 +3,7 @@
 //! An instruction is one `commands` row. Its receipt tells the caller where the
 //! instruction is now and, once it is over, how it ended.
 
+use agent_run_config::provider_config::ProviderConfig;
 use agent_run_domain::{
     Error, Result,
     bridge::BridgeOwner,
@@ -15,6 +16,13 @@ use serde_json::{Value, json};
 
 /// Event that records the input route a supervisor fixed at launch.
 pub const ROUTE_EVENT: &str = "worker_input_route";
+
+/// Event of an execution admitted with the `bridge` input setting.
+const SETTING_EVENT: &str = "worker_input_setting";
+
+/// Event that records Bridge's confirmation that it closed the delivery scope of
+/// an ended execution.
+pub const SCOPE_RETIRED_EVENT: &str = "worker_input_scope_retired";
 
 /// Largest instruction Agent Bridge accepts, in UTF-8 bytes.
 pub const BRIDGE_TEXT_BYTES: usize = 64 * 1024;
@@ -393,34 +401,88 @@ pub fn open_inputs(conn: &Connection) -> Result<Vec<(i64, Result<OpenInput>)>> {
     read_open(conn, None)
 }
 
-/// Finds what Bridge may still hold for the executions that `execution` continues.
+/// Lists the delivery scopes of ended executions that Bridge has not confirmed closed.
 ///
-/// Returns one instruction with its target per earlier execution that has one
-/// open or possibly delivered. Retiring its scope keeps Bridge from delivering
-/// it to the continued session. An unreadable instruction is left out.
-pub fn unsettled_before(
+/// An execution is listed once per Bridge deployment that may hold an event of
+/// it, whatever result the instruction got, until [`SCOPE_RETIRED_EVENT`] is
+/// recorded for it. `continued` limits the list to that execution and the ones
+/// it continues. A deployment that cannot be read is left out.
+pub fn unretired_scopes(
     conn: &Connection,
-    execution: &AgentId,
-) -> Result<Vec<(HandedInput, InputTarget)>> {
-    let mut statement = conn.prepare(
-        "WITH RECURSIVE line(id) AS (SELECT parent_agent_id FROM agents WHERE id=?1 UNION \
+    continued: Option<&AgentId>,
+) -> Result<Vec<(AgentId, BridgeOwner)>> {
+    let only = if continued.is_some() {
+        "c.agent_id IN (SELECT id FROM line)"
+    } else {
+        "?1 IS NULL"
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "WITH RECURSIVE line(id) AS (SELECT ?1 UNION \
          SELECT a.parent_agent_id FROM agents a JOIN line ON a.id=line.id) \
-         SELECT json_extract(c.payload_json,'$.bridge') FROM line JOIN commands c ON c.agent_id=line.id \
-         WHERE json_type(c.payload_json,'$.bridge.delivery.target')='object' \
-           AND json_type(c.result_json,'$.accepted') IS NOT 'true' \
-           AND json_type(c.result_json,'$.accepted') IS NOT 'false' \
-         GROUP BY c.agent_id",
+         SELECT DISTINCT c.agent_id,json_extract(c.payload_json,'$.bridge.delivery.target.owner') \
+         FROM commands c JOIN agents a ON a.id=c.agent_id \
+         WHERE {only} AND json_type(c.payload_json,'$.bridge.delivery.target.owner')='object' \
+           AND a.status IN ('succeeded','failed','cancelled','lost','timed_out') \
+           AND (SELECT e.seq FROM events e WHERE e.agent_id=c.agent_id AND e.kind=?2 \
+             ORDER BY e.seq DESC LIMIT 1) IS NULL \
+         ORDER BY c.agent_id",
+    ))?;
+    let rows = statement.query_map(
+        params![continued.map(AgentId::as_str), SCOPE_RETIRED_EVENT],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
-    let rows = statement.query_map([execution.as_str()], |row| row.get::<_, String>(0))?;
     let mut found = Vec::new();
     for row in rows {
-        if let Ok(input) = serde_json::from_str::<HandedInput>(&row?)
-            && let Some(target) = input.delivery.target.clone()
-        {
-            found.push((input, target));
+        let (execution, owner) = row?;
+        if let (Ok(execution), Ok(owner)) = (execution.parse(), serde_json::from_str(&owner)) {
+            found.push((execution, owner));
         }
     }
     Ok(found)
+}
+
+/// Keeps the input setting out of the launch identity an admission stores.
+///
+/// Releases up to 0.40.0 refuse an identity with an unknown key, so the
+/// `bridge` setting becomes an event of the execution instead; the default is
+/// never written. A continuation inherits the setting of `parent`. Runs in the
+/// admission transaction after the execution was inserted and leaves `identity`
+/// as given when it names no setting.
+///
+/// # Errors
+/// The identity's configuration is malformed, or the store cannot be written.
+pub(crate) fn record_setting(
+    tx: &Connection,
+    execution: &AgentId,
+    parent: Option<&AgentId>,
+    identity: &Value,
+) -> Result<()> {
+    let mut stored = identity.clone();
+    let removed = stored
+        .pointer_mut("/provider_config/delivery/bridge")
+        .and_then(Value::as_object_mut)
+        .and_then(|bridge| bridge.remove("worker_input"));
+    let inherited = parent.map_or(Ok(false), |parent| bridge_setting(tx, parent))?;
+    if removed.is_some() {
+        stored["provider_config_snapshot"] =
+            ProviderConfig::snapshot_document(&stored["provider_config"])?;
+        tx.execute(
+            "UPDATE agents SET identity_json=? WHERE id=?",
+            params![serde_json::to_string(&stored)?, execution.as_str()],
+        )?;
+    }
+    if inherited || removed.as_ref().is_some_and(|value| value == "bridge") {
+        crate::tx_event(tx, execution, SETTING_EVENT, None, None, &json!({}))?;
+    }
+    Ok(())
+}
+
+/// Whether the configuration the execution was admitted with selected the
+/// Bridge route. A launch reads it only without a current configuration.
+pub fn bridge_setting(conn: &Connection, execution: &AgentId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=? AND kind=?)")?
+        .query_row(params![execution.as_str(), SETTING_EVENT], |row| row.get(0))?)
 }
 
 /// Reads all open instructions, or only `command`.
@@ -578,6 +640,15 @@ fn handed(payload: &Value) -> Result<Option<HandedInput>> {
     }
 }
 
+/// Whether Bridge confirmed that it closed the execution's delivery scope.
+fn scope_retired(conn: &Connection, execution: &AgentId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=? AND kind=?)")?
+        .query_row(params![execution.as_str(), SCOPE_RETIRED_EVENT], |row| {
+            row.get(0)
+        })?)
+}
+
 /// Whether a command was handed to Bridge delivery.
 pub(crate) fn is_handed(conn: &Connection, command: i64) -> Result<bool> {
     Ok(conn.query_row(
@@ -671,8 +742,14 @@ pub(crate) fn completed(
             "Agent Run did not deliver steer #{command}: {reason}. The worker did not receive it."
         )
     } else {
+        // Only a closed scope rules out that Bridge still hands the event over.
+        let promise = if scope_retired(conn, execution)? {
+            "It will not be sent again."
+        } else {
+            "Agent Run will not repeat it, but Agent Bridge has not confirmed that it dropped it, so it may still arrive."
+        };
         format!(
-            "Agent Run cannot tell whether steer #{command} reached the worker: {reason}. It will not be sent again. Check the transcript before you repeat it."
+            "Agent Run cannot tell whether steer #{command} reached the worker: {reason}. {promise} Check the transcript before you repeat it."
         )
     };
     let attempt: Option<String> = conn

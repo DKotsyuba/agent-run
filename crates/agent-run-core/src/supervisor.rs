@@ -2292,14 +2292,17 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &planned.profile,
             owner_supported,
         );
+        let input_setting = crate::worker_input::setting(
+            &store.conn,
+            id,
+            home,
+            &identity.provider_config,
+            identity.system_route.is_some(),
+        )?;
         crate::worker_input::fix_route(
             store,
             id,
-            crate::worker_input::setting(
-                home,
-                &identity.provider_config,
-                identity.system_route.is_some(),
-            ),
+            input_setting,
             managed_selection.is_some(),
             &mut planned.launch.environment,
         )

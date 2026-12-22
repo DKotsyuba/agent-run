@@ -348,6 +348,31 @@ fn same_deployment(
     Ok(())
 }
 
+/// Closes one delivery scope at the deployment `owner` names, so that nothing
+/// undelivered in it is handed off later. Safe to repeat.
+///
+/// # Errors
+/// The configuration names another deployment, or Bridge did not confirm.
+pub(crate) fn retire_scope(
+    config: &BridgeDelivery,
+    owner: &BridgeOwner,
+    scope_key: &str,
+) -> std::result::Result<(), ClientError> {
+    same_deployment(config, owner)?;
+    let (client, _) = client(config)?;
+    client.retire_delivery_scope(
+        format!(
+            "ar-retire-{}",
+            agent_run_platform::fs::sha256(scope_key.as_bytes())
+        ),
+        RetireDeliveryScopeParams {
+            scope_key: scope_key.to_owned(),
+            action: RetirementAction::RetireUnhanded,
+        },
+    )?;
+    Ok(())
+}
+
 /// Reads what Bridge knows about a published event; `None` means it never took it.
 ///
 /// `retire` first closes the event's delivery scope, so that nothing undelivered
@@ -357,20 +382,11 @@ pub(crate) fn event_status(
     intent: &BridgeIntent,
     retire: bool,
 ) -> std::result::Result<Option<EventStatus>, ClientError> {
+    if retire && let Some(scope_key) = &intent.delivery_scope_key {
+        retire_scope(config, &intent.owner, scope_key)?;
+    }
     same_deployment(config, &intent.owner)?;
     let (client, _) = client(config)?;
-    if retire && let Some(scope_key) = &intent.delivery_scope_key {
-        client.retire_delivery_scope(
-            format!(
-                "ar-retire-{}",
-                agent_run_platform::fs::sha256(scope_key.as_bytes())
-            ),
-            RetireDeliveryScopeParams {
-                scope_key: scope_key.clone(),
-                action: RetirementAction::RetireUnhanded,
-            },
-        )?;
-    }
     let status = client.status(
         format!("{}-status", intent.request_id),
         StatusSelector::Event {

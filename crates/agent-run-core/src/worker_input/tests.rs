@@ -192,7 +192,10 @@ fn answer(state: &mut BridgeState, request: &Request) -> std::result::Result<Res
             }
         }
         Operation::RetireDeliveryScope(params) => {
-            state.retired.push(params.scope_key.clone());
+            // Bridge replays a repeated retirement and closes the scope once.
+            if !state.retired.contains(&params.scope_key) {
+                state.retired.push(params.scope_key.clone());
+            }
             for event in &mut state.events {
                 let delivery = &mut event.status.delivery.delivery;
                 if *delivery == DeliveryState::Unhanded {
@@ -708,8 +711,8 @@ fn ended_worker_without_bridge_is_closed_as_unknown() {
             json!({"accepted":null,"reason":"bridge_outcome_unknown"})
         );
         let bridge = Bridge::start(home);
-        let next = continued(&fixture);
-        retire_before(&service, &next).await.unwrap();
+        continued(&fixture);
+        retire_before(&service, &fixture.id).await.unwrap();
         assert_eq!(
             bridge.with(|state| state.retired.clone()),
             [worker_input::scope(&fixture.id)]
@@ -751,8 +754,8 @@ fn ended_execution_is_retired_at_once() {
             assert!(bridge.with(|state| state.retired.is_empty()));
             end_execution(&fixture);
             if resumed {
-                let next = continued(&fixture);
-                retire_before(&service, &next).await.unwrap();
+                continued(&fixture);
+                retire_before(&service, &fixture.id).await.unwrap();
             } else {
                 broker.tick(&service).await.unwrap();
                 assert_eq!(
@@ -764,6 +767,59 @@ fn ended_execution_is_retired_at_once() {
         assert_eq!(
             bridge.with(|state| state.retired.clone()),
             [worker_input::scope(&fixture.id)]
+        );
+    }
+}
+
+/// Without Bridge's confirmation that the ended execution's scope is closed, its
+/// continuation is refused, whether the instruction is still open or already
+/// settled as unknown. Once Bridge is back the scope is closed, the held event
+/// is disposed, and the continuation goes on.
+#[test]
+fn held_instruction_of_an_ended_worker_blocks_its_continuation() {
+    for settled in [false, true] {
+        let fixture = worker();
+        let home = fixture.temp.path();
+        let bridge = Bridge::start(home);
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        pass(&fixture);
+        // Renaming the socket takes Bridge down and keeps what it holds.
+        let away = home.join("b.away");
+        fs::rename(&bridge.socket, &away).unwrap();
+        end_execution(&fixture);
+        block_on(async {
+            let writer = Harness::start(home);
+            let service = Service::new(home.to_owned()).with_writer(writer.broker());
+            if settled {
+                let late = Instant::now().checked_sub(END_BUDGET).unwrap();
+                let mut broker = InputBroker::default();
+                broker.checked.insert(command, late);
+                broker.ending.insert(command, late);
+                broker.tick(&service).await.unwrap();
+                assert_eq!(
+                    receipt_of(&fixture, command)["result"]["accepted"],
+                    json!(null)
+                );
+            }
+            continued(&fixture);
+            let refused = retire_before(&service, &fixture.id)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("continuation_unavailable"), "{refused}");
+            fs::rename(&away, &bridge.socket).unwrap();
+            InputBroker::default().tick(&service).await.unwrap();
+            assert_eq!(
+                bridge.with(|state| state.events[0].status.delivery.delivery),
+                DeliveryState::Disposed,
+                "settled={settled}"
+            );
+            retire_before(&service, &fixture.id).await.unwrap();
+        });
+        assert_eq!(
+            bridge.with(|state| state.retired.clone()),
+            [worker_input::scope(&fixture.id)],
+            "settled={settled}"
         );
     }
 }
@@ -1120,11 +1176,19 @@ fn launch_fixes_one_route() {
 fn frozen_run_brief_keeps_the_direct_route() {
     let home = worker();
     let mut frozen = ProviderConfig::load(home.temp.path()).unwrap().0;
-    frozen.delivery.bridge.as_mut().unwrap().worker_input = WorkerInput::Bridge;
-    let chosen = |frozen: &ProviderConfig| setting(home.temp.path(), frozen, true);
-    assert_eq!(chosen(&frozen), WorkerInput::Direct);
+    let store = home.store();
+    // A system route has no current configuration to read, only the record.
+    let chosen = |frozen: &ProviderConfig| {
+        setting(&store.conn, &home.id, home.temp.path(), frozen, true).unwrap()
+    };
     frozen.memory_brief.enabled = false;
+    assert_eq!(chosen(&frozen), WorkerInput::Direct);
+    store
+        .event(&home.id, "worker_input_setting", &json!({}))
+        .unwrap();
     assert_eq!(chosen(&frozen), WorkerInput::Bridge);
+    frozen.memory_brief.enabled = true;
+    assert_eq!(chosen(&frozen), WorkerInput::Direct);
 }
 
 /// Marks the open restart as complete.

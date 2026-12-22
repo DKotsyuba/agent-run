@@ -1509,6 +1509,14 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
         )
         .await;
         assert_eq!(recorded, route);
+        // Release 0.40.0 refuses unknown keys in a frozen identity, so the route
+        // setting must not be one of them.
+        let frozen = store.get(&id).unwrap().identity.unwrap();
+        assert_eq!(
+            frozen.pointer("/provider_config/delivery/bridge/worker_input"),
+            None,
+            "{setting}"
+        );
         read("SELECT status FROM agents WHERE id=? AND status='running'").await;
         store_of(&home)
             .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
@@ -8506,4 +8514,150 @@ async fn claude_brief_delivery_is_frozen_per_lineage() {
 async fn codex_brief_delivery_is_frozen_per_lineage() {
     let (_temp, home) = codex_home_with(&["healthy"]);
     brief_delivery_is_frozen(&home, "codex", "codex-user", "a").await;
+}
+
+/// Answers only scope retirement, as Agent Bridge would, and records each
+/// scope it closed. It runs until the test process ends.
+fn retiring_bridge(socket: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use bridge_sdk::bridge_protocol::*;
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let listener = UnixListener::bind(socket).unwrap();
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let retired = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let closed = retired.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = std::io::BufReader::new(stream.unwrap());
+            let mut line = String::new();
+            if stream.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let request = decode_request(line.trim_end().as_bytes()).unwrap();
+            let Operation::RetireDeliveryScope(params) = &request.operation else {
+                panic!("only retirement is expected");
+            };
+            closed.lock().unwrap().push(params.scope_key.clone());
+            let result = OperationResult::RetireDeliveryScope(RetireResult {
+                receipt: RetireReceipt {
+                    producer: "agent-run".into(),
+                    request_id: request.request_id.clone(),
+                    scope_key: params.scope_key.clone(),
+                    action: params.action,
+                    retired_at_ms: 1,
+                    disposed: 1,
+                    already_terminal: 0,
+                    preserved_possible_effect: 0,
+                    preserved_unhanded: 0,
+                },
+                replayed: false,
+            });
+            let mut bytes = encode_response(&Response::ok(&request.request_id, result)).unwrap();
+            bytes.push(b'\n');
+            let _ = stream.get_mut().write_all(&bytes);
+        }
+    });
+    retired
+}
+
+/// An execution whose instruction Bridge may still hold is continued only
+/// after Bridge confirms that it dropped it, also on the direct route. A
+/// lineage without such an instruction does not need Bridge at all.
+#[tokio::test]
+async fn provider_resume_waits_until_bridge_drops_earlier_instructions() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, home) = home();
+    let service = fixture_service(home.clone()).await;
+    let mut ids = Vec::new();
+    for name in ["held", "clean"] {
+        let mut start = request(&home);
+        start.orchestrator = None;
+        start.request_id = Some(name.into());
+        start.task = "fixture:answer".into();
+        let admitted = service
+            .admit_provider_trusted(start, candidates(committed(&home)))
+            .await
+            .unwrap();
+        let id: AgentId = serde_json::from_value(admitted["agent_id"].clone()).unwrap();
+        run_to_end(&home, &id).await;
+        ids.push(id);
+    }
+    let bridge = home.join("bridge");
+    agent_run::fs::private_dir(&bridge).unwrap();
+    let socket = bridge.join("b.sock");
+    let token = bridge.join("publisher");
+    fs::write(&token, "synthetic-publisher-only").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        format!("{config}\n[delivery.bridge]\nregistration_socket={socket:?}\ncore_socket={socket:?}\ntoken_file={token:?}\nhost_id='local'\nclaude_store='parent'\n"),
+    )
+    .unwrap();
+    // What a broker leaves of a published instruction when Bridge stays down.
+    let scope = format!("agent-run:input:{}", ids[0]);
+    let payload = serde_json::json!({"text":"old instruction","bridge":{
+        "event_id": format!("agent-run.input:{}:1", ids[0]),
+        "scope": scope,
+        "kind": "steer",
+        "text": "old instruction",
+        "delivery": {"accepted": true, "target": {
+            "address": "local/claude-code/parent/session",
+            "owner": {"registration_socket": socket, "core_socket": socket, "token_file": token,
+                      "credential_sha256": "a".repeat(64), "producer": "agent-run"}}}}});
+    agent_run_store::fixture::open(&home)
+        .unwrap()
+        .conn
+        .execute(
+            "INSERT INTO commands(agent_id,kind,payload_json,state,result_json,created_at,completed_at) \
+             VALUES(?,'steer',?,'completed','{\"accepted\":null,\"reason\":\"bridge_outcome_unknown\"}',1,2)",
+            rusqlite::params![ids[0].as_str(), payload.to_string()],
+        )
+        .unwrap();
+    let resume = async |id: &AgentId, request_id: &str| {
+        let parent = agent_run_store::fixture::open(&home)
+            .unwrap()
+            .get(id)
+            .unwrap();
+        service
+            .admit_provider_resume(
+                &parent,
+                "fixture:answer".into(),
+                Some(request_id.into()),
+                None,
+                None,
+            )
+            .await
+    };
+    let children = |id: &AgentId| -> i64 {
+        agent_run_store::fixture::open(&home)
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agents WHERE parent_agent_id=?",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let clean = resume(&ids[1], "clean-2").await.unwrap();
+    assert_eq!(clean["created"], true, "{clean}");
+    let refused = resume(&ids[0], "held-2").await.unwrap_err().to_string();
+    assert!(
+        refused.contains("continuation_unavailable") && refused.contains("Agent Bridge"),
+        "{refused}"
+    );
+    assert_eq!(children(&ids[0]), 0, "nothing was admitted");
+
+    let retired = retiring_bridge(&socket);
+    let child = resume(&ids[0], "held-2").await.unwrap();
+    assert_eq!(child["created"], true, "{child}");
+    assert_eq!(*retired.lock().unwrap(), [scope]);
+    let child_id: AgentId = serde_json::from_value(child["agent_id"].clone()).unwrap();
+    run_to_end(&home, &child_id).await;
+    let row = agent_run_store::fixture::open(&home)
+        .unwrap()
+        .get(&child_id)
+        .unwrap();
+    assert_eq!(row.status, Status::Succeeded, "{:?}", row.failure_text);
 }

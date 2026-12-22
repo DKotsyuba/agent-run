@@ -318,6 +318,33 @@ fn one_event_starts_one_write() {
     assert!(notices(&store, &id).is_empty());
 }
 
+/// The notice about an unknown steer promises that it is not sent again only
+/// once Bridge confirmed that it closed the execution's scope.
+#[test]
+fn unknown_notice_promises_no_more_than_the_closed_scope() {
+    for closed in [false, true] {
+        let home = common::Home::new();
+        let (mut store, id) = launched(&home, Some("bridge"));
+        run(&mut store, &id, ATTEMPT);
+        let command = handed(&mut store, &id, "go on");
+        begin(&mut store, &id, command);
+        if closed {
+            store
+                .event(&id, worker_input::SCOPE_RETIRED_EVENT, &json!({}))
+                .unwrap();
+        }
+        let result = json!({"accepted":null,"reason":"write_interrupted"});
+        store.complete_command(&id, command, &result).unwrap();
+        let notice = notices(&store, &id).remove(0);
+        assert_eq!(
+            notice.contains("It will not be sent again."),
+            closed,
+            "{notice}"
+        );
+        assert_eq!(notice.contains("it may still arrive"), !closed, "{notice}");
+    }
+}
+
 /// A write the harness did not take keeps the command open, because Bridge can
 /// still deliver it: nothing is reported as undelivered, the command never returns
 /// to the direct queue, and Bridge's next attempt may write.

@@ -13,19 +13,23 @@ use agent_run_config::{
     config::{BridgeDelivery, WorkerInput},
     provider_config::ProviderConfig,
 };
-use agent_run_domain::domain::{AgentId, now};
+use agent_run_domain::{
+    bridge::BridgeOwner,
+    domain::{AgentId, now},
+};
 use agent_run_store::{
     ops::UpdateInput,
     worker_input::{
         BridgeEnd, HandedInput, InputChange, InputDelivery, InputKind, InputTarget, InputWait,
-        OpenInput, OpenWrite, ROUTE_EVENT, Route, bridge_route_live, open_inputs, route, subject,
-        unsettled_before,
+        OpenInput, OpenWrite, ROUTE_EVENT, Route, SCOPE_RETIRED_EVENT, bridge_route_live,
+        bridge_setting, open_inputs, route, scope, subject, unretired_scopes,
     },
 };
 use bridge_sdk::{
     ClientError,
     bridge_protocol::{AttemptState, CustodyState, DeliveryState, EventStatus},
 };
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -33,25 +37,37 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Reads the input setting for a launch from the current configuration.
+/// Reads the input setting for a launch of `execution` from the current
+/// configuration.
 ///
 /// A system route, whose configuration is not in `home`, and an unreadable
-/// current configuration use the snapshot `frozen` at admission. A worker whose
-/// frozen settings let Run add the memory brief stays on the direct route: Run
+/// current configuration use the setting recorded at admission. A worker whose
+/// `frozen` settings let Run add the memory brief stays on the direct route: Run
 /// adds the brief after a compaction to the next instruction it writes itself.
-pub(crate) fn setting(home: &Path, frozen: &ProviderConfig, system_route: bool) -> WorkerInput {
+///
+/// # Errors
+/// The recorded setting cannot be read.
+pub(crate) fn setting(
+    conn: &Connection,
+    execution: &AgentId,
+    home: &Path,
+    frozen: &ProviderConfig,
+    system_route: bool,
+) -> Result<WorkerInput> {
     if frozen.memory_brief.run_delivers() {
-        return WorkerInput::Direct;
+        return Ok(WorkerInput::Direct);
     }
     let current = (!system_route)
         .then(|| ProviderConfig::load(home).ok())
         .flatten();
-    let config = current.as_ref().map_or(frozen, |(config, _)| config);
-    config
-        .delivery
-        .bridge
-        .as_ref()
-        .map_or(WorkerInput::Direct, |bridge| bridge.worker_input)
+    Ok(match current {
+        Some((config, _)) => config
+            .delivery
+            .bridge
+            .map_or(WorkerInput::Direct, |bridge| bridge.worker_input),
+        None if bridge_setting(conn, execution)? => WorkerInput::Bridge,
+        None => WorkerInput::Direct,
+    })
 }
 
 /// Fixes how instructions reach an execution and prepares its launch environment.
@@ -144,7 +160,10 @@ pub struct InputBroker {
     ending: HashMap<i64, Instant>,
     /// Unreadable instructions that were reported once.
     reported: HashSet<i64>,
-    /// The last pass found no Bridge launch running and nothing open.
+    /// Last request to close the scopes of an ended execution.
+    retiring: HashMap<AgentId, Instant>,
+    /// The last pass found no Bridge launch running, nothing open and no scope
+    /// left to close.
     quiet: bool,
 }
 
@@ -166,30 +185,45 @@ impl InputBroker {
     /// further Bridge calls. An unreadable instruction is reported once and
     /// skipped. Store errors end the pass.
     ///
-    /// Without a running Bridge launch or an open instruction the pass only checks
-    /// for a new launch.
+    /// The pass first asks Bridge to close the delivery scopes of ended
+    /// executions, every few seconds until it confirms; these do not count as
+    /// changes.
+    ///
+    /// Without a running Bridge launch, an open instruction or such a scope the
+    /// pass only checks for a new launch.
     pub async fn tick(&mut self, service: &Service) -> Result<usize> {
         let quiet = self.quiet;
-        let (live, rows) = service
+        let (live, rows, mut scopes) = service
             .read(move |store| {
                 let live = bridge_route_live(store.conn())?;
-                let rows = if live || !quiet {
-                    open_inputs(store.conn())?
-                } else {
-                    Vec::new()
-                };
-                Ok((live, rows))
+                if !live && quiet {
+                    return Ok((live, Vec::new(), Vec::new()));
+                }
+                let rows = open_inputs(store.conn())?;
+                Ok((live, rows, unretired_scopes(store.conn(), None)?))
             })
             .await?;
         // One more pass follows the end of the last launch.
-        self.quiet = !live && rows.is_empty();
+        self.quiet = !live && rows.is_empty() && scopes.is_empty();
+        self.retiring
+            .retain(|execution, _| scopes.iter().any(|(open, _)| open == execution));
+        scopes.retain(|(execution, _)| {
+            self.retiring
+                .get(execution)
+                .is_none_or(|at| at.elapsed() >= STATUS_INTERVAL)
+        });
         self.checked
             .retain(|command, _| rows.iter().any(|(open, _)| open == command));
         self.ending
             .retain(|command, _| self.checked.contains_key(command));
-        if rows.is_empty() {
+        if rows.is_empty() && scopes.is_empty() {
             return Ok(0);
         }
+        let mut pass = Pass::new(service);
+        for (execution, _) in &scopes {
+            self.retiring.insert(execution.clone(), Instant::now());
+        }
+        retire_scopes(&mut pass, &scopes).await?;
         let mut open = Vec::new();
         for (command, row) in rows {
             match row {
@@ -197,7 +231,6 @@ impl InputBroker {
                 Err(error) => self.report(command, &error),
             }
         }
-        let mut pass = Pass::new(service);
         let mut busy: HashSet<(AgentId, InputKind)> = HashSet::new();
         let mut changed = 0;
         for mut input in open {
@@ -352,35 +385,66 @@ impl InputBroker {
     }
 }
 
-/// Longest delay of a launch by [`retire_before`].
+/// Longest delay of a continuation by [`retire_before`].
 const RETIRE_BUDGET: Duration = Duration::from_secs(5);
 
-/// Keeps instructions of the executions that `execution` continues out of it.
+/// Refusal of a continuation by [`retire_before`]. It keeps to the characters a
+/// service restart records as its reason.
+pub(crate) const SCOPE_OPEN_REFUSAL: &str = "continuation_unavailable: Agent Bridge has not confirmed that it dropped instructions of an earlier execution. Start the Agent Bridge that held them and retry resume.";
+
+/// Refuses to continue `parent` while Bridge may still hand over instructions of
+/// it or of an execution it continues.
 ///
-/// Call before its supervisor starts. Bridge addresses the native session, which
-/// the continuation shares, and a hook would deliver an old instruction there. The
-/// scopes stay open when Bridge does not answer in time; the launch goes on, and
-/// the next pass over the still open instructions retires them.
+/// Call before the continuation is admitted. Bridge addresses the native
+/// session, which the continuation shares, and a hook would deliver an old
+/// instruction there, whatever route the continuation takes. Scopes not yet
+/// confirmed closed are closed now, within a few seconds. A lineage without them
+/// does not depend on Bridge.
 ///
 /// # Errors
-/// Only a store that cannot be read.
-pub(crate) async fn retire_before(service: &Service, execution: &AgentId) -> Result<()> {
-    let id = execution.clone();
-    let earlier = service
-        .read(move |store| unsettled_before(store.conn(), &id))
+/// `Unsupported` with [`SCOPE_OPEN_REFUSAL`] when Bridge does not confirm, which
+/// a later attempt can pass; a store failure otherwise.
+pub(crate) async fn retire_before(service: &Service, parent: &AgentId) -> Result<()> {
+    let id = parent.clone();
+    let scopes = service
+        .read(move |store| unretired_scopes(store.conn(), Some(&id)))
         .await?;
-    if earlier.is_empty() {
+    if scopes.is_empty() {
         return Ok(());
     }
     let mut pass = Pass::new(service);
-    let retire = async {
-        for (input, target) in &earlier {
-            // An instruction that names no valid event was never published.
-            let _ = pass.status(input, target, true).await;
+    match tokio::time::timeout(RETIRE_BUDGET, retire_scopes(&mut pass, &scopes)).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Ok(Ok(false)) | Err(_) => Err(crate::Error::Unsupported(SCOPE_OPEN_REFUSAL.into())),
+    }
+}
+
+/// Asks Bridge to close each listed scope and records the executions for which it
+/// confirmed every one. Returns whether it confirmed all of them.
+///
+/// `scopes` must list the entries of one execution next to each other.
+async fn retire_scopes(pass: &mut Pass<'_>, scopes: &[(AgentId, BridgeOwner)]) -> Result<bool> {
+    let mut all = true;
+    for of_one in scopes.chunk_by(|a, b| a.0 == b.0) {
+        let execution = &of_one[0].0;
+        let mut closed = true;
+        for (_, owner) in of_one {
+            let (owner, key) = (owner.clone(), scope(execution));
+            closed &= pass
+                .call(move |config| bridge::retire_scope(config, &owner, &key))
+                .await?
+                .is_some();
         }
-    };
-    let _ = tokio::time::timeout(RETIRE_BUDGET, retire).await;
-    Ok(())
+        if closed {
+            pass.service
+                .lane("delivery")?
+                .event(execution, SCOPE_RETIRED_EVENT, json!({}))
+                .await?;
+        }
+        all &= closed;
+    }
+    Ok(all)
 }
 
 /// Refuses a planned restart that running workers could not be told about.

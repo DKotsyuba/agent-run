@@ -523,9 +523,14 @@ impl Driver {
         );
     }
 
-    /// Publishes the frozen event of `command` again, as a broker that lost the
-    /// reply does, and returns whether Bridge already had it.
-    fn publish_again(&self, command: i64) {
+    /// Publishes the frozen event of `command` as the broker does: again under
+    /// its own id, as after a lost reply, or as a new event named `renamed` in
+    /// the same scope, as a pass working on an old snapshot would.
+    fn publish(
+        &self,
+        command: i64,
+        renamed: Option<&str>,
+    ) -> std::result::Result<(), bridge_sdk::ClientError> {
         let payload: String = self
             .store()
             .conn
@@ -535,11 +540,14 @@ impl Driver {
                 |row| row.get(0),
             )
             .unwrap();
-        let input: HandedInput = serde_json::from_str(&payload).unwrap();
+        let mut input: HandedInput = serde_json::from_str(&payload).unwrap();
+        if let Some(event_id) = renamed {
+            input.event_id = event_id.into();
+        }
         let target = input.delivery.target.clone().expect("published");
         let intent = bridge::input_intent(&input, &target).unwrap();
         let (config, _) = ProviderConfig::load(&self.home).unwrap();
-        bridge::publish(&config.delivery.bridge.unwrap(), &intent, false).unwrap();
+        bridge::publish(&config.delivery.bridge.unwrap(), &intent, false).map(drop)
     }
 }
 
@@ -598,7 +606,7 @@ async fn live_worker(daemon: &Daemon, host: Host) {
                 driver.delivered(boundary, "MARK-boundary").await;
             }
 
-            driver.publish_again(during);
+            driver.publish(during, None).unwrap();
             tokio::time::sleep(QUIET).await;
             assert_eq!(
                 driver.taken("MARK-during").len(),
@@ -697,6 +705,24 @@ async fn dead_supervisor(daemon: &Daemon, host: Host) {
     broker.tick(&service).await.unwrap();
     assert_eq!(driver.taken("MARK-death").len(), 1, "{}", driver.evidence());
     assert_eq!(driver.receipt(command)["result"], result);
+    // The broker closed the ended execution's scope, so nothing new enters it.
+    let closed: bool = driver
+        .store()
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE agent_id=? AND kind=?)",
+            [worker.id.as_str(), worker_input::SCOPE_RETIRED_EVENT],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(closed, "{}", driver.evidence());
+    let refused = driver
+        .publish(command, Some("agent-run.input:late"))
+        .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("delivery_scope_closed"),
+        "{refused:?}"
+    );
     worker.stop().await;
 }
 

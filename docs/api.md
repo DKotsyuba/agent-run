@@ -112,7 +112,10 @@ Workers launched with `delivery.bridge.worker_input = "bridge"` get the restart
 marker through Agent Bridge. If such a worker runs and Bridge does not answer,
 the command refuses to begin. Start Bridge first, or add `--force` to restart
 anyway: those workers are then interrupted after the intervals above without
-having been told, and resume afterwards.
+having been told, and resume afterwards. A worker whose earlier instructions
+Bridge still has to drop is resumed only once Bridge answers; the restart retries
+within its resume window and otherwise reports the refusal, and a later `resume`
+can continue it.
 
 The existing Bridge delivery policy handles restart notices. Before stopping
 workers, the broker allows up to 10 seconds for queued warnings to be attempted;
@@ -764,8 +767,10 @@ and text return the first command's current receipt, also after the worker ended
 or was resumed, and the same id with other text returns `RequestConflict`. This
 is also how a caller reads the outcome. Without `request_id` every call adds an
 instruction. On the `bridge` route text is limited to 64 KiB without control
-characters other than newline, carriage return and tab; other text is refused
-before it is stored.
+characters other than newline, carriage return and tab. Once the launch has
+fixed that route, other text is refused before it is stored; text queued earlier
+is stored, and its command ends with `accepted:false`, `refused` and the cause
+in `detail` when the supervisor takes it.
 
 Durable steering outcomes are truthful about evidence. The command's recorded
 result distinguishes a correlated native reply (`accepted:true` — the
@@ -780,7 +785,10 @@ delivered (`expired`, `finish_accepted`, `cancelled`, `agent_terminal`,
 `refused`) and two unknown outcomes: `write_interrupted`, when the supervisor
 died during the write, and `bridge_outcome_unknown`. `write_interrupted` is also
 shown for a direct instruction whose supervisor died without a result. An
-unknown instruction is never sent again. Interleaved engine notifications are never dropped to make room for
+unknown instruction is never sent again. On the `bridge` route Agent Bridge may
+still hand the original over until it confirms that it closed the ended
+execution's delivery scope; until then the execution is not continued, and
+`resume` refuses with `continuation_unavailable`. Interleaved engine notifications are never dropped to make room for
 a control exchange: retention is fixed and bounded, a full backlog stops the
 exchange before reading, and a late correlated reply is recorded as
 metadata only.

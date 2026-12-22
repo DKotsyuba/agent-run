@@ -329,9 +329,9 @@ impl BridgeDelivery {
     /// Validate explicit absolute deployment paths and address components without I/O.
     /// Empty, control-bearing or oversized components and missing namespaces refuse;
     /// an optional observer token must name a separate absolute credential file.
-    /// `worker_input = "bridge"` needs that token to find worker sessions and is
-    /// refused in any case until the harness loops write through Bridge.
-    /// this neither reads a credential nor grants recipient/native capabilities.
+    /// `worker_input = "bridge"` needs that token to find worker sessions.
+    /// Validation neither reads a credential nor grants recipient or native
+    /// capabilities.
     pub fn validate(&self) -> Result<()> {
         if [
             &self.registration_socket,
