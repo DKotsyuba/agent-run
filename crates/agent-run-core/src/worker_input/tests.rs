@@ -60,6 +60,8 @@ struct BridgeState {
     retired: Vec<String>,
     /// Bridge knows the worker's session.
     registered: bool,
+    /// The grant names only the steer kind.
+    steer_only: bool,
     /// Next step that gets no answer.
     stop: Option<Stop>,
 }
@@ -152,9 +154,13 @@ fn answer(state: &mut BridgeState, request: &Request) -> std::result::Result<Res
         }
         Operation::Capabilities(_) => {
             stop(state, Stop::Capabilities)?;
-            OperationResult::Capabilities(capabilities())
+            let mut capabilities = capabilities();
+            if state.steer_only {
+                capabilities.grant.allowed_kinds = vec![InputKind::Steer.event_kind().into()];
+            }
+            OperationResult::Capabilities(capabilities)
         }
-        Operation::PublishUrgent(params) => {
+        Operation::Publish(params) | Operation::PublishUrgent(params) => {
             stop(state, Stop::PublishReceived)?;
             let known = state
                 .events
@@ -178,7 +184,12 @@ fn answer(state: &mut BridgeState, request: &Request) -> std::result::Result<Res
                 }
             };
             stop(state, Stop::PublishStored)?;
-            OperationResult::PublishUrgent(PublishResult { receipt, replayed })
+            let result = PublishResult { receipt, replayed };
+            if params.urgent {
+                OperationResult::PublishUrgent(result)
+            } else {
+                OperationResult::Publish(result)
+            }
         }
         Operation::RetireDeliveryScope(params) => {
             state.retired.push(params.scope_key.clone());
@@ -250,7 +261,7 @@ fn capabilities() -> Capabilities {
         grant: ProducerConstraints {
             allowed_modes: vec![Mode::Message, Mode::Inject],
             allowed_policies: vec![PolicyKind::KeepAll],
-            allowed_kinds: vec!["agent-run.steer".into()],
+            allowed_kinds: InputKind::ALL.map(|kind| kind.event_kind().into()).into(),
             reply_policies: vec![ReplyPolicy::SelfActor],
             native_scopes: vec![],
             direct_address: true,
@@ -1116,6 +1127,18 @@ fn frozen_run_brief_keeps_the_direct_route() {
     assert_eq!(chosen(&frozen), WorkerInput::Bridge);
 }
 
+/// Marks the open restart as complete.
+fn finish_restart(fixture: &Fixture) {
+    fixture
+        .store()
+        .conn
+        .execute(
+            "UPDATE service_restarts SET phase='complete',finished_at=2 WHERE finished_at IS NULL",
+            [],
+        )
+        .unwrap();
+}
+
 /// A planned restart that a running worker cannot be told about is refused. One
 /// that already began, and one with no such worker, goes on.
 #[test]
@@ -1139,19 +1162,11 @@ fn restart_without_bridge_is_refused() {
     let first = begin("one", false).unwrap();
     fs::remove_file(&bridge.socket).unwrap();
     assert_eq!(begin("one", false).unwrap(), first);
-    fixture
-        .store()
-        .conn
-        .execute("UPDATE service_restarts SET finished_at=2", [])
-        .unwrap();
+    finish_restart(&fixture);
     assert!(begin("two", false).is_err());
     let forced = begin("two", true).unwrap();
     assert_ne!(forced, first);
-    fixture
-        .store()
-        .conn
-        .execute("UPDATE service_restarts SET finished_at=2", [])
-        .unwrap();
+    finish_restart(&fixture);
     end_execution(&fixture);
     begin("three", false).unwrap();
 }
@@ -1222,7 +1237,8 @@ fn doctor_checks_only_a_selected_bridge_route() {
         ]
     );
 
-    let _bridge = Bridge::start(home);
+    let bridge = Bridge::start(home);
+    bridge.with(|state| state.steer_only = true);
     let (code, detail) = codes(&config).remove(0);
     assert_eq!(code, "worker_input_bridge_unsupported");
     for gap in ["instruction kind", "look up worker sessions"] {
@@ -1233,7 +1249,11 @@ fn doctor_checks_only_a_selected_bridge_route() {
     // Until the harness loops write through Bridge, no service loads the setting.
     let path = home.join("config.toml");
     let text = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("{text}worker_input='bridge'\n")).unwrap();
+    fs::write(
+        &path,
+        format!("{text}worker_input='bridge'\n[memory_brief]\nenabled=false\n"),
+    )
+    .unwrap();
     let error = ProviderConfig::load(home).unwrap_err().to_string();
     assert!(error.contains("not available in this release"), "{error}");
 }
