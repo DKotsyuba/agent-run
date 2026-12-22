@@ -25,8 +25,9 @@ content-free `memory_brief_v1` event. Legacy path; for Bridge delivery see
 `docs/memory-brief.md`.
 
 `[delivery.bridge] worker_input = "bridge"` hands `steer` to Agent Bridge
-(default `"direct"`). See `docs/architecture.md` first; remove the key before a
-rollback.
+(default `"direct"`). See `docs/architecture.md`; remove the key before a
+rollback. Change Bridge socket/token-file paths only when no instruction is
+held, else they wait until the paths return.
 
 ```toml
 schema_version = 2
