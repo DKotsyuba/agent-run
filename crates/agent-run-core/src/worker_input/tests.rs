@@ -673,6 +673,72 @@ fn instruction_waits_for_bridge_and_session() {
     assert!(receipt_of(&fixture, command).get("result").is_none());
 }
 
+/// Bridge that never answers for an ended worker leaves the instruction as
+/// unknown after the budget. Its scope is retired once Bridge is back.
+#[test]
+fn ended_worker_without_bridge_is_closed_as_unknown() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let bridge = Bridge::start(home);
+    let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+    pass(&fixture);
+    fs::remove_file(&bridge.socket).unwrap();
+    end_execution(&fixture);
+    let mut broker = InputBroker::default();
+    let late = Instant::now().checked_sub(END_BUDGET).unwrap();
+    broker.checked.insert(command, late);
+    broker.ending.insert(command, late);
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        assert_eq!(broker.tick(&service).await.unwrap(), 1);
+        assert_eq!(
+            receipt_of(&fixture, command)["result"],
+            json!({"accepted":null,"reason":"bridge_outcome_unknown"})
+        );
+        let bridge = Bridge::start(home);
+        assert_eq!(broker.tick(&service).await.unwrap(), 0);
+        assert_eq!(
+            bridge.with(|state| state.retired.clone()),
+            [worker_input::scope(&fixture.id)]
+        );
+        assert!(broker.unretired.is_empty());
+    });
+}
+
+/// Until Bridge has the event, a changed credential or session gets a new target.
+/// A publication that arrived without its reply keeps the first one.
+#[test]
+fn unpublished_instruction_is_addressed_again() {
+    for arrived in [false, true] {
+        let fixture = worker();
+        let bridge = Bridge::start(fixture.temp.path());
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        pass(&fixture);
+        if !arrived {
+            bridge.with(|state| state.events.clear());
+        }
+        let store = fixture.store();
+        store
+            .conn
+            .execute(
+                "UPDATE commands SET payload_json=json_set(json_remove(payload_json,\
+                 '$.bridge.delivery.accepted'),'$.bridge.delivery.target.owner.credential_sha256','old')",
+                [],
+            )
+            .unwrap();
+        pass(&fixture);
+        assert_eq!(bridge.with(|state| state.events.len()), 1);
+        assert_eq!(receipt_of(&fixture, command)["state"], "claimed");
+        let input = worker_input::open_inputs(&store.conn)
+            .unwrap()
+            .remove(0)
+            .input;
+        let target = input.unwrap().delivery.target.unwrap();
+        assert_eq!(target.owner.credential_sha256 == "old", arrived);
+    }
+}
+
 /// A later steer is published only after the earlier one is over.
 #[test]
 fn steers_keep_their_order() {

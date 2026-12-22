@@ -124,6 +124,10 @@ pub(crate) async fn hand_over(
 /// Time between two Bridge status reads of one instruction.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Time for which the broker asks Bridge about an instruction of an ended
+/// execution before it ends the instruction as unknown.
+const END_BUDGET: Duration = Duration::from_secs(600);
+
 /// Repeated broker pass over the open instructions of Bridge launches.
 ///
 /// Every durable fact is in the store, so a new value continues after a restart.
@@ -131,6 +135,11 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 pub struct InputBroker {
     /// Last status read or publication per open command.
     checked: HashMap<i64, Instant>,
+    /// First pass that got no end from Bridge, per command of an ended execution.
+    ending: HashMap<i64, Instant>,
+    /// Instructions ended as unknown whose scope Bridge has not retired yet.
+    /// Retiring it keeps them out of a later execution of the same session.
+    unretired: Vec<(HandedInput, InputTarget)>,
 }
 
 /// What one pass did with one instruction.
@@ -151,7 +160,9 @@ impl InputBroker {
         let open = service.read(|store| open_inputs(store.conn())).await?;
         self.checked
             .retain(|command, _| open.iter().any(|input| input.command == *command));
-        if open.is_empty() {
+        self.ending
+            .retain(|command, _| self.checked.contains_key(command));
+        if open.is_empty() && self.unretired.is_empty() {
             return Ok(0);
         }
         let config = service
@@ -163,6 +174,12 @@ impl InputBroker {
             config,
             bridge_down: false,
         };
+        while let Some((input, target)) = self.unretired.last() {
+            if pass.status(input, target, true).await?.is_none() {
+                break;
+            }
+            self.unretired.pop();
+        }
         let mut busy: HashSet<AgentId> = HashSet::new();
         let mut changed = 0;
         for mut input in open {
@@ -247,6 +264,23 @@ impl InputBroker {
             });
         };
         if !input.delivery.accepted && !open.terminal && !expired {
+            // Until custody the session or the credential may still change.
+            let current = match pass.target(&open.execution).await? {
+                Ok(current) => current,
+                Err(waiting) => return Ok(wait(input, waiting)),
+            };
+            if current != *target {
+                // An earlier publication may have arrived without its reply.
+                let Some(status) = pass.status(input, target, false).await? else {
+                    return Ok(wait(input, InputWait::BridgeUnavailable));
+                };
+                let accepted = status.is_some();
+                return Ok(Step::Change(InputChange::Delivery(InputDelivery {
+                    target: Some(if accepted { target.clone() } else { current }),
+                    accepted,
+                    waiting: None,
+                })));
+            }
             if !pass.publish(input, target).await? {
                 return Ok(wait(input, InputWait::BridgeUnavailable));
             }
@@ -265,13 +299,22 @@ impl InputBroker {
             return Ok(Step::Unchanged);
         }
         self.checked.insert(open.command, Instant::now());
-        let Some(status) = pass.status(input, target, open.terminal).await? else {
+        let status = pass.status(input, target, open.terminal).await?;
+        let answered = status.is_some();
+        if let Some(end) = status.and_then(|event| bridge_end(event.as_ref(), input, open.terminal))
+        {
+            return settle(end);
+        }
+        let ending = open
+            .terminal
+            .then(|| *self.ending.entry(open.command).or_insert_with(Instant::now));
+        if ending.is_none_or(|since| since.elapsed() < END_BUDGET) {
             return Ok(Step::Unchanged);
-        };
-        Ok(match bridge_end(status.as_ref(), input, open.terminal) {
-            Some(end) => Step::Change(InputChange::Settle(end)),
-            None => Step::Unchanged,
-        })
+        }
+        if !answered {
+            self.unretired.push((input.clone(), target.clone()));
+        }
+        settle(BridgeEnd::Unknown)
     }
 }
 

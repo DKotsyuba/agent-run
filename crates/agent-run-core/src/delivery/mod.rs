@@ -22,6 +22,9 @@ const DEFAULT_MAX_BATCH: usize = 1000;
 /// Version of the frozen completion-notice payload.
 pub const NOTICE_VERSION: u32 = 1;
 
+/// Most steers one completion notice names.
+const NOTICE_STEERS: usize = 5;
+
 /// A terminal lifecycle notification containing only trusted identifiers and selectors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notice {
@@ -325,13 +328,18 @@ impl Notice {
 
     /// Renders lifecycle text with the stable agent ID and optional display metadata.
     pub fn render(&self) -> Result<String> {
-        self.render_with_result(None)
+        self.render_with_result(None, &[])
     }
 
     /// Include a bounded excerpt only from an already verified answer artifact.
     /// A verified structured result adds one compact worker-result line after
-    /// the status, and its excerpt is the result's summary.
-    fn render_with_result(&self, answer: Option<&VerifiedAnswer>) -> Result<String> {
+    /// the status, and its excerpt is the result's summary. `steers` are the
+    /// orchestrator's instructions that may not have reached the worker.
+    fn render_with_result(
+        &self,
+        answer: Option<&VerifiedAnswer>,
+        steers: &[(i64, Option<String>)],
+    ) -> Result<String> {
         self.validate()?;
         let mut failure = guidance(self.status, self.failure_kind.as_deref())?
             .map(|(kind, reason, advice)| match &self.provider_failure {
@@ -369,8 +377,30 @@ impl Notice {
             .and_then(agent_run_domain::worker::FinishRequest::notice_line)
             .map(|line| format!("\n- Worker result: {line}"))
             .unwrap_or_default();
+        let steers = if steers.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<_> = steers
+                .iter()
+                .take(NOTICE_STEERS)
+                .map(|(command, reason)| {
+                    let reason = reason.as_deref().unwrap_or("outcome not known yet");
+                    format!("#{command} ({reason})")
+                })
+                .collect();
+            let more = steers.len() - shown.len();
+            let more = if more == 0 {
+                String::new()
+            } else {
+                format!(" and {more} more")
+            };
+            format!(
+                "\n- Steers without confirmed delivery: {}{more}",
+                shown.join(", ")
+            )
+        };
         let mut text = format!(
-            "agent-run/completion\n\n{agent}\n- Status: {}{worker_result}{}\n- Runtime/model: {}/{}:{}",
+            "agent-run/completion\n\n{agent}\n- Status: {}{worker_result}{}{steers}\n- Runtime/model: {}/{}:{}",
             self.status.as_str(),
             failure,
             escaped(self.runtime.as_deref(), "unknown"),
@@ -666,6 +696,21 @@ async fn verified_notice_answer(home: &Path, notice: &Notice) -> Option<Verified
     .flatten()
 }
 
+/// Reads the steers of a finished execution whose delivery is not confirmed. A
+/// failed read only leaves the line out of the notice.
+async fn notice_steers(home: &Path, notice: &Notice) -> Vec<(i64, Option<String>)> {
+    let home = home.to_owned();
+    let id = notice.run_id.as_ref().unwrap_or(&notice.agent_id).clone();
+    tokio::task::spawn_blocking(move || {
+        let store = Store::open(&home).ok()?;
+        agent_run_store::worker_input::unconfirmed_steers(&store.conn, &id).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
 /// Claims and attempts one completion delivery, using an ephemeral lease owner identity.
 async fn dispatch_one(home: &Path) -> Result<Option<(String, bool)>> {
     let owner = format!(
@@ -680,11 +725,14 @@ async fn dispatch_one(home: &Path) -> Result<Option<(String, bool)>> {
     let intent = if let Some(intent) = &claim.bridge_intent {
         Ok(intent.clone())
     } else if let Some(config) = &claim.policy.bridge {
-        let answer = match &claim.payload {
-            Payload::Completion(notice) => verified_notice_answer(home, notice).await,
-            _ => None,
+        let (answer, steers) = match &claim.payload {
+            Payload::Completion(notice) => (
+                verified_notice_answer(home, notice).await,
+                notice_steers(home, notice).await,
+            ),
+            _ => (None, Vec::new()),
         };
-        bridge::intent(&claim, config, answer.as_ref())
+        bridge::intent(&claim, config, answer.as_ref(), &steers)
     } else {
         Err(invalid("Bridge owner remains unconfigured"))
     };
@@ -1044,7 +1092,7 @@ mod tests {
         let answer = super::verified_notice_answer(home.path(), &notice)
             .await
             .unwrap();
-        let rendered = notice.render_with_result(Some(&answer)).unwrap();
+        let rendered = notice.render_with_result(Some(&answer), &[]).unwrap();
         let excerpt = rendered
             .lines()
             .find_map(|line| line.strip_prefix("- Untrusted worker output (excerpt): "))
@@ -1140,10 +1188,13 @@ mod tests {
         );
         notice.failure_kind = Some("worker_partial".into());
         let rendered = notice
-            .render_with_result(Some(&super::VerifiedAnswer {
-                text: text.clone(),
-                structured,
-            }))
+            .render_with_result(
+                Some(&super::VerifiedAnswer {
+                    text: text.clone(),
+                    structured,
+                }),
+                &[],
+            )
             .unwrap();
         assert!(
             rendered.contains(
@@ -1155,12 +1206,18 @@ mod tests {
             "- Untrusted worker output (excerpt): \"Parser fixed; docs remain.\"\n- full: answer"
         ));
         let plain = notice
-            .render_with_result(Some(&super::VerifiedAnswer {
-                text: text.clone(),
-                structured: None,
-            }))
+            .render_with_result(
+                Some(&super::VerifiedAnswer {
+                    text: text.clone(),
+                    structured: None,
+                }),
+                &[(7, Some("finish_accepted".into())), (9, None)],
+            )
             .unwrap();
-        assert!(!plain.contains("Worker result"));
+        assert!(!plain.contains("Worker result") && !rendered.contains("Steers"));
+        assert!(plain.contains(
+            "\n- Steers without confirmed delivery: #7 (finish_accepted), #9 (outcome not known yet)\n"
+        ));
         std::fs::write(root.join("answer.json"), "{}").unwrap();
         assert!(matches!(
             crate::worker_finish::structured_answer(root, &text),

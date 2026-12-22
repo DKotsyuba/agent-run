@@ -23,9 +23,13 @@ pub(super) fn intent(
     claim: &Claim,
     config: &BridgeDelivery,
     answer: Option<&VerifiedAnswer>,
+    steers: &[(i64, Option<String>)],
 ) -> Result<BridgeIntent> {
     let (kind, message) = match &claim.payload {
-        NoticePayload::Completion(n) => ("agent-run.completion", n.render_with_result(answer)?),
+        NoticePayload::Completion(n) => (
+            "agent-run.completion",
+            n.render_with_result(answer, steers)?,
+        ),
         NoticePayload::Worker(n) => ("agent-run.worker-report", n.render()?),
         NoticePayload::Restart(text) => ("agent-run.maintenance", text.clone()),
     };
@@ -650,7 +654,7 @@ mod tests {
             };
             let now_ms = || (agent_run_domain::domain::now() * 1_000.) as u64;
             let before = now_ms();
-            let frozen = intent(&claim, &config, None).unwrap();
+            let frozen = intent(&claim, &config, None, &[]).unwrap();
             let original = params(&frozen).unwrap();
             assert_eq!(original.ttl_ms, None);
             assert!(
@@ -670,7 +674,7 @@ mod tests {
             }
 
             claim.policy = toml::from_str("notice_ttl_seconds = 0").unwrap();
-            let disabled = intent(&claim, &config, None).unwrap();
+            let disabled = intent(&claim, &config, None, &[]).unwrap();
             assert_eq!(params(&disabled).unwrap().expires_at_ms, None);
             let historical = serde_json::to_value(&disabled).unwrap();
             assert!(historical.get("expires_at_ms").is_none());
@@ -698,24 +702,24 @@ mod tests {
                 "host%2Fpart/codex/store%25name/session%2Fpart"
             );
             claim.transport = "claude_uds".into();
-            let claude = intent(&claim, &config, None).unwrap();
+            let claude = intent(&claim, &config, None, &[]).unwrap();
             assert_eq!(
                 claude.address,
                 "host%2Fpart/claude-code/claude-main/session%2Fpart"
             );
             claim.owner_uid = Some(999);
             assert_eq!(
-                intent(&claim, &config, None).unwrap().address,
+                intent(&claim, &config, None, &[]).unwrap().address,
                 claude.address
             );
             claim.owner_uid = Some(1000);
             assert_eq!(
-                intent(&claim, &config, None).unwrap().address,
+                intent(&claim, &config, None, &[]).unwrap().address,
                 "host%2Fpart/claude-code/claude-pluto/session%2Fpart"
             );
             claim.transport = "codex_queue".into();
             assert_eq!(
-                intent(&claim, &config, None).unwrap().address,
+                intent(&claim, &config, None, &[]).unwrap().address,
                 "host%2Fpart/codex/codex-pluto/session%2Fpart"
             );
             assert_eq!(frozen.event_id, claude.event_id);

@@ -461,6 +461,19 @@ fn undelivered_steer_is_reported_once() {
         assert!(!last.contains("secret text"));
     }
     assert_eq!(notices(&store, &id).len(), 2);
+    let open = handed(&mut store, &id, "one more");
+    let taken = handed(&mut store, &id, "read");
+    store
+        .complete_command(&id, taken, &json!({"accepted":true}))
+        .unwrap();
+    assert_eq!(
+        worker_input::unconfirmed_steers(&store.conn, &id).unwrap(),
+        [
+            (open - 2, Some("expired".into())),
+            (open - 1, Some("native_uncertain".into())),
+            (open, None)
+        ]
+    );
 
     let home = common::Home::new();
     let (mut store, id) = launched(&home, Some("direct"));
@@ -504,8 +517,8 @@ fn end(store: &Store, id: &AgentId) {
     }
 }
 
-/// Publication progress shows in the receipt; the destination and custody, once
-/// recorded, are never replaced.
+/// Publication progress shows in the receipt. The destination can change until
+/// custody; from then on both are fixed.
 #[test]
 fn publication_progress_is_monotone() {
     let home = common::Home::new();
@@ -526,6 +539,8 @@ fn publication_progress_is_monotone() {
     let here = || Some(target("local/claude-code/worker/session"));
     assert!(update(None, false, Some(InputWait::WaitingForSession)).unwrap());
     assert!(matches!(update(None, true, None), Err(Error::Conflict)));
+    assert!(update(Some(target("local/claude-code/worker/old")), false, None).unwrap());
+    assert!(matches!(update(None, false, None), Err(Error::Conflict)));
     assert!(update(here(), false, None).unwrap());
     assert!(update(here(), true, None).unwrap());
     for (target, accepted) in [

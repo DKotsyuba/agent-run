@@ -291,7 +291,7 @@ pub struct HandedInput {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputDelivery {
-    /// Destination, set once before the first publication.
+    /// Destination, set before the first publication and fixed by custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<InputTarget>,
     /// Bridge confirmed custody. From here only Bridge delivers it.
@@ -646,6 +646,42 @@ pub(crate) fn completed(
     )
 }
 
+/// Lists the orchestrator's steers of an ended Bridge launch that are not known
+/// to have reached the worker, each with its recorded reason.
+///
+/// The reason is `None` while Bridge has not said how the steer ended. Other
+/// routes return nothing.
+pub fn unconfirmed_steers(
+    conn: &Connection,
+    execution: &AgentId,
+) -> Result<Vec<(i64, Option<String>)>> {
+    if route(conn, execution)? != Some(Route::Bridge) {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT id,payload_json,CASE state WHEN 'completed' THEN result_json END FROM commands \
+         WHERE agent_id=? AND kind='steer' ORDER BY id",
+    )?;
+    let rows = statement.query_map([execution.as_str()], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut steers = Vec::new();
+    for row in rows {
+        let (command, payload, result) = row?;
+        let result: Value = result.map_or(Ok(Value::Null), |text| serde_json::from_str(&text))?;
+        if result["accepted"] != true
+            && subject(&serde_json::from_str(&payload)?)?.0 == InputKind::Steer
+        {
+            steers.push((command, result["reason"].as_str().map(str::to_owned)));
+        }
+    }
+    Ok(steers)
+}
+
 /// Names why an execution can no longer receive an instruction.
 fn undelivered_reason(conn: &Connection, execution: &AgentId) -> Result<&'static str> {
     let (finished, cancelled, status): (bool, bool, String) = conn.query_row(
@@ -672,8 +708,9 @@ impl crate::Store<'_> {
     ///
     /// Returns false when nothing was changed because the instruction is over or
     /// a running carrier is writing it; its own result then decides. A write whose
-    /// carrier is gone ends as possibly delivered, whatever `change` says. A
-    /// recorded target or custody is never replaced: that is [`Error::Conflict`].
+    /// carrier is gone ends as possibly delivered, whatever `change` says. The
+    /// target may change only until Bridge confirmed custody; replacing it later,
+    /// removing it or withdrawing custody is [`Error::Conflict`].
     pub fn update_input(
         &mut self,
         execution: &AgentId,
@@ -691,9 +728,9 @@ impl crate::Store<'_> {
             InputChange::Delivery(delivery) => {
                 let mut input = open.input.ok_or(Error::Conflict)?;
                 let current = &input.delivery;
-                if (current.target.is_some() && current.target != delivery.target)
-                    || (current.accepted && !delivery.accepted)
-                    || (delivery.accepted && delivery.target.is_none())
+                if (current.accepted && !(delivery.accepted && current.target == delivery.target))
+                    || (delivery.target.is_none()
+                        && (current.target.is_some() || delivery.accepted))
                 {
                     return Err(Error::Conflict);
                 }
