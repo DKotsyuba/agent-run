@@ -369,16 +369,18 @@ impl Store<'_> {
 
 /// Completes one claimed command inside the caller's transaction.
 ///
-/// An instruction that Bridge holds stays open after `backlog_pressure_unsent`,
-/// because only Bridge sends it again.
+/// An instruction that Bridge holds stays open when the harness refused it or its
+/// channel was full: Bridge can still deliver it, so only Bridge ends it.
 pub(crate) fn complete_command_in(
     conn: &Connection,
     id: &AgentId,
     command_id: i64,
     result: &Value,
 ) -> Result<()> {
-    if result["reason"] == "backlog_pressure_unsent"
-        && crate::worker_input::reopen(conn, id, command_id)?
+    if matches!(
+        result["reason"].as_str(),
+        Some("backlog_pressure_unsent" | "native_rejected")
+    ) && crate::worker_input::reopen(conn, id, command_id)?
     {
         return Ok(());
     }

@@ -281,23 +281,28 @@ fn one_event_starts_one_write() {
     assert!(notices(&store, &id).is_empty());
 }
 
-/// A write that provably sent nothing keeps the command open for Bridge's next
-/// attempt and never returns it to the direct queue.
+/// A write the harness did not take keeps the command open, because Bridge can
+/// still deliver it: nothing is reported as undelivered, the command never returns
+/// to the direct queue, and Bridge's next attempt may write.
 #[test]
-fn unsent_write_stays_with_bridge() {
+fn write_not_taken_stays_with_bridge() {
     let home = common::Home::new();
     let (mut store, id) = launched(&home, Some("bridge"));
     run(&mut store, &id, ATTEMPT);
     let command = handed(&mut store, &id, "go on");
-    begin(&mut store, &id, command);
-    let unsent = json!({"accepted":false,"reason":"backlog_pressure_unsent"});
-    store.complete_command(&id, command, &unsent).unwrap();
-    assert!(store.claim_command(&id).unwrap().is_none());
-    assert!(notices(&store, &id).is_empty());
-    assert!(matches!(
-        begin(&mut store, &id, command),
-        WriteStart::Started { .. }
-    ));
+    for reason in ["backlog_pressure_unsent", "native_rejected"] {
+        assert!(matches!(
+            begin(&mut store, &id, command),
+            WriteStart::Started { .. }
+        ));
+        let result = json!({"accepted":false,"reason":reason});
+        store.complete_command(&id, command, &result).unwrap();
+        assert!(store.claim_command(&id).unwrap().is_none());
+        let receipt = worker_input::receipt(&store.conn, &id, command).unwrap();
+        assert!(receipt.get("result").is_none(), "{reason}: {receipt}");
+        assert!(notices(&store, &id).is_empty(), "{reason}");
+        assert_eq!(open_write(&store), [OpenWrite::None]);
+    }
 }
 
 /// Events of another execution, scope, attempt or command are refused before
@@ -408,7 +413,7 @@ fn undelivered_steer_is_reported_once() {
     run(&mut store, &id, ATTEMPT);
     for (result, part) in [
         (
-            json!({"accepted":false,"reason":"native_rejected"}),
+            json!({"accepted":false,"reason":"expired"}),
             "did not deliver",
         ),
         (

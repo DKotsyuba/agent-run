@@ -168,7 +168,8 @@ pub enum InputEnd<'a> {
         /// UUID of the written frame.
         native_id: &'a str,
     },
-    /// The harness refused the input.
+    /// The harness refused the input. Bridge keeps it and may deliver it later,
+    /// also through a hook, so the instruction stays open.
     Rejected,
     /// Nothing was sent because the native channel is full; Bridge may try again.
     Unsent,

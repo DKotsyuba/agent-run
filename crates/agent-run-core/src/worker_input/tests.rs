@@ -725,6 +725,37 @@ fn refusals_name_the_local_reason_and_live_writes_wait() {
     assert!(receipt_of(&fixture, command).get("result").is_none());
 }
 
+/// After the harness refused the write, Bridge can still deliver the event through
+/// a hook. The orchestrator hears nothing until Bridge's state is final.
+#[test]
+fn refused_write_waits_for_the_state_of_bridge() {
+    for (delivery, result) in [
+        (
+            DeliveryState::HookSubmitted,
+            json!({"accepted":true,"evidence":"hook_submitted"}),
+        ),
+        (
+            DeliveryState::Refused,
+            json!({"accepted":false,"reason":"refused"}),
+        ),
+    ] {
+        let fixture = worker();
+        let bridge = Bridge::start(fixture.temp.path());
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        pass(&fixture);
+        let mut store = fixture.store();
+        let (home, id) = (fixture.temp.path(), &fixture.id);
+        assert!(carry(&mut store, home, id, &fixture.attempt, command));
+        let rejected = json!({"accepted":false,"reason":"native_rejected"});
+        store.complete_command(id, command, &rejected).unwrap();
+        assert_eq!(pass(&fixture), 0);
+        assert!(receipt_of(&fixture, command).get("result").is_none());
+        bridge.deliver(delivery);
+        pass(&fixture);
+        assert_eq!(receipt_of(&fixture, command)["result"], result);
+    }
+}
+
 /// Every Bridge state maps to one honest end or stays open.
 #[test]
 fn bridge_states_map_to_honest_ends() {
