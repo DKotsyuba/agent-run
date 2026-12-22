@@ -296,7 +296,11 @@ moves an existing execution.
 findings name missing Bridge features and grants, harness environments without
 native owner settings and harnesses without a `bridge-hook`. It cannot see
 whether the installed Bridge release writes into a running turn, so confirm that
-release yourself. An older Run release refuses a configuration that contains the
+release yourself.
+The ignored test `bridge_delivers_instructions_into_a_real_harness`
+(`crates/agent-run/tests/bridge_input_live.rs`) checks this with a real harness,
+model and Bridge release in a disposable home; its module documentation lists the
+variables. An older Run release refuses a configuration that contains the
 `worker_input` key: remove it before a rollback. The setting is not part of an
 execution's frozen identity, so the older release still reads and resumes
 executions admitted with it. That release closes no delivery scope, so Bridge can

@@ -5,8 +5,12 @@
 mod batch_socket_smoke;
 #[path = "../bridge_capabilities_live.rs"]
 mod bridge_capabilities_live;
+#[path = "../../../agent-run-core/tests/common/bridge_daemon.rs"]
+mod bridge_daemon;
 #[path = "../../../agent-run-core/tests/common/bridge.rs"]
 mod bridge_fixture;
+#[path = "../bridge_input_live.rs"]
+mod bridge_input_live;
 #[path = "../broker_client.rs"]
 mod broker_client;
 #[path = "../capacity_cli.rs"]

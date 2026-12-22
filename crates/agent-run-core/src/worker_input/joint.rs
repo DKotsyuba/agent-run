@@ -14,6 +14,8 @@
 
 #[path = "../../tests/common/active_host.rs"]
 mod active_host;
+#[path = "../../tests/common/bridge_daemon.rs"]
+mod bridge_daemon;
 
 use super::*;
 use crate::{
@@ -24,153 +26,30 @@ use active_host::{HOSTS, Host, plan};
 use agent_run_adapters::{EngineResult, provider::ProviderLaunchPlan};
 use agent_run_domain::HarnessId;
 use agent_run_store::{Store, worker_input};
-use std::{
-    fs,
-    future::Future,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-};
+use bridge_daemon::{Daemon, private};
+use std::{fs, future::Future, os::unix::fs::MetadataExt, path::PathBuf};
 
 /// Longest wait for one observable step of a real daemon and a synthetic host.
 const STEP: Duration = Duration::from_secs(30);
 /// Pause after which something that must not happen is taken not to happen.
 const QUIET: Duration = Duration::from_secs(4);
 
-/// Creates a directory only this user can enter.
-fn private(path: &Path) {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-/// Writes a file only this user can read.
-fn secret(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-}
-
-/// One running `bridge-native-daemon` with a producer and an observer grant.
-struct Daemon {
-    /// The daemon process, killed on drop.
-    child: Child,
-    /// Database, credentials, configuration and log.
-    state: tempfile::TempDir,
-    /// Directory of the sockets.
-    sockets: PathBuf,
-    /// Keeps a generated socket directory alive.
-    _generated: Option<tempfile::TempDir>,
-    /// Directory of the built binaries.
-    binaries: PathBuf,
-}
-
-impl Daemon {
-    /// Starts the daemon and waits until both of its sockets accept.
-    fn start() -> Self {
-        let binaries = PathBuf::from(
-            std::env::var_os("AGENT_RUN_JOINT_BRIDGE")
-                .expect("AGENT_RUN_JOINT_BRIDGE names the directory of the Bridge binaries"),
-        );
-        let executable = std::env::current_exe().unwrap();
-        assert_eq!(
-            fs::metadata(&executable).unwrap().mode() & 0o022,
-            0,
-            "Bridge refuses a group-writable owner; run: chmod go-w {}",
-            executable.display()
-        );
-        let generated = std::env::var_os("AGENT_RUN_JOINT_SOCKETS")
-            .is_none()
-            .then(|| tempfile::tempdir().unwrap());
-        let sockets = generated.as_ref().map_or_else(
-            || PathBuf::from(std::env::var_os("AGENT_RUN_JOINT_SOCKETS").unwrap()),
-            |directory| directory.path().to_owned(),
-        );
-        private(&sockets);
-        let sockets = sockets.canonicalize().unwrap();
-        private(&sockets.join("c"));
-        private(&sockets.join("o"));
-        let state = tempfile::tempdir().unwrap();
-        private(state.path());
-        secret(
-            &state.path().join("producer"),
-            "synthetic-producer-token-0123456789",
-        );
-        secret(
-            &state.path().join("observer"),
-            "synthetic-observer-token-0123456789",
-        );
-        let kinds = InputKind::ALL.map(InputKind::event_kind);
-        let scopes = r#"["local/claude-code/joint","local/codex/joint","local/opencode/joint"]"#;
-        let harnesses: String = [("ClaudeCode", true), ("Codex", true), ("OpenCode", false)]
-            .map(|(name, inject)| {
-                format!("[[adapters.harnesses]]\nharness='{name}'\nnamespace='joint'\ninject={inject}\nmessage=true\nexecutable_markers=['python']\n")
-            })
-            .concat();
-        let config = format!(
-            "database='{database}'\nsocket='{core}'\n[limits]\nmax_admitted_events=1000\n\
-             [[grant]]\ntoken='synthetic-producer-token-0123456789'\npublisher='agent-run'\nrecipients=['*']\nkinds={kinds:?}\nmodes=['message','inject']\npolicies=['keep_all']\n\
-             [grant.producer_v1]\ndirect_address=true\ndelivery_scopes=true\nnative_scopes={scopes}\n\
-             [[grant]]\ntoken='synthetic-observer-token-0123456789'\npublisher='agent-run-observer'\nrecipients=['*']\nkinds={kinds:?}\nmodes=['message']\npolicies=['keep_all']\n\
-             [grant.producer_v1]\nhost_observations=true\nnative_scopes={scopes}\n\
-             [adapters]\nchannel='{channel}'\nhost_id='local'\n{harnesses}",
-            database = state.path().join("bridge.db").display(),
-            core = sockets.join("s.sock").display(),
-            channel = sockets.join("c/c.sock").display(),
-        );
-        secret(&state.path().join("daemon.toml"), &config);
-        let log = fs::File::create(state.path().join("daemon.log")).unwrap();
-        let child = Command::new(binaries.join("bridge-native-daemon"))
-            .arg(state.path().join("daemon.toml"))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let daemon = Self {
-            child,
-            state,
-            sockets,
-            _generated: generated,
-            binaries,
-        };
-        let deadline = Instant::now() + STEP;
-        while !daemon.core().exists() || !daemon.channel().exists() {
-            assert!(Instant::now() < deadline, "no sockets: {}", daemon.log());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        daemon
-    }
-
-    /// Producer socket.
-    fn core(&self) -> PathBuf {
-        self.sockets.join("s.sock")
-    }
-
-    /// Native registration socket.
-    fn channel(&self) -> PathBuf {
-        self.sockets.join("c/c.sock")
-    }
-
-    /// What the daemon printed.
-    fn log(&self) -> String {
-        fs::read_to_string(self.state.path().join("daemon.log")).unwrap_or_default()
-    }
-}
-
-impl Drop for Daemon {
-    /// Stops the daemon and removes what it left in a caller's socket directory.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(self.sockets.join("c"));
-        let _ = fs::remove_dir_all(self.sockets.join("o"));
-        for name in ["s.sock", "s.sock.lock"] {
-            let _ = fs::remove_file(self.sockets.join(name));
-        }
-    }
+/// Starts a private daemon for the synthetic hosts, which are Python processes.
+fn daemon() -> Daemon {
+    let binaries = PathBuf::from(
+        std::env::var_os("AGENT_RUN_JOINT_BRIDGE")
+            .expect("AGENT_RUN_JOINT_BRIDGE names the directory of the Bridge binaries"),
+    );
+    let executable = std::env::current_exe().unwrap();
+    assert_eq!(
+        fs::metadata(&executable).unwrap().mode() & 0o022,
+        0,
+        "Bridge refuses a group-writable owner; run: chmod go-w {}",
+        executable.display()
+    );
+    let sockets = std::env::var_os("AGENT_RUN_JOINT_SOCKETS").map(PathBuf::from);
+    let kinds = InputKind::ALL.map(InputKind::event_kind);
+    Daemon::start(binaries, sockets, &kinds, Some("python"))
 }
 
 /// One admitted worker of a Bridge launch with its synthetic host.
@@ -233,12 +112,8 @@ impl Worker {
         fs::write(
             root.join("config.toml"),
             format!(
-                "schema_version=2\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{h}/codex'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{h}/claude'\n[harnesses.opencode]\nbinary='/usr/bin/true'\nhome='{h}/opencode'\n[providers.p]\nharness='{name}'\n{native}connection={{kind='custom',endpoint='https://example.invalid/api',protocol='{protocol}'}}\nauth_family='{family}'\nlimits_source='none'\n[[providers.p.models]]\nid='fixture'\n{native_model}[[providers.p.bindings]]\nlabel='test'\naccount='test-account'\n\
-                 [delivery.bridge]\nregistration_socket={channel:?}\ncore_socket={core:?}\ntoken_file={token:?}\nobservation_token_file={observer:?}\nhost_id='local'\nclaude_store='joint'\ncodex_store='joint'\nopencode_store='joint'\n",
-                channel = daemon.channel(),
-                core = daemon.core(),
-                token = daemon.state.path().join("producer"),
-                observer = daemon.state.path().join("observer"),
+                "schema_version=2\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{h}/codex'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{h}/claude'\n[harnesses.opencode]\nbinary='/usr/bin/true'\nhome='{h}/opencode'\n[providers.p]\nharness='{name}'\n{native}connection={{kind='custom',endpoint='https://example.invalid/api',protocol='{protocol}'}}\nauth_family='{family}'\nlimits_source='none'\n[[providers.p.models]]\nid='fixture'\n{native_model}[[providers.p.bindings]]\nlabel='test'\naccount='test-account'\n{bridge}",
+                bridge = daemon.delivery_config(),
             ),
         )
         .unwrap();
@@ -736,9 +611,9 @@ fn every_harness_through_a_real_bridge() {
     block_on(async {
         for host in HOSTS {
             eprintln!("joint: {host:?} live worker");
-            live_worker(&Daemon::start(), host).await;
+            live_worker(&daemon(), host).await;
             eprintln!("joint: {host:?} dead supervisor");
-            dead_supervisor(&Daemon::start(), host).await;
+            dead_supervisor(&daemon(), host).await;
         }
     });
 }

@@ -10,38 +10,74 @@
 
 use serde_json::Value;
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
-/// One disposable Run home plus its resident broker.
-struct Live {
+/// One disposable Run home plus its resident broker, also used by the live
+/// check of Bridge input.
+pub(crate) struct Live {
     /// Keeps the short Unix-socket base directory alive.
     _temp: tempfile::TempDir,
     /// Run home passed to every CLI call.
-    home: PathBuf,
+    pub(crate) home: PathBuf,
+    /// Variables added to the broker and every CLI call after the scrub.
+    pub(crate) env: Vec<(&'static str, OsString)>,
     /// The home's own broker; killed on drop after cancelling live agents.
     broker: Option<Child>,
 }
 
 impl Live {
-    /// Initializes a schema-2 home with one OpenCode provider on `binary`.
-    fn new(binary: &Path, model: &str) -> Self {
+    /// Initializes an empty schema-2 home with a short name.
+    pub(crate) fn init() -> Self {
         let temp = tempfile::Builder::new()
-            .prefix("ar-oc-")
+            .prefix("ar")
+            .rand_bytes(4)
             .tempdir_in(
                 std::env::var_os("AGENT_RUN_TEST_TMP")
                     .unwrap_or_else(|| std::env::temp_dir().into_os_string()),
             )
             .unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let mut live = Self {
+        let live = Self {
             _temp: temp,
             home,
+            env: Vec::new(),
             broker: None,
         };
         live.cli(&["init"]);
+        live
+    }
+
+    /// Writes `config` and the profile `name`, registers one account and starts
+    /// the broker.
+    pub(crate) fn provision(
+        &mut self,
+        config: &str,
+        (name, profile): (&str, &str),
+        [account, family, reference]: [&str; 3],
+    ) {
+        std::fs::write(self.home.join("config.toml"), config).unwrap();
+        std::fs::create_dir_all(self.home.join("profiles")).unwrap();
+        std::fs::write(self.home.join(format!("profiles/{name}.md")), profile).unwrap();
+        self.cli(&[
+            "accounts",
+            "register",
+            "--id",
+            account,
+            "--auth-family",
+            family,
+            "--reference",
+            reference,
+        ]);
+        self.start_broker();
+    }
+
+    /// Initializes a schema-2 home with one OpenCode provider on `binary`.
+    fn new(binary: &Path, model: &str) -> Self {
+        let mut live = Self::init();
         let config = format!(
             "schema_version=2\n[harnesses.codex]\nbinary='/bin/false'\nhome={codex}\n\
              [harnesses.claude-code]\nbinary='/bin/false'\nhome={claude}\n\
@@ -57,33 +93,24 @@ impl Live {
             codex = toml::Value::String(live.home.join("codex").to_string_lossy().into_owned()),
             claude = toml::Value::String(live.home.join("claude").to_string_lossy().into_owned()),
         );
-        std::fs::write(live.home.join("config.toml"), config).unwrap();
-        std::fs::create_dir_all(live.home.join("profiles")).unwrap();
-        std::fs::write(
-            live.home.join("profiles/review.md"),
-            "+++\nrevision = \"1\"\nwrite = false\nnetwork = false\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = []\n+++\nYou are a qualification worker. Follow the task literally and keep replies short.\n",
-        )
-        .unwrap();
         std::fs::create_dir_all(live.home.join("work")).unwrap();
-        live.cli(&[
-            "accounts",
-            "register",
-            "--id",
-            "acct-opencode-public",
-            "--auth-family",
-            "opencode",
-            "--reference",
-            "native:opencode",
-        ]);
-        live.start_broker();
+        live.provision(
+            &config,
+            (
+                "review",
+                "+++\nrevision = \"1\"\nwrite = false\nnetwork = false\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = []\n+++\nYou are a qualification worker. Follow the task literally and keep replies short.\n",
+            ),
+            ["acct-opencode-public", "opencode", "native:opencode"],
+        );
         live
     }
 
     /// Runs one CLI command against this home only and returns its JSON output.
-    fn cli(&self, args: &[&str]) -> Value {
+    pub(crate) fn cli(&self, args: &[&str]) -> Value {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-run"));
         command.arg("--home").arg(&self.home).args(args);
         scrub(&mut command);
+        command.envs(self.env.iter().cloned());
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -107,6 +134,7 @@ impl Live {
             .stdout(Stdio::null())
             .stderr(error);
         scrub(&mut command);
+        command.envs(self.env.iter().cloned());
         self.broker = Some(command.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(20);
         while !self.home.join("api.sock").exists() {
@@ -121,12 +149,12 @@ impl Live {
     }
 
     /// Reads the run's current answer view (status, availability, content).
-    fn answer(&self, id: &str) -> Value {
+    pub(crate) fn answer(&self, id: &str) -> Value {
         self.cli(&["answer", id])
     }
 
     /// Waits for a terminal status within `limit`.
-    fn terminal(&self, id: &str, limit: Duration) -> Value {
+    pub(crate) fn terminal(&self, id: &str, limit: Duration) -> Value {
         let deadline = Instant::now() + limit;
         loop {
             let answer = self.answer(id);
@@ -142,7 +170,7 @@ impl Live {
     }
 
     /// Opens the home's store read-only for evidence queries.
-    fn store(&self) -> rusqlite::Connection {
+    pub(crate) fn store(&self) -> rusqlite::Connection {
         rusqlite::Connection::open_with_flags(
             self.home.join("state.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -151,7 +179,7 @@ impl Live {
     }
 
     /// The execution an explicit resume of `parent` created, once admitted.
-    fn child_of(&self, parent: &str) -> String {
+    pub(crate) fn child_of(&self, parent: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(child) = self.store().query_row(
@@ -170,7 +198,7 @@ impl Live {
     }
 
     /// Event kinds recorded for one run, oldest first.
-    fn events(&self, id: &str) -> Vec<String> {
+    pub(crate) fn events(&self, id: &str) -> Vec<String> {
         let store = self.store();
         let mut statement = store
             .prepare("SELECT kind FROM events WHERE agent_id=? ORDER BY seq")
@@ -212,16 +240,28 @@ impl Drop for Live {
         }
         // `AGENT_RUN_LIVE_KEEP` retains the disposable home for diagnosis.
         if std::env::var_os("AGENT_RUN_LIVE_KEEP").is_some() {
-            eprintln!("live opencode home kept: {}", self.home.display());
+            eprintln!("live home kept: {}", self.home.display());
             self._temp.disable_cleanup(true);
         }
     }
 }
 
-/// Removes every inherited Agent Run variable so nothing reaches a live broker.
+/// Removes every inherited Agent Run, Bridge and harness session variable, so
+/// nothing reaches a live broker, an installed Bridge or the caller's session.
 fn scrub(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("AGENT_RUN_") {
+        let text = name.to_string_lossy();
+        if [
+            "AGENT_RUN_",
+            "BRIDGE_",
+            "CLAUDE",
+            "CODEX_",
+            "ANTHROPIC_",
+            "OPENCODE_",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        {
             command.env_remove(name);
         }
     }
