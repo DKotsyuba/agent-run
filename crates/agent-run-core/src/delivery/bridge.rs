@@ -351,8 +351,12 @@ fn same_deployment(
 /// Closes one delivery scope at the deployment `owner` names, so that nothing
 /// undelivered in it is handed off later. Safe to repeat.
 ///
+/// Bridge keeps scopes per producer and closes even an unknown one, so only a
+/// receipt for the owner's producer and this scope confirms.
+///
 /// # Errors
-/// The configuration names another deployment, or Bridge did not confirm.
+/// The configuration names another deployment, or Bridge did not confirm, also
+/// when its credential belongs to another producer.
 pub(crate) fn retire_scope(
     config: &BridgeDelivery,
     owner: &BridgeOwner,
@@ -360,7 +364,7 @@ pub(crate) fn retire_scope(
 ) -> std::result::Result<(), ClientError> {
     same_deployment(config, owner)?;
     let (client, _) = client(config)?;
-    client.retire_delivery_scope(
+    let result = client.retire_delivery_scope(
         format!(
             "ar-retire-{}",
             agent_run_platform::fs::sha256(scope_key.as_bytes())
@@ -370,6 +374,11 @@ pub(crate) fn retire_scope(
             action: RetirementAction::RetireUnhanded,
         },
     )?;
+    if result.receipt.producer != owner.producer || result.receipt.scope_key != scope_key {
+        return Err(ClientError::InvalidConfig(
+            "Bridge retirement receipt names another producer or scope",
+        ));
+    }
     Ok(())
 }
 

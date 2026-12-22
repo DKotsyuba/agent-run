@@ -64,6 +64,9 @@ struct BridgeState {
     steer_only: bool,
     /// Next step that gets no answer.
     stop: Option<Stop>,
+    /// Producer and scope key of a retirement receipt for something else; the
+    /// scopes asked for stay open then.
+    foreign: Option<(&'static str, &'static str)>,
 }
 
 /// Synthetic Bridge that answers the SDK protocol on one socket.
@@ -197,22 +200,26 @@ fn answer(state: &mut BridgeState, request: &Request) -> std::result::Result<Res
             }
         }
         Operation::RetireDeliveryScope(params) => {
+            let foreign = state.foreign;
             // Bridge replays a repeated retirement and closes the scope once.
-            if !state.retired.contains(&params.scope_key) {
-                state.retired.push(params.scope_key.clone());
-            }
-            for event in &mut state.events {
-                let delivery = &mut event.status.delivery.delivery;
-                if *delivery == DeliveryState::Unhanded {
-                    *delivery = DeliveryState::Disposed;
+            if foreign.is_none() {
+                if !state.retired.contains(&params.scope_key) {
+                    state.retired.push(params.scope_key.clone());
+                }
+                for event in &mut state.events {
+                    let delivery = &mut event.status.delivery.delivery;
+                    if *delivery == DeliveryState::Unhanded {
+                        *delivery = DeliveryState::Disposed;
+                    }
                 }
             }
             stop(state, Stop::Retire)?;
+            let (producer, scope_key) = foreign.unwrap_or(("agent-run", params.scope_key.as_str()));
             OperationResult::RetireDeliveryScope(RetireResult {
                 receipt: RetireReceipt {
-                    producer: "agent-run".into(),
+                    producer: producer.into(),
                     request_id: request.request_id.clone(),
-                    scope_key: params.scope_key.clone(),
+                    scope_key: scope_key.into(),
                     action: params.action,
                     retired_at_ms: 1,
                     disposed: 0,
@@ -979,6 +986,37 @@ fn address_found_before_the_end_is_not_used_after_it() {
         json!(false)
     );
     assert!(bridge.with(|state| state.events.is_empty()));
+}
+
+/// A retirement receipt confirms only when it names this producer and the asked
+/// scope: with another producer's credential Bridge closes that producer's own,
+/// unknown scope, and ours stays open.
+#[test]
+fn only_a_receipt_for_this_scope_confirms() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let bridge = Bridge::start(home);
+    hand_over(&mut fixture.store(), &fixture.id, "go on");
+    pass(&fixture);
+    end_execution(&fixture);
+    continued(&fixture);
+    let scope = worker_input::scope(&fixture.id);
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        let asked: &'static str = scope.clone().leak();
+        for foreign in [("another", asked), ("agent-run", "another")] {
+            bridge.with(|state| state.foreign = Some(foreign));
+            let gate = retire_before(&service, &fixture.id).await;
+            assert!(gate.is_err(), "{foreign:?}");
+        }
+        bridge.with(|state| state.foreign = None);
+        retire_before(&service, &fixture.id).await.unwrap();
+    });
+    assert_eq!(
+        bridge.with(|state| state.retired.clone()),
+        std::slice::from_ref(&scope)
+    );
 }
 
 /// Points the configured Bridge deployment at another socket.
