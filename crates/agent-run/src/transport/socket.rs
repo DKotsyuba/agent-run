@@ -796,16 +796,29 @@ impl Default for ServeOptions {
 struct Lanes {
     control: Arc<Semaphore>,
     read: Arc<Semaphore>,
+    /// One permit per running delegated start, which outlives its connection;
+    /// shutdown waits until all of them are back.
+    delegated: Arc<Semaphore>,
+    /// Permits of `delegated`.
+    delegated_capacity: u32,
 }
 
 impl Lanes {
     /// Creates the two independently bounded Python-compatible work queues.
     fn new(max_pending_requests: usize) -> Self {
         let capacity = max_pending_requests.saturating_add(1);
+        let delegated_capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
         Self {
             control: Arc::new(Semaphore::new(capacity)),
             read: Arc::new(Semaphore::new(capacity)),
+            delegated: Arc::new(Semaphore::new(delegated_capacity as usize)),
+            delegated_capacity,
         }
+    }
+
+    /// Whether no accepted delegated start is still running.
+    fn delegated_idle(&self) -> bool {
+        self.delegated.available_permits() == self.delegated_capacity as usize
     }
 
     /// Reserves a lane without queueing a socket handler behind overload.
@@ -1467,16 +1480,28 @@ async fn connection(
                             _ => "lineage hold outcome unknown",
                         };
                         let service = service.clone();
-                        // An accepted mutation keeps its slot and completes even
-                        // if the socket caller stops waiting for its response.
-                        let task = tokio::spawn(async move {
-                            let _permit = permit;
-                            respond_with_access(&service, value, access).await
-                        });
-                        match tokio::time::timeout(options.request_timeout, task).await {
-                            Ok(Ok(response)) => response,
-                            Ok(Err(_)) => has_id.then(|| err(request_id, -32000, unknown, None)),
-                            Err(_) => has_id.then(|| err(request_id, -32002, unknown, None)),
+                        // Shutdown waits for accepted delegated starts; while
+                        // it does, no new one is accepted.
+                        let tracked = (method == "start_selected")
+                            .then(|| lanes.delegated.clone().try_acquire_owned());
+                        if matches!(tracked, Some(Err(_))) {
+                            has_id
+                                .then(|| err(request_id, -32001, "API request queue is full", None))
+                        } else {
+                            // An accepted mutation keeps its slot and completes
+                            // even if the socket caller stops waiting.
+                            let task = tokio::spawn(async move {
+                                let _permit = permit;
+                                let _tracked = tracked;
+                                respond_with_access(&service, value, access).await
+                            });
+                            match tokio::time::timeout(options.request_timeout, task).await {
+                                Ok(Ok(response)) => response,
+                                Ok(Err(_)) => {
+                                    has_id.then(|| err(request_id, -32000, unknown, None))
+                                }
+                                Err(_) => has_id.then(|| err(request_id, -32002, unknown, None)),
+                            }
                         }
                     } else if matches!(
                         method,
@@ -2678,7 +2703,8 @@ async fn serve_endpoints(
                 writer_service.handle().close_admissions("shared service stopping");
                 draining = true;
             },
-            _=drain_tick.tick(), if draining => {
+            // A running delegated start may not have committed its agent yet.
+            _=drain_tick.tick(), if draining && lanes.delegated_idle() => {
                 match shared_service_idle(drain_home.clone()).await {
                     Ok(true) => break,
                     Ok(false) => {},
@@ -2724,17 +2750,7 @@ async fn serve_endpoints(
     }
     workers.abort_all();
     while workers.join_next().await.is_some() {}
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !handlers.is_empty() && tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if tokio::time::timeout(remaining, handlers.join_next())
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-    handlers.abort_all();
+    drain_accepted(&mut handlers, &lanes).await;
     // The writer socket stops accepting, then the writer drains: queued work is
     // answered `NotEnqueued(Draining)`, the executing job finishes, the thread
     // is joined and the writer lease is released.
@@ -2753,6 +2769,29 @@ async fn serve_endpoints(
         Some(error) => Err(error),
         None => drained,
     }
+}
+
+/// Gives accepted work five seconds to finish before the writer stops: first
+/// the delegated starts, which may have no connection left, then the connection
+/// handlers, which are aborted afterwards.
+async fn drain_accepted(handlers: &mut JoinSet<()>, lanes: &Lanes) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Held until return, so that no handler accepts another delegated start.
+    let _delegated = tokio::time::timeout_at(
+        deadline,
+        lanes.delegated.acquire_many(lanes.delegated_capacity),
+    )
+    .await;
+    while !handlers.is_empty() && tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(remaining, handlers.join_next())
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    handlers.abort_all();
 }
 
 /// A planned shared-service stop waits for every active execution and process
@@ -3790,10 +3829,11 @@ mod tests {
         blocker.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         let (client, server) = UnixStream::pair().unwrap();
         let (gates, slot) = ordinary_slot();
+        let lanes = Lanes::new(1);
         let serving = tokio::spawn(connection(
             server,
             service,
-            Lanes::new(1),
+            lanes.clone(),
             gates,
             slot,
             ServeOptions {
@@ -3822,17 +3862,29 @@ mod tests {
         assert_eq!(reply["error"]["code"], -32002, "{reply}");
         assert_eq!(count(), 0, "the wait ended before the commit");
         drop(output);
-        blocker.conn.execute_batch("COMMIT").unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while launches.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the admitted agent reaches its supervisor");
         serving.await.unwrap().unwrap();
+        // The broker now stops: the caller is gone, the start is not.
+        assert!(!lanes.delegated_idle(), "a shared broker is not idle yet");
+        let mut draining = tokio::spawn(async move {
+            let mut handlers = JoinSet::new();
+            super::drain_accepted(&mut handlers, &lanes).await;
+            lanes
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut draining)
+                .await
+                .is_err(),
+            "shutdown must wait for the accepted start"
+        );
+        blocker.conn.execute_batch("COMMIT").unwrap();
+        let lanes = tokio::time::timeout(Duration::from_secs(10), draining)
+            .await
+            .expect("the drain ends once the start does")
+            .unwrap();
+        // Nothing is awaited between the drain and these checks.
         assert_eq!(count(), 1);
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(lanes.delegated_idle());
     }
 
     /// A delegated request is checked before a JSON map can erase duplicates.

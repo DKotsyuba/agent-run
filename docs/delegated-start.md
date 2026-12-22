@@ -60,8 +60,10 @@ Request: `{"profile": "implement", "write": true}`.
 ### Ownership and unclear outcomes
 
 Run owns an accepted call. It keeps its control slot and runs to the end when the
-client stops waiting or disconnects, so an admitted agent always reaches its
-supervisor. A wait that ends first is error -32002.
+client stops waiting or disconnects, so an admitted agent still reaches its
+supervisor. A stopping broker waits up to 5 seconds for accepted calls; only a
+longer call or a killed broker can leave an admitted agent without a supervisor.
+A wait that ends first is error -32002.
 
 Only these answers prove that the call admitted nothing: the four row refusals,
 `quota_unavailable`, `selection_busy`, `request_expired`, `RequestConflict`,

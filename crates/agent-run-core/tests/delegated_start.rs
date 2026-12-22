@@ -381,6 +381,28 @@ async fn a_failure_after_the_commit_is_not_a_refusal() {
     assert_eq!(*rig.launches.lock().unwrap(), 1);
 }
 
+/// When the view cannot be read right after the commit, the agent is still
+/// handed to its supervisor, once, and the answer is not a refusal.
+#[tokio::test]
+async fn an_unreadable_view_after_the_commit_still_launches_once() {
+    let rig = Rig::new();
+    // Only the view reads event payloads of this kind; the launch does not.
+    rig.sql(
+        "CREATE TRIGGER unreadable_view AFTER INSERT ON model_choices BEGIN
+           INSERT INTO events(agent_id,at,kind,data_json)
+           VALUES(NEW.agent_id,0,'process_cleanup','{broken');
+         END",
+    );
+    let call = selected(rig.request("view", "task"), "m", "B");
+    let error = rig.call("start_selected", call.clone()).await.unwrap_err();
+    assert_eq!(error.public().kind, "RuntimeError", "{error:?}");
+    assert_eq!(*rig.launches.lock().unwrap(), 1);
+    rig.sql("DELETE FROM events WHERE kind='process_cleanup'");
+    let replayed = rig.call("start_selected", call).await.unwrap();
+    assert_eq!(replayed["created"], false);
+    assert_eq!(*rig.launches.lock().unwrap(), 1);
+}
+
 /// An account that pace verifiably blocks is never a candidate, also when the
 /// plain snapshot cannot say so.
 #[tokio::test]

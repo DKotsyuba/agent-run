@@ -244,6 +244,13 @@ pub fn delegated_candidates_at(
     pace: Option<&quota_client::PaceSnapshot>,
     at: f64,
 ) -> Result<(CandidateOutput, Option<f64>)> {
+    // Both rankings read one snapshot: a change between them must not turn one
+    // refusal into the other.
+    let _read = if store.conn.is_autocommit() {
+        Some(store.conn.unchecked_transaction()?)
+    } else {
+        None
+    };
     let admit = |hard: &BTreeSet<AccountId>| {
         admission_candidates_at(
             store, catalog, provider, model, None, hard, snapshot, pace, at,
