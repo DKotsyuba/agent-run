@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- Codex workers start again when process watching is off: the check of the worker tools before the first turn expects the `wait` tool that such workers are served. Before, every explicit-finish Codex launch without `process_observation.watch_enabled` ended as `runtime_contract_rejected`.
+
 ## 0.41.0
 
 - `steer` accepts an optional `request_id`. Repeating it with the same text returns the first command's current receipt, including its result once known; other text is refused as `RequestConflict`. The receipt now names the input `route`.

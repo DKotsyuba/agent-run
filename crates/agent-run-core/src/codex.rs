@@ -2519,8 +2519,11 @@ async fn finish_inventory_ready(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let catalog = if watch {
         agent_run_domain::worker::watch_tools_json(false)
+    } else if research {
+        agent_run_domain::worker::finish_tools_json(true)
     } else {
-        agent_run_domain::worker::finish_tools_json(research)
+        // A plain explicit worker is also served `wait`.
+        agent_run_domain::worker::wait_tools_json()
     };
     let expected = worker_tool_names(&catalog, pooled);
     loop {
