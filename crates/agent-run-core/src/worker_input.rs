@@ -165,6 +165,9 @@ pub struct InputBroker {
     /// The last pass found no Bridge launch running, nothing open and no scope
     /// left to close.
     quiet: bool,
+    /// Runs once between the decision of a change and its storing.
+    #[cfg(test)]
+    before_store: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What one pass did with one instruction.
@@ -282,6 +285,10 @@ impl InputBroker {
                 InputChange::Delivery(delivery) => delivery.waiting.is_none(),
                 InputChange::Settle { .. } => false,
             };
+            #[cfg(test)]
+            if let Some(hook) = self.before_store.take() {
+                hook();
+            }
             let applied = pass.store(open, change.clone()).await?;
             *changed += usize::from(applied);
             if settles || !applied {

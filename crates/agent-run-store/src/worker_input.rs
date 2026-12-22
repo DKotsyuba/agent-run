@@ -892,7 +892,9 @@ impl crate::Store<'_> {
     /// a running carrier is writing it; its own result then decides. A write whose
     /// carrier is gone ends as possibly delivered, whatever `change` says. The
     /// target may change only until Bridge confirmed custody; replacing it later,
-    /// removing it or withdrawing custody is [`Error::Conflict`].
+    /// removing it or withdrawing custody is [`Error::Conflict`]. Once the
+    /// execution has ended no target is set or replaced: that change is false
+    /// too, so [`unretired_scopes`] read after the end misses no publication.
     pub fn update_input(
         &mut self,
         execution: &AgentId,
@@ -916,6 +918,11 @@ impl crate::Store<'_> {
                         && (current.target.is_some() || delivery.accepted))
                 {
                     return Err(Error::Conflict);
+                }
+                // Every target is stored before the end, so a continuation sees
+                // each scope an instruction of this execution can reach.
+                if open.terminal && delivery.target != current.target {
+                    return Ok(false);
                 }
                 input.delivery = delivery.clone();
                 let mut row = CommandRow::read(&tx, execution, command)?.ok_or(Error::Conflict)?;

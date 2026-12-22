@@ -623,6 +623,52 @@ fn publication_progress_is_monotone() {
     assert!(receipt.get("waiting").is_none());
 }
 
+/// A target is chosen only while the execution runs, so whoever looks after the
+/// end sees every scope an instruction can still be published into. A broker
+/// that resolved an address before the end does not get to store it.
+#[test]
+fn ended_execution_takes_no_new_target() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let [unaddressed, addressed] = ["first", "second"].map(|text| handed(&mut store, &id, text));
+    let update = |store: &mut Store, command, address: &str, accepted| {
+        store
+            .update_input(
+                &id,
+                command,
+                &InputChange::Delivery(InputDelivery {
+                    target: Some(target(address)),
+                    accepted,
+                    waiting: None,
+                    ruled_out: false,
+                }),
+            )
+            .unwrap()
+    };
+    let old = "local/claude-code/worker/old";
+    assert!(update(&mut store, addressed, old, false));
+    end(&store, &id);
+    let new = "local/claude-code/worker/new";
+    assert!(!update(&mut store, unaddressed, new, false), "first target");
+    assert!(!update(&mut store, addressed, new, false), "other target");
+    // Bridge may confirm custody of an earlier publication after the end.
+    assert!(update(&mut store, addressed, old, true));
+    let stored = |command| -> Option<String> {
+        store
+            .conn
+            .query_row(
+                "SELECT json_extract(payload_json,'$.bridge.delivery.target.address') \
+                 FROM commands WHERE id=?",
+                [command],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(stored(unaddressed), None);
+    assert_eq!(stored(addressed).as_deref(), Some(old));
+}
+
 /// A live carrier's write is left alone; once the carrier is gone the
 /// instruction is possibly delivered, even if Bridge claims it was refused.
 #[test]

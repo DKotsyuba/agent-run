@@ -385,19 +385,24 @@ fn native_writes(home: &Path) -> usize {
 
 /// Ends the execution the way terminal cleanup of a dead supervisor does.
 fn end_execution(fixture: &Fixture) {
-    let mut store = fixture.store();
+    end(fixture.temp.path(), &fixture.id);
+}
+
+/// [`end_execution`] for a caller that does not hold the fixture.
+fn end(home: &Path, id: &AgentId) {
+    let mut store = agent_run_store::fixture::open(home).unwrap();
     store
         .conn
         .execute(
             "UPDATE agents SET status='failed',finished_at=2 WHERE id=?",
-            [fixture.id.as_str()],
+            [id.as_str()],
         )
         .unwrap();
     store
         .conn
         .execute("UPDATE attempts SET ownership_active=0,finished_at=2", [])
         .unwrap();
-    store.complete_terminal_commands(&fixture.id, 2.).unwrap();
+    store.complete_terminal_commands(id, 2.).unwrap();
 }
 
 /// Current receipt of one command.
@@ -932,6 +937,43 @@ fn only_a_proven_end_admits_a_continuation_without_bridge() {
             assert_eq!(gate.is_ok(), admitted, "{name}: {gate:?}");
         });
     }
+}
+
+/// The worker ends and its continuation passes the gate after the broker found
+/// the address of its session and before it stored it. The address is refused, so
+/// nothing is published into the session the continuation shares, and the
+/// instruction ends as not delivered.
+#[test]
+fn address_found_before_the_end_is_not_used_after_it() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let bridge = Bridge::start(home);
+    let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+    let gate = Arc::new(Mutex::new(None));
+    let mut broker = InputBroker::default();
+    let (seen, path, id) = (gate.clone(), home.to_owned(), fixture.id.clone());
+    broker.before_store = Some(Box::new(move || {
+        end(&path, &id);
+        // What the admission of a continuation reads first.
+        let store = agent_run_store::fixture::open(&path).unwrap();
+        let open = unretired_scopes(&store.conn, Some(&id)).unwrap();
+        *seen.lock().unwrap() = Some(open.len());
+    }));
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        assert_eq!(broker.tick(&service).await.unwrap(), 0);
+        assert_eq!(*gate.lock().unwrap(), Some(0), "the continuation passed");
+        assert!(bridge.with(|state| state.events.is_empty()));
+        assert_eq!(broker.tick(&service).await.unwrap(), 1);
+        continued(&fixture);
+        retire_before(&service, &fixture.id).await.unwrap();
+    });
+    assert_eq!(
+        receipt_of(&fixture, command)["result"]["accepted"],
+        json!(false)
+    );
+    assert!(bridge.with(|state| state.events.is_empty()));
 }
 
 /// With Bridge taken out of the configuration, an ended worker's published
