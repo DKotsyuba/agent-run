@@ -18,6 +18,8 @@ pub const CONTROL_INTERVAL: f64 = 60.0;
 pub const IDLE_GRACE: f64 = 300.0;
 /// A probe's bounded observation allowance; never an execution lifetime limit.
 pub const REPLY_GRACE: f64 = 120.0;
+/// Health reason for a Bridge instruction older than the idle grace.
+const HELD_REASON: &str = "instruction_held_by_bridge";
 /// Default seconds a worker may stay idle after its background task finished
 /// before the idle alarm applies again.
 pub const BACKGROUND_GRACE: f64 = 120.0;
@@ -357,6 +359,12 @@ impl Store<'_> {
             state.model = None;
             state.reason = None;
         }
+        // The held instruction ended or left Bridge: the reason no longer holds.
+        if state.reason.as_deref() == Some(HELD_REASON)
+            && !self.health_instruction_held(run, at - IDLE_GRACE)?
+        {
+            state.reason = None;
+        }
         let mut control_alive = false;
         let mut control_pending = false;
         if let Some(probe) = &state.control {
@@ -412,6 +420,11 @@ impl Store<'_> {
         } else if phase == "idle" && at - transition >= IDLE_GRACE && pending == 0 && !settling {
             if !activity.is_some_and(|a| a.ready) {
                 state.reason = Some("native_observation_unavailable".into());
+            } else if state.policy == PingPolicy::Recover
+                && self.health_instruction_held(run, at - IDLE_GRACE)?
+            {
+                // Such a command rules out a recovery ping, so it is the reason.
+                state.reason = Some(HELD_REASON.into());
             } else if state.policy == PingPolicy::Recover
                 && control_alive
                 && !self.health_other_commands(run, None)?
@@ -814,6 +827,17 @@ impl Store<'_> {
     /// Avoid competing with an already admitted user/native/peer wake.
     fn health_other_commands(&self, run: &AgentId, except: Option<i64>) -> Result<bool> {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE agent_id=? AND kind<>'ping' AND state IN ('pending','claimed') AND id<>?)",params![run.as_str(),except.unwrap_or(-1)],|r|r.get(0))?)
+    }
+
+    /// Whether an instruction handed to Bridge at or before `created_by` is
+    /// still waiting for its result.
+    fn health_instruction_held(&self, run: &AgentId, created_by: f64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands WHERE agent_id=? AND state='claimed' \
+             AND json_type(payload_json,'$.bridge') IS NOT NULL AND created_at<=?)",
+            params![run.as_str(), created_by],
+            |row| row.get(0),
+        )?)
     }
 
     /// Queue prepared bounded facts under the caller's existing writer transaction.

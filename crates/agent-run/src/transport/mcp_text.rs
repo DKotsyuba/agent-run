@@ -1715,6 +1715,9 @@ fn health_line(health: &Value) -> Option<String> {
         Some("idle_without_wait_source" | "idle_without_wait_source_after_ping") => {
             "idle without a wait source — steer it or check the transcript"
         }
+        Some("instruction_held_by_bridge") => {
+            "an instruction is still waiting in Agent Bridge — check Agent Bridge and the transcript"
+        }
         Some("worker_blocked") => {
             "worker reported a blocker — check the transcript and address the blocker"
         }

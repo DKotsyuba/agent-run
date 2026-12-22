@@ -338,6 +338,20 @@ fn operator_steering_has_priority_over_probe() {
     );
 }
 
+/// An instruction handed to Bridge and still undelivered after the idle grace
+/// blocks the recovery ping, so it has to be visible as the reason itself.
+#[test]
+fn held_bridge_instruction_is_a_visible_reason_under_recover() {
+    let (_home, mut store, run) = running(PingPolicy::Recover);
+    store.conn.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at,claimed_at) VALUES(?,'steer',?,'claimed',101,101)",rusqlite::params![run.as_str(),json!({"text":"go on","bridge":{"event_id":"e"}}).to_string()]).unwrap();
+    stalled(&mut store, &run);
+    assert_eq!(models(&store, &run), 0);
+    assert_eq!(
+        store.health_view(&run).unwrap().unwrap()["reason"],
+        "instruction_held_by_bridge"
+    );
+}
+
 /// Clock anomalies cannot certify native readiness or authorize a model turn.
 #[test]
 fn future_control_receipt_is_not_health_proof() {
