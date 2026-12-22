@@ -192,7 +192,7 @@ impl InputBroker {
     ///
     /// The pass first asks Bridge to close the delivery scopes of ended
     /// executions, every few seconds until it confirms; these do not count as
-    /// changes. It lists them at [`STATUS_INTERVAL`] and at once when a Bridge
+    /// changes. It lists them at the status interval and at once when a Bridge
     /// launch ended, not on every pass.
     ///
     /// Without a running Bridge launch, an open instruction or such a scope the
