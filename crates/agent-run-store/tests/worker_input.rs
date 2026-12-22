@@ -1,15 +1,24 @@
 //! Durable behavior of instructions addressed to a live worker.
 use crate::common;
 
-use agent_run_domain::domain::{AgentId, Outcome};
-use agent_run_store::{Store, worker_input};
+use agent_run_domain::{
+    Error,
+    domain::{AgentId, Outcome},
+    worker::{FinishGuard, FinishRequest, FinishStatus},
+};
+use agent_run_store::{
+    Store,
+    worker_input::{self, InputKind, WriteRefusal, WriteStart, event_id, scope},
+};
 use serde_json::{Value, json};
 
 /// Admits one execution and records the input route its launch would fix.
 fn launched(home: &common::Home, route: Option<&str>) -> (Store<'static>, AgentId) {
     let mut store = home.store();
+    let mut request = home.request();
+    request.explicit_finish = true;
     let (id, _) = store
-        .admit(&home.request(), &home.config, &json!({}), None)
+        .admit(&request, &home.config, &json!({}), None)
         .unwrap();
     if let Some(route) = route {
         store
@@ -116,4 +125,316 @@ fn bridge_route_refuses_text_bridge_cannot_carry() {
     let home = common::Home::new();
     let (mut store, id) = launched(&home, Some("direct_no_carrier"));
     store.enqueue(&id, "steer", &json!({"text":long})).unwrap();
+}
+
+/// Moves an execution to a running attempt that expects an explicit finish.
+fn run(store: &mut Store, id: &AgentId, attempt: &str) {
+    store
+        .conn
+        .execute(
+            "INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active) \
+             VALUES(?,?,1,'running','{}',100,1)",
+            [attempt, id.as_str()],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE agents SET status='running' WHERE id=?",
+            [id.as_str()],
+        )
+        .unwrap();
+    store
+        .issue_worker_capability(id, attempt, TOKEN, 100.)
+        .unwrap();
+    store.begin_worker_lifecycle(id, attempt, 100.).unwrap();
+}
+
+/// Fixture worker capability.
+const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Enqueues, claims and hands over one steer; returns its command id.
+fn handed(store: &mut Store, id: &AgentId, text: &str) -> i64 {
+    store.enqueue(id, "steer", &json!({"text":text})).unwrap();
+    let (command, _, _) = store.claim_command(id).unwrap().unwrap();
+    assert!(
+        store
+            .hand_over_command(id, command, InputKind::Steer, text, None)
+            .unwrap()
+    );
+    command
+}
+
+/// Asks to write the event of `command` for the running attempt.
+fn begin(store: &mut Store, id: &AgentId, command: i64) -> WriteStart {
+    store
+        .begin_command_write(id, ATTEMPT, &event_id(id, command), Some(&scope(id)))
+        .unwrap()
+}
+
+/// Attempt of [`run`].
+const ATTEMPT: &str = "attempt";
+
+/// Messages queued for the orchestrator.
+fn notices(store: &Store, id: &AgentId) -> Vec<String> {
+    let mut rows = store
+        .conn
+        .prepare("SELECT message FROM worker_notifications WHERE agent_id=? ORDER BY rowid")
+        .unwrap();
+    rows.query_map([id.as_str()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The hand-over freezes one text for one claimed command of a Bridge launch.
+#[test]
+fn hand_over_freezes_the_instruction() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    assert!(
+        store
+            .hand_over_command(&id, command, InputKind::Steer, "go on", None)
+            .unwrap()
+    );
+    for (kind, text, expires) in [
+        (InputKind::Steer, "stop", None),
+        (InputKind::Restart, "go on", None),
+        (InputKind::Steer, "go on", Some(5)),
+    ] {
+        assert!(matches!(
+            store.hand_over_command(&id, command, kind, text, expires),
+            Err(Error::Conflict)
+        ));
+    }
+    store
+        .enqueue(&id, "steer", &json!({"text":"pending"}))
+        .unwrap();
+    assert!(matches!(
+        store.hand_over_command(&id, command + 1, InputKind::Steer, "pending", None),
+        Err(Error::Conflict)
+    ));
+
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("direct_no_carrier"));
+    store.enqueue(&id, "steer", &json!({"text":"go"})).unwrap();
+    let (command, _, _) = store.claim_command(&id).unwrap().unwrap();
+    assert!(matches!(
+        store.hand_over_command(&id, command, InputKind::Steer, "go", None),
+        Err(Error::Conflict)
+    ));
+}
+
+/// Rendered text Bridge cannot carry ends the instruction as refused and the
+/// orchestrator is told, instead of the event waiting forever.
+#[test]
+fn hand_over_refuses_text_bridge_cannot_carry() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    store.enqueue(&id, "steer", &json!({"text":"go"})).unwrap();
+    let (command, _, _) = store.claim_command(&id).unwrap().unwrap();
+    assert!(
+        !store
+            .hand_over_command(&id, command, InputKind::Steer, "go \u{1b}[0m", None)
+            .unwrap()
+    );
+    let receipt = worker_input::receipt(&store.conn, &id, command).unwrap();
+    assert_eq!(receipt["result"]["accepted"], false);
+    assert_eq!(receipt["result"]["reason"], "refused");
+    assert_eq!(notices(&store, &id).len(), 1);
+    assert!(matches!(
+        begin(&mut store, &id, command),
+        WriteStart::Finished { .. }
+    ));
+}
+
+/// One event is written once: a repeat sees the unfinished write or its stored
+/// result, also when the supervisor that started it is gone.
+#[test]
+fn one_event_starts_one_write() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    assert_eq!(
+        begin(&mut store, &id, command),
+        WriteStart::Started {
+            command_id: command
+        }
+    );
+    drop(store);
+    let mut store = home.store();
+    assert_eq!(begin(&mut store, &id, command), WriteStart::Interrupted);
+    let result = json!({"accepted":true,"evidence":"native_reply"});
+    store.complete_command(&id, command, &result).unwrap();
+    assert_eq!(
+        begin(&mut store, &id, command),
+        WriteStart::Finished { result }
+    );
+    assert!(notices(&store, &id).is_empty());
+}
+
+/// A write that provably sent nothing keeps the command open for Bridge's next
+/// attempt and never returns it to the direct queue.
+#[test]
+fn unsent_write_stays_with_bridge() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    begin(&mut store, &id, command);
+    let unsent = json!({"accepted":false,"reason":"backlog_pressure_unsent"});
+    store.complete_command(&id, command, &unsent).unwrap();
+    assert!(store.claim_command(&id).unwrap().is_none());
+    assert!(notices(&store, &id).is_empty());
+    assert!(matches!(
+        begin(&mut store, &id, command),
+        WriteStart::Started { .. }
+    ));
+}
+
+/// Events of another execution, scope, attempt or command are refused before
+/// anything is recorded, so an old instruction cannot reach a resumed worker.
+#[test]
+fn foreign_events_are_refused() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    let mut request = home.request();
+    request.request_id = Some("second".into());
+    let (other, _) = store
+        .admit(&request, &home.config, &json!({}), None)
+        .unwrap();
+    run(&mut store, &other, "other-attempt");
+    let own = event_id(&id, command);
+    for (run, attempt, event, event_scope, reason) in [
+        (
+            &other,
+            "other-attempt",
+            own.as_str(),
+            None,
+            WriteRefusal::ActorMismatch,
+        ),
+        (
+            &id,
+            ATTEMPT,
+            own.as_str(),
+            Some(scope(&other)),
+            WriteRefusal::ActorMismatch,
+        ),
+        (
+            &id,
+            "other-attempt",
+            own.as_str(),
+            None,
+            WriteRefusal::ActorMismatch,
+        ),
+        (
+            &id,
+            ATTEMPT,
+            &event_id(&id, command + 7),
+            None,
+            WriteRefusal::InvalidRequest,
+        ),
+        (
+            &id,
+            ATTEMPT,
+            "agent-run.input:x",
+            None,
+            WriteRefusal::InvalidRequest,
+        ),
+    ] {
+        assert_eq!(
+            store
+                .begin_command_write(run, attempt, event, event_scope.as_deref())
+                .unwrap(),
+            WriteStart::Refused { reason },
+            "{event}"
+        );
+    }
+    assert!(matches!(
+        begin(&mut store, &id, command),
+        WriteStart::Started { .. }
+    ));
+}
+
+/// A waiting cancellation and an accepted finish win over an unwritten steer.
+#[test]
+fn cancellation_and_finish_stop_a_write() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    let command = handed(&mut store, &id, "go on");
+    store.enqueue(&id, "cancel", &json!({})).unwrap();
+    assert_eq!(
+        begin(&mut store, &id, command),
+        WriteStart::Refused {
+            reason: WriteRefusal::Cancelled
+        }
+    );
+    store
+        .conn
+        .execute("DELETE FROM commands WHERE kind='cancel'", [])
+        .unwrap();
+    let finish = FinishRequest {
+        summary: "done".into(),
+        status: FinishStatus::Done,
+        ..Default::default()
+    };
+    store
+        .accept_worker_finish(&id, ATTEMPT, TOKEN, &finish, 200., FinishGuard::Clean)
+        .unwrap();
+    assert_eq!(
+        begin(&mut store, &id, command),
+        WriteStart::Refused {
+            reason: WriteRefusal::Finished
+        }
+    );
+}
+
+/// The orchestrator hears once about its own steer that failed or may be lost.
+#[test]
+fn undelivered_steer_is_reported_once() {
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("bridge"));
+    run(&mut store, &id, ATTEMPT);
+    for (result, part) in [
+        (
+            json!({"accepted":false,"reason":"native_rejected"}),
+            "did not deliver",
+        ),
+        (
+            json!({"accepted":null,"reason":"native_uncertain"}),
+            "cannot tell whether",
+        ),
+    ] {
+        let command = handed(&mut store, &id, "secret text");
+        store.complete_command(&id, command, &result).unwrap();
+        let sent = notices(&store, &id);
+        let last = sent.last().unwrap();
+        assert!(last.contains(part) && last.contains(&format!("#{command}")));
+        assert!(!last.contains("secret text"));
+    }
+    assert_eq!(notices(&store, &id).len(), 2);
+
+    let home = common::Home::new();
+    let (mut store, id) = launched(&home, Some("direct"));
+    run(&mut store, &id, ATTEMPT);
+    store.enqueue(&id, "steer", &json!({"text":"go"})).unwrap();
+    let (command, _, _) = store.claim_command(&id).unwrap().unwrap();
+    store
+        .complete_command(
+            &id,
+            command,
+            &json!({"accepted":false,"reason":"native_rejected"}),
+        )
+        .unwrap();
+    assert!(
+        notices(&store, &id).is_empty(),
+        "the direct route is unchanged"
+    );
 }

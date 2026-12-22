@@ -3,8 +3,14 @@
 //! An instruction is one `commands` row. Its receipt tells the caller where the
 //! instruction is now and, once it is over, how it ended.
 
-use agent_run_domain::{Error, Result, domain::AgentId, error::invalid};
+use agent_run_domain::{
+    Error, Result,
+    bridge::BridgeOwner,
+    domain::{AgentId, now},
+    error::invalid,
+};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Event that records the input route a supervisor fixed at launch.
@@ -157,4 +163,399 @@ pub fn receipt(conn: &Connection, execution: &AgentId, command: i64) -> Result<V
         receipt["result"] = serde_json::from_str(&result)?;
     }
     Ok(receipt)
+}
+
+/// What an instruction to a live worker is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputKind {
+    /// The orchestrator's `steer`.
+    Steer,
+    /// A service restart warning.
+    Restart,
+    /// The end of a wait the worker declared.
+    Wait,
+    /// The exit of a process the worker registered.
+    Process,
+    /// The result of a native background job.
+    NativeJob,
+    /// A model health question.
+    Health,
+}
+
+impl InputKind {
+    /// Bridge event kind of this instruction.
+    pub fn event_kind(self) -> &'static str {
+        match self {
+            Self::Steer => "agent-run.steer",
+            Self::Restart => "agent-run.restart",
+            Self::Wait => "agent-run.wait",
+            Self::Process => "agent-run.process",
+            Self::NativeJob => "agent-run.native-job",
+            Self::Health => "agent-run.health",
+        }
+    }
+
+    /// Whether Bridge delivers it into an active turn instead of waiting for idle.
+    pub fn urgent(self) -> bool {
+        matches!(self, Self::Steer | Self::Restart)
+    }
+}
+
+/// Instruction handed to Bridge, frozen in the command's `payload_json.bridge`.
+///
+/// Everything except `delivery` never changes after the hand-over, so every
+/// publication of the event is identical.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandedInput {
+    /// Stable event identity from [`event_id`].
+    pub event_id: String,
+    /// Delivery scope of the execution from [`scope`].
+    pub scope: String,
+    /// Subject of the instruction, which also decides its urgency.
+    pub kind: InputKind,
+    /// Exact text Bridge delivers.
+    pub text: String,
+    /// Time in Unix milliseconds after which Bridge must not deliver it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// Publication progress, written only by the broker.
+    #[serde(default)]
+    pub delivery: InputDelivery,
+}
+
+/// Broker's progress in giving one instruction to Bridge.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputDelivery {
+    /// Destination, set once before the first publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<InputTarget>,
+    /// Bridge confirmed custody. From here only Bridge delivers it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
+    /// Why the instruction has not reached Bridge yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<InputWait>,
+}
+
+/// Fixed Bridge deployment and session address of one instruction.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputTarget {
+    /// Bridge deployment and producer identity that publishes the event.
+    pub owner: BridgeOwner,
+    /// Canonical address of the worker's native session.
+    pub address: String,
+}
+
+/// Reason an instruction is still with Agent Run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputWait {
+    /// Bridge does not know the worker's session yet.
+    WaitingForSession,
+    /// Bridge did not take the event; the same event is published again.
+    BridgeUnavailable,
+}
+
+/// Answer to a carrier that asks to write one instruction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WriteStart {
+    /// The start is recorded; the caller must write the input exactly once.
+    Started {
+        /// Command that receives the result.
+        command_id: i64,
+    },
+    /// The instruction is over; nothing may be written.
+    Finished {
+        /// Stored result of the command.
+        result: Value,
+    },
+    /// An earlier write started and left no result; nothing may be written.
+    Interrupted,
+    /// Nothing was recorded and nothing may be written now.
+    Refused {
+        /// Why the execution does not take the instruction.
+        reason: WriteRefusal,
+    },
+}
+
+/// Why an execution does not take an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteRefusal {
+    /// The event belongs to another execution or attempt.
+    ActorMismatch,
+    /// The event names no instruction that was handed to Bridge.
+    InvalidRequest,
+    /// The execution ended or its finish was accepted.
+    Finished,
+    /// A cancellation is waiting.
+    Cancelled,
+}
+
+const EVENT_PREFIX: &str = "agent-run.input:";
+
+/// Returns the Bridge event identity of one command.
+pub fn event_id(execution: &AgentId, command: i64) -> String {
+    format!("{EVENT_PREFIX}{execution}:{command}")
+}
+
+/// Whether an event identity belongs to Agent Run's instructions.
+pub fn is_event_id(event_id: &str) -> bool {
+    event_id.starts_with(EVENT_PREFIX)
+}
+
+/// Returns the Bridge delivery scope of one execution's instructions.
+pub fn scope(execution: &AgentId) -> String {
+    format!("agent-run:input:{execution}")
+}
+
+/// Splits an event identity into its execution and command.
+fn parse_event_id(event_id: &str) -> Option<(&str, i64)> {
+    let (execution, command) = event_id.strip_prefix(EVENT_PREFIX)?.rsplit_once(':')?;
+    Some((execution, command.parse().ok()?))
+}
+
+/// Finds the command of a Bridge event that still waits for its one write.
+///
+/// `Err` holds the answer for an event that may not be written: foreign,
+/// unknown, over, or already started. The inner result is not a failure.
+pub fn find_write(
+    conn: &Connection,
+    execution: &AgentId,
+    event: &str,
+    event_scope: Option<&str>,
+) -> Result<std::result::Result<i64, WriteStart>> {
+    let refused = |reason| Ok(Err(WriteStart::Refused { reason }));
+    let Some((target, command)) = parse_event_id(event) else {
+        return refused(WriteRefusal::InvalidRequest);
+    };
+    if target != execution.as_str() || event_scope.is_some_and(|value| value != scope(execution)) {
+        return refused(WriteRefusal::ActorMismatch);
+    }
+    let Some(row) = CommandRow::read(conn, execution, command)? else {
+        return refused(WriteRefusal::InvalidRequest);
+    };
+    if handed(&row.payload)?.is_none_or(|input| input.event_id != event) {
+        return refused(WriteRefusal::InvalidRequest);
+    }
+    Ok(match row.result {
+        None => Ok(command),
+        Some(_) if row.claimed => Err(WriteStart::Interrupted),
+        Some(result) => Err(WriteStart::Finished { result }),
+    })
+}
+
+/// Reads the handed part of a command payload, if it was handed to Bridge.
+fn handed(payload: &Value) -> Result<Option<HandedInput>> {
+    match payload.get("bridge") {
+        Some(value) => Ok(Some(HandedInput::deserialize(value)?)),
+        None => Ok(None),
+    }
+}
+
+/// One claimed or completed command as the hand-over rules see it.
+struct CommandRow {
+    /// Whether the command still has no final result.
+    claimed: bool,
+    /// Decoded `payload_json`.
+    payload: Value,
+    /// Final result, or the `write_started` marker of a claimed command.
+    result: Option<Value>,
+}
+
+impl CommandRow {
+    /// Reads one instruction; `None` for a pending or foreign command or a cancellation.
+    fn read(conn: &Connection, execution: &AgentId, command: i64) -> Result<Option<Self>> {
+        let row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT state,payload_json,result_json FROM commands \
+                 WHERE id=? AND agent_id=? AND kind<>'cancel' AND state<>'pending'",
+                params![command, execution.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((state, payload, result)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            claimed: state == "claimed",
+            payload: serde_json::from_str(&payload)?,
+            result: result.map(|text| serde_json::from_str(&text)).transpose()?,
+        }))
+    }
+}
+
+/// Stores the handed part of a claimed command.
+fn store_handed(
+    conn: &Connection,
+    command: i64,
+    payload: &mut Value,
+    input: &HandedInput,
+) -> Result<()> {
+    payload["bridge"] = serde_json::to_value(input)?;
+    conn.execute(
+        "UPDATE commands SET payload_json=? WHERE id=? AND state='claimed'",
+        params![serde_json::to_string(payload)?, command],
+    )?;
+    Ok(())
+}
+
+/// Leaves a handed command open after a write that provably sent nothing.
+///
+/// Bridge keeps custody and may try again, so only the write marker is cleared.
+/// Returns false for a command that was not handed to Bridge.
+pub(crate) fn reopen(conn: &Connection, execution: &AgentId, command: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE commands SET result_json=NULL WHERE id=? AND agent_id=? AND state='claimed' \
+         AND json_type(payload_json,'$.bridge')='object'",
+        params![command, execution.as_str()],
+    )? == 1)
+}
+
+/// Tells the bound orchestrator about its steer that Bridge did not deliver.
+///
+/// Runs in the transaction that stores `result`. Direct commands, delivered
+/// instructions and service-made instructions send nothing.
+pub(crate) fn completed(
+    conn: &Connection,
+    execution: &AgentId,
+    command: i64,
+    result: &Value,
+) -> Result<()> {
+    if result["accepted"] == true {
+        return Ok(());
+    }
+    let Some(row) = CommandRow::read(conn, execution, command)? else {
+        return Ok(());
+    };
+    if handed(&row.payload)?.is_none_or(|input| input.kind != InputKind::Steer) {
+        return Ok(());
+    }
+    let reason = result["reason"].as_str().unwrap_or("no reason recorded");
+    let message = if result["accepted"] == false {
+        format!(
+            "Agent Run did not deliver steer #{command}: {reason}. The worker did not receive it."
+        )
+    } else {
+        format!(
+            "Agent Run cannot tell whether steer #{command} reached the worker: {reason}. It will not be sent again. Check the transcript before you repeat it."
+        )
+    };
+    let attempt: Option<String> = conn
+        .query_row(
+            "SELECT id FROM attempts WHERE agent_id=? ORDER BY number DESC LIMIT 1",
+            [execution.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(attempt) = attempt else {
+        return Ok(());
+    };
+    crate::health::risk_notice(
+        conn,
+        execution,
+        &attempt,
+        &format!("steer-{command}"),
+        "worker_input",
+        &message,
+        now(),
+    )
+}
+
+impl crate::Store<'_> {
+    /// Hands one claimed command to Bridge delivery and freezes what it says.
+    ///
+    /// Repeating the identical hand-over is a no-op. Returns false when Bridge
+    /// cannot carry `text`; the command is then completed as refused. A command
+    /// that is not claimed, was handed over differently, or belongs to an
+    /// execution launched on another route is [`Error::Conflict`].
+    pub fn hand_over_command(
+        &mut self,
+        execution: &AgentId,
+        command: i64,
+        kind: InputKind,
+        text: &str,
+        expires_at_ms: Option<u64>,
+    ) -> Result<bool> {
+        let tx = crate::writer::WriteTx::begin(&self.conn)?;
+        let mut row = CommandRow::read(&tx, execution, command)?
+            .filter(|row| row.claimed)
+            .ok_or(Error::Conflict)?;
+        if let Some(input) = handed(&row.payload)? {
+            let same =
+                input.kind == kind && input.text == text && input.expires_at_ms == expires_at_ms;
+            return if same { Ok(true) } else { Err(Error::Conflict) };
+        }
+        if route(&tx, execution)? != Some(Route::Bridge) {
+            return Err(Error::Conflict);
+        }
+        let input = HandedInput {
+            event_id: event_id(execution, command),
+            scope: scope(execution),
+            kind,
+            text: text.into(),
+            expires_at_ms,
+            delivery: InputDelivery::default(),
+        };
+        let problem = bridge_text_problem(text);
+        store_handed(&tx, command, &mut row.payload, &input)?;
+        if let Some(problem) = problem {
+            let result = json!({"accepted":false,"reason":"refused","detail":problem});
+            crate::journal::complete_command_in(&tx, execution, command, &result)?;
+        }
+        tx.commit()?;
+        Ok(problem.is_none())
+    }
+
+    /// Records that `attempt` is about to write the instruction of a Bridge event.
+    ///
+    /// Only [`WriteStart::Started`] allows the write, and an event gets it at most
+    /// once, also after a supervisor crash. The checks and the marker commit
+    /// together, so a finish, a cancellation or a settlement either comes first
+    /// and stops the write or finds it already started.
+    pub fn begin_command_write(
+        &mut self,
+        execution: &AgentId,
+        attempt: &str,
+        event: &str,
+        event_scope: Option<&str>,
+    ) -> Result<WriteStart> {
+        let refused = |reason| Ok(WriteStart::Refused { reason });
+        let tx = crate::writer::WriteTx::begin(&self.conn)?;
+        let command = match find_write(&tx, execution, event, event_scope)? {
+            Ok(command) => command,
+            Err(over) => return Ok(over),
+        };
+        let running: Option<bool> = tx
+            .query_row(
+                "SELECT a.status='running' AND l.finish_json IS NULL FROM attempts t \
+                 JOIN agents a ON a.id=t.agent_id JOIN worker_lifecycle l ON l.attempt_id=t.id \
+                 WHERE t.id=? AND t.agent_id=? AND t.ownership_active=1 AND t.finished_at IS NULL",
+                params![attempt, execution.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match running {
+            None => return refused(WriteRefusal::ActorMismatch),
+            Some(false) => return refused(WriteRefusal::Finished),
+            Some(true) => {}
+        }
+        if self.cancel_pending(execution)? {
+            return refused(WriteRefusal::Cancelled);
+        }
+        let marker = json!({"write_started":{"at":now(),"attempt_id":attempt}});
+        tx.execute(
+            "UPDATE commands SET result_json=? WHERE id=? AND state='claimed' AND result_json IS NULL",
+            params![marker.to_string(), command],
+        )?;
+        tx.commit()?;
+        Ok(WriteStart::Started {
+            command_id: command,
+        })
+    }
 }

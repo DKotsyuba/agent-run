@@ -33,8 +33,25 @@ pub const RETIRED_SETTINGS: [&str; 2] = [
 ];
 /// The actual native harness advertises only this locator; possession grants no authority.
 pub const LOCATOR: &str = "BRIDGE_NATIVE_OWNER_SOCKET";
+/// Child environment name that lists what this owner accepts beyond the six-field request.
+pub const FEATURES: &str = "BRIDGE_NATIVE_OWNER_FEATURES";
+/// [`FEATURES`] value for input into a running turn and for event correlation.
+pub const ACTIVE_INPUT: &str = "active_v1";
 
-/// Exact agreed six-field request; native association must be checked by the owner loop.
+/// The Bridge event behind a request. It correlates and never authorizes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// Publisher of the event.
+    pub producer: String,
+    /// Event identity within that publisher.
+    pub event_id: String,
+    /// Delivery scope that can retire the event, when it was published in one.
+    pub scope: Option<String>,
+}
+
+/// Agreed request: six fields, plus `source` for an owner that advertised
+/// [`ACTIVE_INPUT`]. Native association must be checked by the owner loop.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -48,21 +65,31 @@ pub struct Request {
     pub native_pid: u32,
     /// Bridge sysinfo start time in Unix seconds; full internal ownership tokens remain stronger.
     pub native_start_time: u64,
-    /// Must be true: active-turn steering is not part of this boundary.
+    /// Refuse unless the session is idle. False, which needs [`ACTIVE_INPUT`],
+    /// delivers now into an active or idle session.
     pub wake_only: bool,
+    /// Event correlation; needs [`ACTIVE_INPUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 /// A control-free nonempty protocol identifier of at most 256 UTF-8 bytes.
 pub fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 impl Request {
-    /// Reject malformed identity, active-steer requests and oversized decoded text before any effect.
-    pub fn valid(&self) -> bool {
+    /// Reject malformed identity and oversized decoded text before any effect, and
+    /// active input or event correlation unless this owner advertised `active_input`.
+    pub fn valid(&self, active_input: bool) -> bool {
         valid_id(&self.thread_id)
             && valid_id(&self.call_id)
             && self.native_pid > 1
             && self.native_start_time > 0
-            && self.wake_only
+            && (active_input || (self.wake_only && self.source.is_none()))
+            && self.source.as_ref().is_none_or(|source| {
+                valid_id(&source.producer)
+                    && valid_id(&source.event_id)
+                    && source.scope.as_deref().is_none_or(valid_id)
+            })
             && !self.text.trim().is_empty()
             && self.text.len() <= TEXT_BYTES
     }
@@ -76,7 +103,7 @@ impl Request {
 pub struct Reply {
     /// Original attempt identity; a mismatch never proves acceptance.
     pub call_id: String,
-    /// accepted, known_unsent or unknown.
+    /// accepted, written, known_unsent or unknown.
     pub state: &'static str,
     /// codex_turn, claude_input or opencode_input only for genuine native acknowledgement.
     pub protocol: Option<&'static str>,
@@ -112,6 +139,17 @@ impl Reply {
             call_id: id.into(),
             state: "accepted",
             protocol: Some(protocol),
+            native_id: Some(native.into()),
+            reason: None,
+        }
+    }
+    /// Report a completely written Claude input frame that has no native reply yet.
+    /// Only active input may use it; a wake still needs the replayed frame.
+    pub fn written(id: &str, native: &str) -> Self {
+        Self {
+            call_id: id.into(),
+            state: "written",
+            protocol: Some("claude_input"),
             native_id: Some(native.into()),
             reason: None,
         }
@@ -267,12 +305,14 @@ impl Owner {
     /// Prepare an opt-in endpoint before native spawn, adding its actual locator only to the child environment.
     /// Retired build qualifiers are removed. Missing channel/directory settings clear a forged locator;
     /// partial or unsafe settings fail before a child exists. No executable path or digest admits a caller.
+    /// [`FEATURES`] stays in the child environment only as [`ACTIVE_INPUT`] beside a bound endpoint.
     pub fn prepare(environment: &mut BTreeMap<String, String>) -> Result<Option<Self>> {
         // V2 is not implemented here; never advertise an inherited locator.
         environment.remove("BRIDGE_NATIVE_OWNER_SOCKET_V2");
         for key in RETIRED_SETTINGS {
             environment.remove(key);
         }
+        let active_input = environment.remove(FEATURES).as_deref() == Some(ACTIVE_INPUT);
         if !SETTINGS.iter().any(|key| environment.contains_key(*key)) {
             environment.remove(LOCATOR);
             return Ok(None);
@@ -329,7 +369,7 @@ impl Owner {
                     let mut bytes = vec![0; length];
                     stream.read_exact(&mut bytes).await?;
                     let request: Request = serde_json::from_slice(&bytes)?;
-                    if !request.valid() {
+                    if !request.valid(active_input) {
                         return Err(invalid("native owner request refused"));
                     }
                     trust.verify(&stream, deadline).await?;
@@ -364,6 +404,9 @@ impl Owner {
             }
         });
         environment.insert(LOCATOR.into(), socket.to_string_lossy().into_owned());
+        if active_input {
+            environment.insert(FEATURES.into(), ACTIVE_INPUT.into());
+        }
         Ok(Some(Self {
             incoming,
             transport,
@@ -421,6 +464,7 @@ mod tests {
             native_pid: 42,
             native_start_time: 10,
             wake_only: true,
+            source: None,
         }
     }
     /// Lost ACK retains original acceptance and changed payload cannot repeat an effect.
@@ -468,13 +512,28 @@ mod tests {
     #[test]
     fn wire_is_closed_and_bounded() {
         let r = request();
-        assert!(r.valid());
+        assert!(r.valid(false));
+        assert_eq!(
+            serde_json::to_value(&r).unwrap().as_object().unwrap().len(),
+            6
+        );
+        let mut active = r.clone();
+        active.wake_only = false;
+        let mut named = r.clone();
+        named.source = Some(Source {
+            producer: "agent-run".into(),
+            event_id: "e".into(),
+            scope: None,
+        });
+        for extended in [&active, &named] {
+            assert!(!extended.valid(false));
+            assert!(extended.valid(true));
+        }
+        named.source.as_mut().unwrap().scope = Some("line\nbreak".into());
+        assert!(!named.valid(true));
         let mut bad = r.clone();
-        bad.wake_only = false;
-        assert!(!bad.valid());
-        bad = r.clone();
         bad.text = "x".repeat(TEXT_BYTES + 1);
-        assert!(!bad.valid());
+        assert!(!bad.valid(true));
         let mut value = serde_json::to_value(&r).unwrap();
         value["version"] = 1.into();
         assert!(serde_json::from_value::<Request>(value).is_err());
@@ -692,15 +751,57 @@ mod tests {
         let mut env = BTreeMap::from([
             (LOCATOR.into(), "forged-locator".into()),
             ("BRIDGE_NATIVE_OWNER_SOCKET_V2".into(), "forged-v2".into()),
+            (FEATURES.into(), ACTIVE_INPUT.into()),
         ]);
         assert!(Owner::prepare(&mut env).unwrap().is_none());
         assert!(!env.contains_key(LOCATOR));
+        assert!(!env.contains_key(FEATURES));
         assert!(!env.contains_key("BRIDGE_NATIVE_OWNER_SOCKET_V2"));
         for key in RETIRED_SETTINGS {
             env.insert(key.into(), "retired-setting".into());
         }
         assert!(Owner::prepare(&mut env).unwrap().is_none());
         assert!(RETIRED_SETTINGS.iter().all(|key| !env.contains_key(*key)));
+    }
+    /// Only an owner launched with active input advertises it and takes an active
+    /// request; any other feature value is dropped with the request.
+    #[tokio::test]
+    async fn active_input_needs_the_advertised_feature() {
+        for (value, accepted) in [(ACTIVE_INPUT, true), ("active_v2", false)] {
+            let mut f = Fixture::new();
+            f.environment.insert(FEATURES.into(), value.into());
+            let mut owner = Some(f.owner());
+            assert_eq!(
+                f.environment.get(FEATURES).map(String::as_str),
+                accepted.then_some(ACTIVE_INPUT)
+            );
+            let socket = owner.as_ref().unwrap().socket.clone();
+            let mut active = request();
+            active.wake_only = false;
+            active.source = Some(Source {
+                producer: "agent-run".into(),
+                event_id: "event".into(),
+                scope: Some("scope".into()),
+            });
+            if accepted {
+                let (reply, ()) = tokio::join!(exchange(&socket, &active), async {
+                    let call = Owner::receive(&mut owner).await;
+                    assert!(!call.request.wake_only);
+                    let id = call.request.call_id.clone();
+                    call.answer(Reply::written(&id, "input"));
+                });
+                assert_eq!(reply["state"], "written");
+                assert_eq!(reply["reason"], serde_json::Value::Null);
+            } else {
+                let mut stream = UnixStream::connect(&socket).await.unwrap();
+                let bytes = serde_json::to_vec(&active).unwrap();
+                stream.write_u32_le(bytes.len() as u32).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+                let closed =
+                    tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0])).await;
+                assert!(matches!(closed, Ok(Ok(0)) | Ok(Err(_))));
+            }
+        }
     }
     /// Closed/malformed/oversized frames never hand off and do not poison the next valid connection.
     #[tokio::test]

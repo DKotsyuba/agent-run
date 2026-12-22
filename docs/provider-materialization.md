@@ -110,6 +110,10 @@ Run as the worker, or confuse Run and Bridge peer and ancestry tests.
 | `AGENT_RUN_PROVIDER_TOKEN` (custom gateway) | Harness environment; excluded from tool shells | Not used | Not used |
 | `BRIDGE_NATIVE_OWNER_*` | Unchanged | Unchanged | Unchanged |
 
+`BRIDGE_NATIVE_OWNER_FEATURES` comes only from Agent Run. It drops any inherited
+value and sets `active_v1` beside `BRIDGE_NATIVE_OWNER_SOCKET` only for a launch
+that accepts Bridge input during an active turn.
+
 Before this change both harnesses inherited the worker capability in their own
 environment, and Claude Code passed it on to every Bash command. In system mode
 the supervisor's `AGENT_RUN_SYSTEM_WRITER_SOCKET` and

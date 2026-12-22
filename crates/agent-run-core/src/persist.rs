@@ -32,6 +32,7 @@ use agent_run_domain::{
 use agent_run_platform::{monotonic, process::OwnershipSnapshot, verify::Proof};
 use agent_run_store::{
     ops::{self, JournalFragment, RemoteOp, WriteEnvelope, WriteOp},
+    worker_input::{InputKind, WriteStart},
     writer::StoreReader,
 };
 use serde::de::DeserializeOwned;
@@ -1427,6 +1428,44 @@ impl Persist {
             execution: id.clone(),
             command_id,
             result: result.clone(),
+        })
+        .await
+    }
+
+    /// Hands a claimed command to Bridge delivery with its final text.
+    ///
+    /// False means Bridge cannot carry the text and the command is over as refused.
+    pub async fn hand_over_command(
+        &mut self,
+        id: &AgentId,
+        command_id: i64,
+        input: InputKind,
+        text: &str,
+        expires_at_ms: Option<u64>,
+    ) -> Result<bool> {
+        self.own(id)?;
+        self.critical(ops::HandOverCommand {
+            execution: id.clone(),
+            command_id,
+            input,
+            text: text.into(),
+            expires_at_ms,
+        })
+        .await
+    }
+
+    /// Records the start of the one native write of a Bridge event.
+    pub async fn begin_command_write(
+        &mut self,
+        id: &AgentId,
+        event_id: &str,
+        scope: Option<&str>,
+    ) -> Result<WriteStart> {
+        self.own(id)?;
+        self.critical(ops::BeginCommandWrite {
+            execution: id.clone(),
+            event_id: event_id.into(),
+            scope: scope.map(Into::into),
         })
         .await
     }

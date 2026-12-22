@@ -256,6 +256,8 @@ inventory! {
     142 SettleWorkerWaits "settle_worker_waits" L B n;
     143 SubagentUpsert "subagent_upsert" R N n;
     144 RecordContextSample "record_context_sample" R B n;
+    145 HandOverCommand "hand_over_command" R C y;
+    146 BeginCommandWrite "begin_command_write" R C y;
 }
 
 /// Wire ids of removed inventory rows. They are never reused: a frame naming
@@ -344,6 +346,8 @@ op! {
     EnqueueCommand => Value;
     ClaimCommand => Option<ClaimedCommand>;
     CompleteCommand => ();
+    HandOverCommand => bool;
+    BeginCommandWrite => crate::worker_input::WriteStart;
     ObservedCommandResult => Vec<i64>;
     CompleteTerminalCommands => u64;
     EnqueueNativeWake => bool;
@@ -475,6 +479,8 @@ op_enum! {
         EnqueueCommand,
         ClaimCommand,
         CompleteCommand,
+        HandOverCommand,
+        BeginCommandWrite,
         ObservedCommandResult,
         CompleteTerminalCommands,
         EnqueueNativeWake,
@@ -612,7 +618,7 @@ impl OpKindRef {
             | Self::AllocateNextAttempt
             | Self::ProviderHistory => 2 * MIB,
             Self::SubagentUpsert => MIB,
-            Self::EnqueueCommand => 260 * KIB,
+            Self::EnqueueCommand | Self::HandOverCommand => 260 * KIB,
             Self::FinishTerminal => 512 * KIB,
             Self::RecordQuotaSnapshot
             | Self::PersistCapacitySamples
@@ -688,6 +694,8 @@ impl OpKindRef {
             | Self::LatchNativeExhaustion
             | Self::ClaimCommand
             | Self::CompleteCommand
+            | Self::HandOverCommand
+            | Self::BeginCommandWrite
             | Self::ObservedCommandResult
             | Self::EnqueueNativeWake
             | Self::WorkerTurn

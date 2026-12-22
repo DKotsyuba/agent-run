@@ -8,7 +8,7 @@ use agent_run_domain::{
     error::invalid,
     health::{PingPolicy, PingReply, ReplyState},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -839,24 +839,50 @@ impl Store<'_> {
             |r| r.get(0),
         )?;
         let key = format!("health-{number}-{progress}-{reason}");
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM worker_notifications WHERE agent_id=? AND request_id=?)",
-            params![run.as_str(), key],
-            |r| r.get(0),
-        )?;
-        if exists {
-            return Ok(());
-        }
-        let session: Option<String> = self.conn.query_row(
-            "SELECT orchestrator_session_id FROM agents WHERE id=?",
-            [run.as_str()],
-            |r| r.get(0),
-        )?;
-        self.conn.execute("INSERT INTO events(agent_id,attempt_id,at,kind,data_json) VALUES(?,?,?,'worker_notification',?)",params![run.as_str(),attempt,at,json!({"request_id":key,"kind":"risk","source":"broker_health"}).to_string()])?;
-        let event = self.conn.last_insert_rowid();
-        let id = format!("ntf_{}", uuid::Uuid::new_v4().simple());
-        self.conn.execute("INSERT INTO deliveries(id,agent_id,orchestrator_session_id,terminal_event_seq,state,next_attempt_at) VALUES(?,?,?,?,?,?)",params![id,run.as_str(),session,event,if session.is_some(){"pending"}else{"waiting_binding"},at])?;
-        self.conn.execute("INSERT INTO worker_notifications(delivery_id,agent_id,attempt_id,request_id,kind,message,created_at) VALUES(?,?,?,?,'risk',?,?)",params![id,run.as_str(),attempt,key,format!("Agent Run health check: {reason}. Execution remains active; inspect its health state before continuing or cancelling. No work was discarded."),at])?;
-        Ok(())
+        risk_notice(
+            &self.conn,
+            run,
+            attempt,
+            &key,
+            "broker_health",
+            &format!(
+                "Agent Run health check: {reason}. Execution remains active; inspect its health state before continuing or cancelling. No work was discarded."
+            ),
+            at,
+        )
     }
+}
+
+/// Queues one broker-written risk notice for the bound orchestrator, once per `key`.
+///
+/// Runs in the caller's transaction and uses the worker-report outbox. Without a
+/// bound orchestrator the notice waits for a binding.
+pub(crate) fn risk_notice(
+    conn: &Connection,
+    run: &AgentId,
+    attempt: &str,
+    key: &str,
+    source: &str,
+    message: &str,
+    at: f64,
+) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_notifications WHERE agent_id=? AND request_id=?)",
+        params![run.as_str(), key],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    let session: Option<String> = conn.query_row(
+        "SELECT orchestrator_session_id FROM agents WHERE id=?",
+        [run.as_str()],
+        |r| r.get(0),
+    )?;
+    conn.execute("INSERT INTO events(agent_id,attempt_id,at,kind,data_json) VALUES(?,?,?,'worker_notification',?)",params![run.as_str(),attempt,at,json!({"request_id":key,"kind":"risk","source":source}).to_string()])?;
+    let event = conn.last_insert_rowid();
+    let id = format!("ntf_{}", uuid::Uuid::new_v4().simple());
+    conn.execute("INSERT INTO deliveries(id,agent_id,orchestrator_session_id,terminal_event_seq,state,next_attempt_at) VALUES(?,?,?,?,?,?)",params![id,run.as_str(),session,event,if session.is_some(){"pending"}else{"waiting_binding"},at])?;
+    conn.execute("INSERT INTO worker_notifications(delivery_id,agent_id,attempt_id,request_id,kind,message,created_at) VALUES(?,?,?,?,'risk',?,?)",params![id,run.as_str(),attempt,key,message,at])?;
+    Ok(())
 }

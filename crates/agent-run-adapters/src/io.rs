@@ -296,6 +296,7 @@ impl Process {
         let mut environment = plan.environment.clone();
         let native_owner = if managed {
             environment.remove(crate::native_owner::LOCATOR);
+            environment.remove(crate::native_owner::FEATURES);
             None
         } else {
             crate::native_owner::Owner::prepare(&mut environment).map_err(not_started)?
