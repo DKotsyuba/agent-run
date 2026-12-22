@@ -597,6 +597,7 @@ fn publication_progress_is_monotone() {
                 target,
                 accepted,
                 waiting,
+                ruled_out: false,
             }),
         )
     };
