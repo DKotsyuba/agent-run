@@ -280,8 +280,11 @@ pub async fn spawn_supervisor_with_env(
     let (ready, identity, error) = (bootstrap_fd(), bootstrap_fd(), bootstrap_fd());
     let mut command = Command::new(program);
     command.env_remove("AGENT_RUN_HOME");
+    // A test run inside a managed worker inherits that worker's own launch and
+    // live Bridge owner settings; a fixture supervisor must see neither.
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("AGENT_RUN_") {
+        let text = name.to_string_lossy();
+        if text.starts_with("AGENT_RUN_") || text.starts_with("BRIDGE_NATIVE_OWNER_") {
             command.env_remove(name);
         }
     }
