@@ -350,7 +350,8 @@ mod tests {
         .await;
         assert_eq!(
             (answer.status, answer.code.as_str()),
-            (PullStatus::Unavailable, "restart_failed")
+            (PullStatus::Ok, "restart_failed")
         );
+        assert_eq!(answer.items[0].kind, pull::BIND_ERROR_KIND);
     }
 }
