@@ -387,24 +387,33 @@ async fn broker_ready(home: &Path, child: &mut tokio::process::Child) {
 /// broker replacement and native-session resume path without a paid model.
 #[tokio::test]
 async fn service_restart_resumes_a_cooperative_fake_worker() {
-    service_restart_fake_workers(true, false).await;
+    service_restart_fake_workers(true, false, false).await;
 }
 
 /// A failed manager request resumes the same worker on the original broker.
 #[tokio::test]
 async fn service_restart_recovers_a_fake_worker_after_manager_failure() {
-    service_restart_fake_workers(false, false).await;
+    service_restart_fake_workers(false, false, false).await;
 }
 
 /// Eight captured workers exhaust their initial selection budget and then recover.
 #[tokio::test]
 async fn service_restart_retries_busy_selection_without_duplicate_executions() {
-    service_restart_fake_workers(true, true).await;
+    service_restart_fake_workers(true, true, false).await;
+}
+
+/// The planned resume is refused while Bridge is away with an instruction it may
+/// still hold, and is retried until Bridge is back.
+#[tokio::test]
+async fn service_restart_retries_until_bridge_drops_a_held_instruction() {
+    service_restart_fake_workers(true, false, true).await;
 }
 
 /// Exercise both manager outcomes using only a local fake provider. The busy
-/// batch also includes a permanent refusal that must finish before the retry budget.
-async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
+/// batch also includes a permanent refusal that must finish before the retry
+/// budget. With `held`, the worker leaves an instruction whose Bridge answers
+/// only a few seconds after the new broker is up.
+async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool, held: bool) {
     use agent_run::transport::socket;
     let socket_root = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP")
         .unwrap_or_else(|| std::env::temp_dir().into_os_string());
@@ -515,6 +524,7 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
             .unwrap();
     }
     drop(store);
+    let held_at = held.then(|| held_instruction(&home, &ids[0]));
     let claimed = socket::client(
         &home,
         "_service_restart_claim",
@@ -545,6 +555,11 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool) {
         );
         broker = resident_broker(&home);
         broker_ready(&home, &mut broker).await;
+        if let Some(socket) = &held_at {
+            // Long enough for the first attempts to be refused.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            retiring_bridge(socket);
+        }
     } else {
         let result = socket::client(
             &home,
@@ -8566,8 +8581,9 @@ fn retiring_bridge(socket: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>
                 continue;
             }
             let request = decode_request(line.trim_end().as_bytes()).unwrap();
+            // Anything else gets no answer.
             let Operation::RetireDeliveryScope(params) = &request.operation else {
-                panic!("only retirement is expected");
+                continue;
             };
             closed.lock().unwrap().push(params.scope_key.clone());
             let result = OperationResult::RetireDeliveryScope(RetireResult {
@@ -8592,12 +8608,49 @@ fn retiring_bridge(socket: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>
     retired
 }
 
+/// Configures a Bridge deployment that is not running and leaves execution `id`
+/// what a broker leaves of an instruction published there: a result that does not
+/// say whether it may still arrive. Returns the deployment's socket.
+fn held_instruction(home: &Path, id: &AgentId) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bridge = home.join("bridge");
+    agent_run::fs::private_dir(&bridge).unwrap();
+    let socket = bridge.join("b.sock");
+    let token = bridge.join("publisher");
+    fs::write(&token, "synthetic-publisher-only").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        format!("{config}\n[delivery.bridge]\nregistration_socket={socket:?}\ncore_socket={socket:?}\ntoken_file={token:?}\nhost_id='local'\nclaude_store='parent'\n"),
+    )
+    .unwrap();
+    let payload = serde_json::json!({"text":"old instruction","bridge":{
+        "event_id": format!("agent-run.input:{id}:1"),
+        "scope": format!("agent-run:input:{id}"),
+        "kind": "steer",
+        "text": "old instruction",
+        "delivery": {"accepted": true, "target": {
+            "address": "local/claude-code/parent/session",
+            "owner": {"registration_socket": socket, "core_socket": socket, "token_file": token,
+                      "credential_sha256": "a".repeat(64), "producer": "agent-run"}}}}});
+    agent_run_store::fixture::open(home)
+        .unwrap()
+        .conn
+        .execute(
+            "INSERT INTO commands(agent_id,kind,payload_json,state,result_json,created_at,completed_at) \
+             VALUES(?,'steer',?,'completed','{\"accepted\":null,\"reason\":\"bridge_outcome_unknown\"}',1,2)",
+            rusqlite::params![id.as_str(), payload.to_string()],
+        )
+        .unwrap();
+    socket
+}
+
 /// An execution whose instruction Bridge may still hold is continued only
 /// after Bridge confirms that it dropped it, also on the direct route. A
 /// lineage without such an instruction does not need Bridge at all.
 #[tokio::test]
 async fn provider_resume_waits_until_bridge_drops_earlier_instructions() {
-    use std::os::unix::fs::PermissionsExt;
     let (_temp, home) = home();
     let service = fixture_service(home.clone()).await;
     let mut ids = Vec::new();
@@ -8614,38 +8667,8 @@ async fn provider_resume_waits_until_bridge_drops_earlier_instructions() {
         run_to_end(&home, &id).await;
         ids.push(id);
     }
-    let bridge = home.join("bridge");
-    agent_run::fs::private_dir(&bridge).unwrap();
-    let socket = bridge.join("b.sock");
-    let token = bridge.join("publisher");
-    fs::write(&token, "synthetic-publisher-only").unwrap();
-    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    let config = fs::read_to_string(home.join("config.toml")).unwrap();
-    fs::write(
-        home.join("config.toml"),
-        format!("{config}\n[delivery.bridge]\nregistration_socket={socket:?}\ncore_socket={socket:?}\ntoken_file={token:?}\nhost_id='local'\nclaude_store='parent'\n"),
-    )
-    .unwrap();
-    // What a broker leaves of a published instruction when Bridge stays down.
     let scope = format!("agent-run:input:{}", ids[0]);
-    let payload = serde_json::json!({"text":"old instruction","bridge":{
-        "event_id": format!("agent-run.input:{}:1", ids[0]),
-        "scope": scope,
-        "kind": "steer",
-        "text": "old instruction",
-        "delivery": {"accepted": true, "target": {
-            "address": "local/claude-code/parent/session",
-            "owner": {"registration_socket": socket, "core_socket": socket, "token_file": token,
-                      "credential_sha256": "a".repeat(64), "producer": "agent-run"}}}}});
-    agent_run_store::fixture::open(&home)
-        .unwrap()
-        .conn
-        .execute(
-            "INSERT INTO commands(agent_id,kind,payload_json,state,result_json,created_at,completed_at) \
-             VALUES(?,'steer',?,'completed','{\"accepted\":null,\"reason\":\"bridge_outcome_unknown\"}',1,2)",
-            rusqlite::params![ids[0].as_str(), payload.to_string()],
-        )
-        .unwrap();
+    let socket = held_instruction(&home, &ids[0]);
     let resume = async |id: &AgentId, request_id: &str| {
         let parent = agent_run_store::fixture::open(&home)
             .unwrap()

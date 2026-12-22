@@ -739,15 +739,19 @@ fn ended_worker_without_bridge_is_closed_as_unknown() {
 
 /// Admits an execution that continues the fixture's ended one.
 fn continued(fixture: &Fixture) -> AgentId {
-    let next: AgentId = "ag-20261018-000000-0123456789".parse().unwrap();
+    child_of(fixture, &fixture.id, "ag-20261018-000000-0123456789", 2)
+}
+
+/// Admits execution `id` as number `sequence` of the lineage, continuing `parent`.
+fn child_of(fixture: &Fixture, parent: &AgentId, id: &str, sequence: u32) -> AgentId {
+    let next: AgentId = id.parse().unwrap();
     let store = fixture.store();
     store
         .conn
         .execute_batch(&format!(
-            "CREATE TEMP TABLE next AS SELECT * FROM agents WHERE id='{0}';\
-             UPDATE next SET id='{next}',parent_agent_id='{0}',sequence=2,request_id=NULL,status='created';\
-             INSERT INTO agents SELECT * FROM next;",
-            fixture.id
+            "CREATE TEMP TABLE next AS SELECT * FROM agents WHERE id='{parent}';\
+             UPDATE next SET id='{next}',parent_agent_id='{parent}',sequence={sequence},request_id=NULL,status='created';\
+             INSERT INTO agents SELECT * FROM next;"
         ))
         .unwrap();
     next
@@ -1126,6 +1130,33 @@ fn open_scopes_are_listed_at_a_launch_end_and_then_at_intervals() {
         assert_eq!(
             bridge.with(|state| state.retired.clone()),
             [&fixture.id, &other].map(worker_input::scope)
+        );
+    });
+}
+
+/// The gate walks the whole lineage: an instruction two executions back holds a
+/// continuation as one of the parent would.
+#[test]
+fn an_older_ancestor_keeps_the_gate_closed() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let bridge = Bridge::start(home);
+    hand_over(&mut fixture.store(), &fixture.id, "go on");
+    pass(&fixture);
+    fs::remove_file(&bridge.socket).unwrap();
+    end_execution(&fixture);
+    // Two later executions of the lineage got no instruction and ended.
+    let second = continued(&fixture);
+    end(home, &second);
+    let third = child_of(&fixture, &second, "ag-20261018-000000-123456789a", 3);
+    end(home, &third);
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        let refused = retire_before(&service, &third).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("continuation_unavailable"),
+            "{refused}"
         );
     });
 }
