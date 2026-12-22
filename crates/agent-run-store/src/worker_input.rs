@@ -394,15 +394,15 @@ pub struct OpenInput {
     pub write: OpenWrite,
 }
 
-/// Whether an execution that has not ended uses the Bridge route.
-pub fn bridge_route_live(conn: &Connection) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.status IN ('created','starting','running','cancelling') \
-             AND (SELECT json_extract(e.data_json,'$.route') FROM events e \
-               WHERE e.agent_id=a.id AND e.kind=? ORDER BY e.seq DESC LIMIT 1)='bridge')",
-        )?
-        .query_row([ROUTE_EVENT], |row| row.get(0))?)
+/// Lists the executions that have not ended and use the Bridge route.
+pub fn bridge_launches(conn: &Connection) -> Result<Vec<AgentId>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT a.id FROM agents a WHERE a.status IN ('created','starting','running','cancelling') \
+         AND (SELECT json_extract(e.data_json,'$.route') FROM events e \
+           WHERE e.agent_id=a.id AND e.kind=? ORDER BY e.seq DESC LIMIT 1)='bridge'",
+    )?;
+    let rows = statement.query_map([ROUTE_EVENT], |row| row.get::<_, String>(0))?;
+    rows.map(|row| row?.parse()).collect()
 }
 
 /// Lists the instructions of Bridge launches that the broker still has to end.

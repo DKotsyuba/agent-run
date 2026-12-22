@@ -1077,6 +1077,59 @@ fn each_deployment_confirms_its_own_scope() {
     }
 }
 
+/// The scopes left to close are listed at once when a launch ends and otherwise
+/// only at the status interval, not on every pass.
+#[test]
+fn open_scopes_are_listed_at_a_launch_end_and_then_at_intervals() {
+    let fixture = worker();
+    let home = fixture.temp.path();
+    let bridge = Bridge::start(home);
+    let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+    let mut broker = InputBroker::default();
+    block_on(async {
+        let writer = Harness::start(home);
+        let service = Service::new(home.to_owned()).with_writer(writer.broker());
+        broker.tick(&service).await.unwrap();
+        let mut store = fixture.store();
+        assert!(carry(
+            &mut store,
+            home,
+            &fixture.id,
+            &fixture.attempt,
+            command
+        ));
+        let written = json!({"accepted":true,"evidence":"stdin_written"});
+        store
+            .complete_command(&fixture.id, command, &written)
+            .unwrap();
+        broker.tick(&service).await.unwrap();
+        assert!(bridge.with(|state| state.retired.is_empty()));
+        end_execution(&fixture);
+        broker.tick(&service).await.unwrap();
+        assert_eq!(bridge.with(|state| state.retired.len()), 1, "launch ended");
+
+        // Another ended execution that the broker never saw running.
+        let other = continued(&fixture);
+        store
+            .conn
+            .execute_batch(&format!(
+                "UPDATE agents SET status='failed' WHERE id='{other}';\
+                 INSERT INTO commands(agent_id,kind,payload_json,state,result_json,created_at,completed_at)\
+                 SELECT '{other}',kind,payload_json,state,result_json,created_at,completed_at \
+                 FROM commands WHERE id={command};"
+            ))
+            .unwrap();
+        broker.tick(&service).await.unwrap();
+        assert_eq!(bridge.with(|state| state.retired.len()), 1, "too early");
+        broker.scanned = Instant::now().checked_sub(STATUS_INTERVAL);
+        broker.tick(&service).await.unwrap();
+        assert_eq!(
+            bridge.with(|state| state.retired.clone()),
+            [&fixture.id, &other].map(worker_input::scope)
+        );
+    });
+}
+
 /// With Bridge taken out of the configuration, an ended worker's published
 /// instruction is closed as unknown after the budget, never as not delivered. An
 /// unreadable instruction beside it changes nothing.

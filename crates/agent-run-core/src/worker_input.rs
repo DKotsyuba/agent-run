@@ -21,7 +21,7 @@ use agent_run_store::{
     ops::UpdateInput,
     worker_input::{
         BridgeEnd, HandedInput, InputChange, InputDelivery, InputKind, InputTarget, InputWait,
-        OpenInput, OpenWrite, ROUTE_EVENT, Route, SCOPE_RETIRED_EVENT, bridge_route_live,
+        OpenInput, OpenWrite, ROUTE_EVENT, Route, SCOPE_RETIRED_EVENT, bridge_launches,
         bridge_setting, open_inputs, route, scope, scope_retirement, subject, unretired_scopes,
     },
 };
@@ -160,10 +160,12 @@ pub struct InputBroker {
     ending: HashMap<i64, Instant>,
     /// Unreadable instructions that were reported once.
     reported: HashSet<i64>,
-    /// Last request to close the scopes of an ended execution.
-    retiring: HashMap<AgentId, Instant>,
-    /// The last pass found no Bridge launch running, nothing open and no scope
-    /// left to close.
+    /// Last listing of the scopes left to close.
+    scanned: Option<Instant>,
+    /// Bridge launches running at the last pass.
+    running: HashSet<AgentId>,
+    /// No Bridge launch runs, nothing is open and the last listing found no
+    /// scope left to close.
     quiet: bool,
     /// Runs once between the decision of a change and its storing.
     #[cfg(test)]
@@ -190,31 +192,41 @@ impl InputBroker {
     ///
     /// The pass first asks Bridge to close the delivery scopes of ended
     /// executions, every few seconds until it confirms; these do not count as
-    /// changes.
+    /// changes. It lists them at [`STATUS_INTERVAL`] and at once when a Bridge
+    /// launch ended, not on every pass.
     ///
     /// Without a running Bridge launch, an open instruction or such a scope the
     /// pass only checks for a new launch.
     pub async fn tick(&mut self, service: &Service) -> Result<usize> {
         let quiet = self.quiet;
-        let (live, rows, mut scopes) = service
+        let due = self
+            .scanned
+            .is_none_or(|at| at.elapsed() >= STATUS_INTERVAL);
+        let before = self.running.clone();
+        let (running, rows, listed) = service
             .read(move |store| {
-                let live = bridge_route_live(store.conn())?;
-                if !live && quiet {
-                    return Ok((live, Vec::new(), Vec::new()));
+                let running: HashSet<AgentId> =
+                    bridge_launches(store.conn())?.into_iter().collect();
+                if running.is_empty() && quiet {
+                    return Ok((running, Vec::new(), None));
                 }
                 let rows = open_inputs(store.conn())?;
-                Ok((live, rows, unretired_scopes(store.conn(), None)?))
+                // A launch that ended leaves a scope to close at once.
+                let listed = (due || !before.is_subset(&running))
+                    .then(|| unretired_scopes(store.conn(), None))
+                    .transpose()?;
+                Ok((running, rows, listed))
             })
             .await?;
-        // One more pass follows the end of the last launch.
-        self.quiet = !live && rows.is_empty() && scopes.is_empty();
-        self.retiring
-            .retain(|execution, _| scopes.iter().any(|(open, _)| open == execution));
-        scopes.retain(|(execution, _)| {
-            self.retiring
-                .get(execution)
-                .is_none_or(|at| at.elapsed() >= STATUS_INTERVAL)
-        });
+        // Passes go on until a listing after the last launch finds nothing.
+        self.quiet = running.is_empty()
+            && rows.is_empty()
+            && (quiet || listed.as_ref().is_some_and(Vec::is_empty));
+        self.running = running;
+        if listed.is_some() {
+            self.scanned = Some(Instant::now());
+        }
+        let scopes = listed.unwrap_or_default();
         self.checked
             .retain(|command, _| rows.iter().any(|(open, _)| open == command));
         self.ending
@@ -223,9 +235,6 @@ impl InputBroker {
             return Ok(0);
         }
         let mut pass = Pass::new(service);
-        for (execution, _) in &scopes {
-            self.retiring.insert(execution.clone(), Instant::now());
-        }
         retire_scopes(&mut pass, &scopes).await?;
         let mut open = Vec::new();
         for (command, row) in rows {
@@ -466,7 +475,7 @@ pub(crate) async fn check_restart(service: &Service, request_id: &str) -> Result
                 .conn()
                 .prepare("SELECT 1 FROM service_restarts WHERE request_id=?")?
                 .exists([request])?;
-            Ok(!begun && bridge_route_live(store.conn())?)
+            Ok(!begun && !bridge_launches(store.conn())?.is_empty())
         })
         .await?;
     if !bridged || Pass::new(service).call(bridge::answers).await?.is_some() {

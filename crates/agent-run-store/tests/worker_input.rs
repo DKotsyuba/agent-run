@@ -745,14 +745,25 @@ fn unreadable_instruction_hides_no_other() {
     assert!(
         matches!(&open[..], [(first, Err(_)), (second, Ok(_))] if (*first, *second) == (broken, good))
     );
-    assert!(worker_input::bridge_route_live(&store.conn).unwrap());
+    assert_eq!(
+        worker_input::bridge_launches(&store.conn).unwrap(),
+        std::slice::from_ref(&id)
+    );
     end(&store, &id);
-    assert!(!worker_input::bridge_route_live(&store.conn).unwrap());
+    assert!(
+        worker_input::bridge_launches(&store.conn)
+            .unwrap()
+            .is_empty()
+    );
 
     let home = common::Home::new();
     let (mut store, id) = launched(&home, Some("direct"));
     run(&mut store, &id, ATTEMPT);
-    assert!(!worker_input::bridge_route_live(&store.conn).unwrap());
+    assert!(
+        worker_input::bridge_launches(&store.conn)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A direct launch never enters the broker's list. Its instruction that was
