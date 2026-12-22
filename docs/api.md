@@ -877,8 +877,10 @@ and avoid repeating unrated reminders; a cookie for another session is ignored.
 parsers and confirmation format. `shadow` performs no durable writes or
 mutations in either mode: context is read-only, bindings and restart waits are
 resolved from reads only (so an existing conflicting destination is not
-detected), and no reminder marks are written. A standalone shadow restart
-receipt does not contact the broker. Process status is 0 after a reply line is
+detected), and no reminder marks are written. Reading the store may still create
+an empty `state.db-wal` and create or change `state.db-shm`, SQLite's
+shared-memory index; neither holds data and `state.db` is unchanged. A
+standalone shadow restart receipt does not contact the broker. Process status is 0 after a reply line is
 written, 1 when no valid reply could be written (the stderr diagnostic carries
 no payload), 124 when the request deadline is missed, and 2 for CLI usage or
 local precondition errors.
