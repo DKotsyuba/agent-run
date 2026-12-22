@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.41.0
+
 - `steer` accepts an optional `request_id`. Repeating it with the same text returns the first command's current receipt, including its result once known; other text is refused as `RequestConflict`. The receipt now names the input `route`.
 - Add `delivery.bridge.worker_input = "bridge"`: Agent Bridge delivers `steer`, restart warnings, wait results, process and native job notices and health pings into running Codex, Claude Code and OpenCode workers. The default stays `"direct"` and behaves as before. Every launch records its route in a `worker_input_route` event, and an execution keeps it. Launches without an explicit finish, research-only and IPC-isolated roles, managed attempts and harness environments without native owner settings stay direct (`direct_no_carrier`). `bridge` needs `observation_token_file`, a Bridge release that writes into a running turn and grants for urgent publication, delivery scopes and the `agent-run.*` kinds; `doctor` reports the gaps it can see.
 - On the `bridge` route every instruction ends as delivered, not delivered or unknown (`accepted:null`), and an unknown one is never sent again. One event is written at most once, also across crashes of the supervisor or the service:
@@ -21,6 +23,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 - Fix managed Codex launches being refused on codex-cli 0.177.1, 0.178.0 and 0.179.0. Run now writes the new default-on features `mcp_connection_sharing`, `mcp_lazy_stdio_startup` and `mcp_shared_repl_cwd` disabled for managed launches; features Run does not know are still refused while enabled.
 - A brief hook that does not run is now visible: `memory_brief_v1` records outcome `failed` with reason `hook_failed` (managed Claude launches: non-zero or unsuccessful hook, no hook frame, or no response) or `hooks_disabled` (ordinary Codex whose checkout turns hooks off). The worker continues and the brief is not delivered another way. A managed Claude launch accepts exactly one brief hook start and its matching response before `system/init`, refuses a second hook there, and also records a failed hook after a compaction. Managed homes render the brief hook with a 10 s timeout so that a hanging hook does not fail the launch.
 - Fix `agent-run hook bind --quiet` reporting failures into the host session through stderr and exit 2. It now always prints `{}` and exits 0 and records failures as `hook_bind_failed` in the Run log, or on stderr when the log drops the record. `hook bridge-pull` reports a restart wait that could not be recorded as a `run.bind_error` item instead of `unavailable`. `hook bind` without `--quiet` is unchanged.
+- The release gate prints the last output of a failed acceptance check, so the log names the cause.
 
 ## 0.40.0
 
