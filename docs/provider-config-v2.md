@@ -445,14 +445,28 @@ its lifetime lease; commands use authenticated loopback HTTP. Each lineage
 retains private config/data/cache/state roots and its own native database.
 The selected `native_model` must be an explicit `provider/model` reference.
 
-Qualified versions are exactly **2.3.0** and **2.0.28**. `/api/info` must report
-one of them and the owned child's PID, otherwise the launch refuses before any
-session or input. 2.3.0 is the official release to install (the release asset
-`opencode-linux-x64.tar.gz` for v2.3.0). 2.0.28 stays qualified because its
-protocol and schema were qualified from a source build and existing seals name
-it, but it has no official release binary. A session sealed under one version
-resumes only under that same version; see
-[session continuity](session-continuity.md#opencode-v2-continuation).
+Qualified versions are exactly **2.6.6**, **2.3.0** and **2.0.28**. `/api/info`
+must report one of them and the owned child's PID, otherwise the launch refuses
+before any session or input. Each release is admitted by its exact number after
+its behaviour has been checked; a newer or in-between number is refused. 2.0.28
+stays qualified because its protocol and schema were qualified from a source
+build and existing seals name it, but it has no official release binary. A
+session sealed under one version resumes only under that same version, so a
+session written by 2.3.0 does not continue after the binary is upgraded to
+2.6.6; see [session continuity](session-continuity.md#opencode-v2-continuation).
+
+2.6.6 differs from 2.3.0 where Run depends on it:
+
+- It loads a directory's configuration in the background and meanwhile lists no
+  models, agents or MCP servers. Run waits up to 30 seconds for the admitted
+  model and then for the managed agent before it creates the session.
+- A role without edit permission is not offered the write tools at all; 2.3.0
+  offers them and denies the call.
+- A foreground shell command that outlives its timeout moves to the background
+  and keeps running; 2.3.0 terminates it. Cleanup of the run still ends the
+  whole process tree.
+- Shell commands get additional non-interactive variables, such as `PAGER`,
+  `GIT_EDITOR` and `GIT_TERMINAL_PROMPT`.
 
 The worker capability never enters the `serve` environment: OpenCode would pass
 it to every local MCP server and to its shell tool. It reaches only the worker
@@ -484,7 +498,8 @@ file or Keychain reference; only the selected value reaches child
 `OPENCODE_API_KEY`. Without `opencode_provider`, these existing public and
 Zen key paths are unchanged. Named native logins are unsupported.
 
-Set `opencode_provider` to opt in to an explicit OpenCode 2.3.0 provider.
+Set `opencode_provider` to opt in to an explicit OpenCode provider, available
+with 2.3.0 and 2.6.6.
 Every model must declare `native_model = "provider/model"` with that exact
 provider ID. Both parts accept ASCII letters, digits, dots, underscores and
 hyphens. Bind an enabled account with an environment, private file or Keychain
@@ -533,7 +548,7 @@ reads the reference at launch and puts the value in
 only the `{env:OPENCODE_AGENT_RUN_PROVIDER_API_KEY}` reference, and Run redacts
 the selected value from captured diagnostics and transcript text.
 
-**Owner-accepted credential exposure.** OpenCode 2.3.0 inherits the
+**Owner-accepted credential exposure.** OpenCode (2.3.0 and 2.6.6) inherits the
 `serve` environment into its native shell commands and local MCP servers.
 Those processes can read the key. Clients authenticated to OpenCode's
 loopback provider API can also read the resolved key. A tool that prints the
@@ -550,9 +565,9 @@ OpenCode's own notification mechanism; native inputs and synthetic notifications
 are journaled by stable native IDs. No second background scheduler is added.
 
 Busy detection uses `session.execution.started` plus fresh native idle proof
-(awaitIdle, then an empty inbox); 2.3.0 emits no `session.status` events and
-answers awaitIdle with 204 and no body. Message types and part types Run does not
-journal, such as 2.3.0 `idle` messages and `reasoning` parts, are skipped. After
+(awaitIdle, then an empty inbox); 2.3.0 and 2.6.6 emit no `session.status`
+events and answer awaitIdle with 204 and no body. Message types and part types
+Run does not journal, such as `idle` messages and `reasoning` parts, are skipped. After
 a recorded finish whose native pass is still running, and on cancel, Run
 interrupts the pass and awaits fresh idle proof for at most 5 seconds before
 stopping `serve`, so the session stays settled and can be sealed for resume.

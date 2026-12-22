@@ -208,8 +208,11 @@ remain unsupported. Research and IPC-isolated roles receive no projection.
 Provider materialization derives explicit-finish eligibility from the admitted
 worker-MCP role, preserving the same rule as the compatibility path.
 
-The OpenCode Bridge plugin (qualified with OpenCode 2.0.28; not yet qualified with
-2.3.0) reports lifecycle only. Incoming Bridge messages
+The OpenCode Bridge plugin keeps its own list of accepted OpenCode versions,
+separate from Run's; Bridge 0.12.1 accepts 2.3.0 and 2.6.6 for injected input,
+and both passed Run's live Bridge-input check. Without
+`delivery.bridge.worker_input = "bridge"` the plugin reports lifecycle only and
+incoming Bridge messages
 use the supervisor's existing owner route and native queue admission, with one
 original deadline and no second input scheduler. Context injection and standalone
 OpenCode root return delivery are not qualified by this managed-worker path.

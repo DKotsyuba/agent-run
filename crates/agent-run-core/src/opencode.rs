@@ -631,8 +631,8 @@ fn verify_session(current: &Value, initial: &Value) -> Result<()> {
 
 /// Allows the native default prefix shadowed by our initial wildcard denial,
 /// then the exact frozen rules, followed only by further native denials.
-/// 2.0.28 appends a browser denial after configured agent rules; 2.3.0 appends
-/// `browser *` and `skill browser` denials.
+/// 2.0.28 appends a browser denial after configured agent rules; 2.3.0 and
+/// 2.6.6 append `browser *` and `skill browser` denials.
 fn grant_echo(grants: &[Value], frozen: &[Value]) -> bool {
     !frozen.is_empty()
         && frozen[0] == json!({"action":"*","resource":"*","effect":"deny"})
@@ -694,6 +694,32 @@ async fn verify_model(
     .map_err(|_| invalid("OpenCode did not offer the admitted model before the startup deadline"))?
 }
 
+/// Waits within the startup allowance for the managed role to be listed.
+/// 2.6.6 loads a location in the background and meanwhile answers its catalog
+/// routes with empty lists, so absence may settle; a missing inventory may not.
+async fn managed_agent(
+    client: &Client,
+    query: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Value> {
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            let agents = client
+                .call_until(Method::GET, &format!("/api/agent{query}"), None, deadline)
+                .await?;
+            let rows = data(&agents)
+                .as_array()
+                .ok_or_else(|| invalid("OpenCode agent inventory is missing"))?;
+            if let Some(agent) = rows.iter().find(|row| row["id"] == opencode::AGENT) {
+                return Ok(agent.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| invalid("OpenCode managed agent is unavailable"))?
+}
+
 /// Confirms the loaded managed role and exact configured MCP set before any model input.
 ///
 /// Native connected status follows initialization and tools/list; Code Mode is disabled
@@ -708,13 +734,12 @@ async fn verify_tools(
         "?directory={}",
         opencode::query_value(&directory.to_string_lossy())
     );
-    let agents = client
-        .call(Method::GET, &format!("/api/agent{query}"), None)
-        .await?;
-    let agent = data(&agents)
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["id"] == opencode::AGENT))
-        .ok_or_else(|| invalid("OpenCode managed agent is unavailable"))?;
+    let agent = managed_agent(
+        client,
+        &query,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    )
+    .await?;
     let grants = agent["permissions"]
         .as_array()
         .ok_or_else(|| invalid("OpenCode managed grants are missing"))?;
@@ -890,8 +915,10 @@ async fn run_native(
         .launch
         .environment
         .contains_key(opencode::PROVIDER_KEY_ENV);
-    if mapped && version != "2.3.0" {
-        return Err(invalid("mapped OpenCode providers require OpenCode 2.3.0"));
+    if mapped && !crate::continuity::opencode_mapped_qualified(&version) {
+        return Err(invalid(
+            "mapped OpenCode providers are not qualified for this OpenCode version",
+        ));
     }
     let model =
         opencode::model_with_effort(&plan.native_model, mapped, record.request.effort.as_deref())?;
@@ -1653,7 +1680,7 @@ mod tests {
     /// `/api/info` must name this exact child and one qualified release.
     #[test]
     fn server_version_requires_owned_pid_and_qualified_release() {
-        for version in ["2.0.28", "2.3.0"] {
+        for version in ["2.0.28", "2.3.0", "2.6.6"] {
             assert_eq!(
                 server_version(&json!({"version":version,"pid":42}), 42).unwrap(),
                 version
@@ -1668,6 +1695,44 @@ mod tests {
         ] {
             assert!(server_version(&info, 42).is_err(), "{info}");
         }
+    }
+
+    /// 2.6.6 lists no agents while its location loads: the managed role is
+    /// awaited, never assumed, and a reply without an inventory still refuses.
+    #[tokio::test]
+    async fn managed_agent_waits_for_the_location_to_load() {
+        let query = "?directory=%2Fwork";
+        let route = "/api/agent?directory=%2Fwork";
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(2);
+        let (client, server) = scripted_client(vec![
+            (route, 200, json!({"data":[]})),
+            (route, 200, json!({"data":[{"id":"build"}]})),
+            (
+                route,
+                200,
+                json!({"data":[{"id":opencode::AGENT,"mode":"primary"}]}),
+            ),
+        ])
+        .await;
+        let agent = managed_agent(&client, query, deadline()).await.unwrap();
+        assert_eq!(agent["mode"], "primary");
+        assert_eq!(server.await.unwrap().len(), 3);
+
+        let (client, server) = scripted_client(vec![(route, 200, json!({"data":[]}))]).await;
+        let error = managed_agent(
+            &client,
+            query,
+            tokio::time::Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("managed agent is unavailable"));
+        assert_eq!(server.await.unwrap().len(), 1);
+
+        let (client, server) = scripted_client(vec![(route, 200, json!({}))]).await;
+        let error = managed_agent(&client, query, deadline()).await.unwrap_err();
+        assert!(error.to_string().contains("agent inventory is missing"));
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     /// The implicit default is compatible with legacy sessions. An explicit

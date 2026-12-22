@@ -1,7 +1,7 @@
 //! Opt-in live qualification of the owned OpenCode v2 adapter against a real
 //! OpenCode binary and a free public model.
 //!
-//! Set `AGENT_RUN_LIVE_OPENCODE` to an OpenCode binary (qualified: 2.3.0). The
+//! Set `AGENT_RUN_LIVE_OPENCODE` to a qualified OpenCode binary. The
 //! test builds a disposable Run home with its own resident broker, never the
 //! owner's, and drives start → finish → explicit resume → cancel through the
 //! real CLI/socket boundaries. `AGENT_RUN_LIVE_OPENCODE_MODEL` overrides the
@@ -298,7 +298,22 @@ fn processes_naming(needle: &str) -> Vec<(u32, String, Vec<String>)> {
     found
 }
 
-/// Live 2.3.0 qualification: start → finish "OK" → resume → finish "OK2" →
+/// The version a binary reports for itself, asked in a private home.
+fn reported_version(binary: &Path, home: &Path) -> String {
+    let output = Command::new(binary)
+        .arg("--version")
+        .env_clear()
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.trim()
+        .strip_prefix("opencode v")
+        .unwrap_or_else(|| panic!("unexpected version output: {text:?}"))
+        .to_owned()
+}
+
+/// Live qualification: start → finish "OK" → resume → finish "OK2" →
 /// resume → cancel, with the seal's version recorded, the resume accepted on
 /// the same native session, and no worker capability in any OpenCode process
 /// environment while the worker MCP still authenticates.
@@ -344,7 +359,11 @@ fn opencode_live_start_finish_resume_cancel() {
     let state: Value = serde_json::from_str(&state).unwrap();
     let seal = &state["native_history"]["seal"];
     assert_eq!(seal["harness"], "opencode", "{state}");
-    assert_eq!(seal["sqlite"]["version"], "2.3.0", "{state}");
+    assert_eq!(
+        seal["sqlite"]["version"],
+        reported_version(Path::new(&binary), &live.home),
+        "{state}"
+    );
 
     live.cli(&[
         "resume",

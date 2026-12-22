@@ -184,15 +184,21 @@ The seal records the OpenCode version that wrote the session
 (`sqlite.version`, from `session_v2.version`). Only qualified versions seal, and
 each uses its own schema table:
 
-| Version | Pending input (must be empty for the session) | `session_v2.time_suspended` |
-| --- | --- | --- |
-| 2.0.28 | `session_inbox` and `session_pending` (both required) | known absent; checked if present |
-| 2.3.0 | `session_inbox` (required); `session_pending` known absent, checked if present | required, must be null |
+| Version | Pending input (must be empty for the session) | `session_v2.time_suspended` | `session_v2.doorbell` | Assistant content |
+| --- | --- | --- | --- | --- |
+| 2.0.28 | `session_inbox` and `session_pending` (both required) | known absent; checked if present | known absent; checked if present | `session_message.data.content` |
+| 2.3.0 | `session_inbox` (required); `session_pending` known absent, checked if present | required, must be null | known absent; checked if present | `session_message.data.content` |
+| 2.6.6 | `session_inbox` (required); `session_pending` known absent, checked if present | required, must be null | required, must be false | `session_part` rows, then any older `data.content` |
+
+`doorbell` marks a session that the next server would wake on its own. 2.6.6
+keeps tool calls, text and reasoning in `session_part`: the digest covers those
+rows, every tool in them must be settled, and a row that belongs to another
+session or to no assistant message of this one refuses the seal.
 
 A table or column may be missing only where the session's version is known to
 lack it; anywhere else its absence is an incompatible schema, never an empty
 queue. The semantic digest covers the same selected session columns and full
-projected messages for every version. Columns outside that selection, such as
+projected messages, with their parts, for every version. Columns outside that selection, such as
 2.3.0's `resume_attempts`, do not enter it; a fresh 2.3.0 `serve` on the same
 database left the digest unchanged in live resume checks. A seal written before versions were recorded means 2.0.28, the only
 version that could seal then.
