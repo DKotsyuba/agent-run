@@ -14,15 +14,15 @@ exclude = ["vendor/tokio-rusqlite"]
 resolver = "3"
 
 [workspace.package]
-version = "0.39.10"
+version = "0.40.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.98.1"
 publish = false
 
 [workspace.dependencies]
-# Agent Bridge v0.7.0
-bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "58851e06f64c9fe8e720b68ea4f1131cb847ce44" }
+# Agent Bridge SDK with the Pull v1 protocol.
+bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "901460838842fd0daa569f0d5c1063454f8431b5" }
 # Stack-wide naming rule (adjective + noun from a stable ID); see docs/api.md.
 agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "e9363cfea62b7930267d64bd30245969fb9a88d7" } # tag names-v0.1.0
 jsonschema = { version = "=0.33.0", default-features = false }

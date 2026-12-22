@@ -843,6 +843,59 @@ plus:
 A pending `wait` does not block other requests: run it on its own
 connection and keep issuing calls on another.
 
+### Bridge pull hook and quiet binding
+
+`agent-run hook bridge-pull [--transport codex_queue|claude_uds]` is an opt-in
+Bridge Pull v1 producer for root Codex and Claude Code sessions. It is not
+enabled by default, and Run neither probes older brokers nor assumes a host
+supports it. The command reads exactly one request line from stdin and writes
+exactly one reply line to stdout; Bridge alone delivers any returned items, and
+Run only answers. It never falls back to the legacy hook commands or routes.
+
+The default transport is `codex_queue`; `claude_uds` is the only other value.
+`--transport opencode` and `--quiet` are refused at argument parsing. A request
+must name the harness matching the selected transport, a `root` actor, and a
+non-blank native `session_id` equal to the session in the actor address. Only
+`UserPromptSubmit` (read-only active-agent context and, when configured, unrated
+reminders) and `PostToolUse` for the Run `start`, `resume` or `start_batch`
+tools are applicable. Non-root actors, other events and non-Run tools answer
+`empty`; transport, harness, native-field and session mismatches answer
+`unavailable`. A request grants no authority, and Run reads only `session_id`,
+`turn_id`, `hook_event_name`, `tool_name` and `tool_response` from the native
+object.
+
+With `--broker-socket` (and optional `--broker-uid`), the exchange runs through
+the authenticated operator socket and sends only projected selectors. Otherwise
+it uses the owning user's current local home, with durable binding and
+restart-wait writes going through the resident broker/writer. Both modes compute
+the same answer with shared helpers.
+
+Context answers carry a bounded, opaque, session-bound cookie that Bridge stores
+in its last-delivered state. Run uses it only to resend changed active context
+and avoid repeating unrated reminders; a cookie for another session is ignored.
+`deliver` bindings and restart waits use the existing immutable hook-binding
+parsers and confirmation format. `shadow` performs no durable writes or
+mutations in either mode: context is read-only, bindings and restart waits are
+resolved from reads only (so an existing conflicting destination is not
+detected), and no reminder marks are written. Reading the store may still create
+an empty `state.db-wal` and create or change `state.db-shm`, SQLite's
+shared-memory index; neither holds data and `state.db` is unchanged. A
+standalone shadow restart receipt does not contact the broker. Process status is 0 after a reply line is
+written, 1 when no valid reply could be written (the stderr diagnostic carries
+no payload), 124 when the request deadline is missed, and 2 for CLI usage or
+local precondition errors.
+
+`agent-run hook bind --quiet` is accepted only on `hook bind` and applies to
+both standalone and operator-socket calls; it is refused on `hook context` and
+`hook bridge-pull`. It performs the same bindings as the default hook,
+including independent per-job batch bindings and their successes or failures,
+but prints `{}` on stdout instead of the PostToolUse `hookSpecificOutput`
+context (also for a restart wait). Failures keep their existing stderr
+diagnostics and exit status; a batch with any failed job still prints every
+diagnostic to stderr and exits 2. Without `--quiet`, and on the existing
+`hook context` and `hook bind` commands, payload handling, output, exit behavior
+and OpenCode transport support are unchanged.
+
 ## Typical integration loop
 
 Open a Unix stream socket in the client language, write one compact JSON-RPC

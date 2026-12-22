@@ -6,13 +6,13 @@
 use crate::{
     Error, Result,
     config::Config,
-    domain::{OrchestratorRef, now},
+    domain::{AgentId, OrchestratorRef, now},
     error::invalid,
     state::Store,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,8 @@ const MAX_LISTED_AGENTS: usize = 5;
 /// Most unrated agents one reminder line names (task records v1, section 8.5).
 const MAX_UNRATED: usize = 3;
 const SILENCE_THRESHOLD_SECONDS: f64 = 60.0;
+/// Visible notice when active-agent state cannot be read.
+const ACTIVE_UNAVAILABLE: &str = "Active-agent state unavailable; do not start replacements for existing agents. Retry their stored ids when state is readable.";
 
 /// The visible context outcome for one host turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -75,6 +77,175 @@ pub async fn build_for_hook(
     at: Option<f64>,
 ) -> Result<ContextResult> {
     build_inner(home, reference, at, true).await
+}
+
+/// Read-only active-agent context and unrated reminder for one Bridge pull.
+///
+/// Carries the visible components only; the Pull v1 producer owns their
+/// cookie deduplication, so this view never claims any delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullContext {
+    /// Bounded active-agent text (or the unavailable notice) and its 32-hex
+    /// component key; absent when nothing is active or the budget is zero.
+    pub active: Option<PullComponent>,
+    /// At most one reminder line naming unrated executions not yet named by
+    /// the caller's cookie; absent when disabled, unavailable or not fitting.
+    pub reminder: Option<PullReminder>,
+    /// Every currently eligible unrated execution observed by the bounded
+    /// query, including ones the caller already named, for cookie pruning.
+    pub unrated: Vec<AgentId>,
+    /// Whether `unrated` is every eligible execution of the session (the
+    /// query returned fewer rows than its bound); only then may a caller
+    /// forget a named execution that is absent from it.
+    #[serde(default)]
+    pub unrated_complete: bool,
+}
+
+/// One visible pull component with its stable change key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullComponent {
+    /// Bounded text, at most [`ACTIVE_BLOCK_MAX_CHARS`] code points.
+    pub text: String,
+    /// Stable 32-hex digest of the component's semantic key and slot.
+    pub key: String,
+}
+
+/// The unrated reminder line and the executions it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullReminder {
+    /// Exactly the legacy reminder line for the named executions.
+    pub text: String,
+    /// The executions named by `text`, in reminder order.
+    pub named: Vec<AgentId>,
+}
+
+/// Most reminded executions a pull caller may exclude at once.
+pub const MAX_PULL_REMINDED: usize = 32;
+/// Bound of the pull reminder query: every excludable execution plus one
+/// full reminder line.
+const UNRATED_QUERY_LIMIT: usize = MAX_UNRATED + MAX_PULL_REMINDED;
+
+/// Reads the Bridge pull context without any store mutation.
+///
+/// Uses the legacy hook's configuration, budget, 250 ms cooperative SQL read
+/// deadline, snapshot transaction and component texts. Unrated candidates
+/// already carrying the legacy once-only mark stay excluded; candidates in
+/// `reminded` (at most [`MAX_PULL_REMINDED`], named by an earlier delivered
+/// cookie, as execution id strings) are skipped instead of marked, so deliver and shadow read alike.
+/// An active-state read failure yields the legacy unavailable notice; a
+/// reminder read failure is logged and omits the reminder. Configuration,
+/// open, deadline and validation failures propagate. `at` is finite
+/// nonnegative Unix seconds or absent for the current clock.
+pub fn read_for_pull(
+    home: &Path,
+    reference: &OrchestratorRef,
+    reminded: &BTreeSet<String>,
+    at: Option<f64>,
+) -> Result<PullContext> {
+    let started = Instant::now();
+    reference.validate()?;
+    if reminded.len() > MAX_PULL_REMINDED {
+        return Err(invalid("too many reminded executions"));
+    }
+    let providers = agent_run_config::provider_config::ProviderConfig::load(home).ok();
+    let max_chars = match &providers {
+        Some((config, _)) => config.capacity.context_max_chars,
+        None => Config::load(home)?.capacity.context_max_chars,
+    };
+    if at.is_some_and(|at| !at.is_finite() || at < 0.0) {
+        return Err(invalid("now must be a finite nonnegative number"));
+    }
+    let budget = max_chars.min(CONTEXT_HARD_LIMIT_CHARS);
+    let reminders = providers
+        .as_ref()
+        .is_some_and(|(config, _)| config.stats.enabled_socket().is_some());
+    if budget == 0 {
+        return Ok(PullContext::default());
+    }
+    let read_deadline = started + READ_BUDGET;
+    let now = at.unwrap_or_else(now);
+    let remaining = read_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::Runtime("context read budget exhausted".into()));
+    }
+    let mut store = agent_run_store::writer::StoreReader::open_with(home, remaining)?.into_inner();
+    store
+        .conn
+        .progress_handler(1000, Some(move || Instant::now() >= read_deadline))?;
+    let snapshot = store.conn.unchecked_transaction()?;
+    let active = (|| {
+        let session = store.find_orchestrator_session(reference)?;
+        let agents = match &session {
+            Some(session) => store.active_context(session, now, 1000)?,
+            None => Vec::new(),
+        };
+        Ok::<_, Error>((session, agents))
+    })();
+    // A failed or bound-limited reminder read is incomplete; an unreadable
+    // session is unknown and a missing session has no candidates.
+    let (candidates, unrated_complete) = match active.as_ref() {
+        Ok((Some(session), _)) if reminders => {
+            match agent_run_store::task_records::unrated_candidates(
+                &store.conn,
+                session,
+                now,
+                UNRATED_QUERY_LIMIT,
+            ) {
+                Ok(candidates) => {
+                    let complete = candidates.len() < UNRATED_QUERY_LIMIT;
+                    (candidates, complete)
+                }
+                Err(error) => {
+                    log_failure(&error, None);
+                    (Vec::new(), false)
+                }
+            }
+        }
+        Ok(_) => (Vec::new(), true),
+        Err(_) => (Vec::new(), false),
+    };
+    drop(snapshot);
+    drop(store);
+    let (active_text, active_key) = match active {
+        Ok((_, agents)) => active_block(&agents, now),
+        Err(error) => {
+            log_failure(&error, None);
+            (ACTIVE_UNAVAILABLE.into(), "unavailable".into())
+        }
+    };
+    let active_slot = ACTIVE_BLOCK_MAX_CHARS.min(budget);
+    let active_text = truncate(&active_text, active_slot);
+    let unrated = candidates
+        .iter()
+        .map(|candidate| candidate.execution_id.clone())
+        .collect();
+    let fresh: Vec<_> = candidates
+        .into_iter()
+        .filter(|candidate| !reminded.contains(candidate.execution_id.as_str()))
+        .take(MAX_UNRATED)
+        .collect();
+    let reminder = match agent_run_store::task_records::reminder_line(&fresh) {
+        Some((line, count)) if line.chars().count() + active_text.chars().count() < budget => {
+            Some(PullReminder {
+                text: line,
+                named: fresh[..count]
+                    .iter()
+                    .map(|candidate| candidate.execution_id.clone())
+                    .collect(),
+            })
+        }
+        _ => None,
+    };
+    let active = (!active_text.is_empty()).then(|| PullComponent {
+        key: combine_key("", &digest(&format!("{active_slot}:{active_key}"))),
+        text: active_text,
+    });
+    Ok(PullContext {
+        active,
+        reminder,
+        unrated,
+        unrated_complete,
+    })
 }
 
 /// Records a secret-safe optional-context failure in the existing bounded log.
@@ -196,7 +367,7 @@ async fn build_inner(
         Err(error) => return Err(error),
     };
     let (active_text, active_key) = if active_unavailable {
-        ("Active-agent state unavailable; do not start replacements for existing agents. Retry their stored ids when state is readable.".into(), "unavailable".into())
+        (ACTIVE_UNAVAILABLE.into(), "unavailable".into())
     } else {
         active_block(&agents, now)
     };
@@ -399,4 +570,129 @@ fn digest(value: &str) -> String {
 /// Combines component hashes into the Python-compatible 32-character context key.
 fn combine_key(priority: &str, active: &str) -> String {
     digest(&format!("{priority}::{active}"))[..32].into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Reads one agent's legacy once-only reminder mark.
+    fn mark(home: &Path, id: &AgentId) -> Option<f64> {
+        agent_run_store::fixture::open(home)
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT rate_reminded_at FROM agents WHERE id=?",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The pull read names the same unrated agent as the legacy hook without
+    /// consuming its once-only mark, honours cookie exclusions, and stops once
+    /// the legacy hook has marked it.
+    #[tokio::test]
+    async fn pull_read_keeps_the_reminder_without_marking_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        crate::fs::private_dir(&home).unwrap();
+        let mock = toml::Value::String(home.join("mock").to_string_lossy().into_owned());
+        std::fs::write(
+            home.join("config.toml"),
+            format!("schema_version=1\n[runtimes.mock]\nenabled=true\nadapter='claude'\nbinary='/bin/true'\nhome={mock}\nmodels=['fixture']\nlimits_source='none'\n"),
+        )
+        .unwrap();
+        let config = Config::load(&home).unwrap();
+        agent_run_store::fixture::initialize(&home).unwrap();
+        let reference = OrchestratorRef {
+            transport: "codex_queue".into(),
+            external_session_id: "session-rate".into(),
+            external_turn_id: None,
+        };
+        let mut request: agent_run_domain::domain::StartRequest = serde_json::from_value(
+            json!({"runtime":"mock","model":"fixture","profile":"review","task":"fixture task","workdir":home}),
+        )
+        .unwrap();
+        request.orchestrator = Some(reference.clone());
+        let mut store = agent_run_store::fixture::open(&home).unwrap();
+        let (id, _) = store.admit(&request, &config, &json!({}), None).unwrap();
+        let at = now();
+        store
+            .conn
+            .execute(
+                "UPDATE agents SET status='succeeded',started_at=?1,finished_at=?2,task='Tier: B; done' WHERE id=?3",
+                rusqlite::params![at - 7200.0, at - 3600.0, id.as_str()],
+            )
+            .unwrap();
+        let root: String = store
+            .conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(root_agent_id,''),id) FROM agents WHERE id=?",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(store);
+        let none = BTreeSet::new();
+        let quiet = read_for_pull(&home, &reference, &none, Some(at)).unwrap();
+        assert_eq!(quiet.reminder, None, "reminders need the Stats exporter");
+        std::fs::write(
+            home.join("config.toml"),
+            "schema_version=2\n[stats]\nsocket='/run/agent-stats/read.sock'\nexport=true\n",
+        )
+        .unwrap();
+        let line = format!("Unrated: {root} (fixture, B) — agent-run rate <id> accept|reject");
+        for _ in 0..2 {
+            let read = read_for_pull(&home, &reference, &none, Some(at)).unwrap();
+            assert_eq!(
+                read.reminder,
+                Some(PullReminder {
+                    text: line.clone(),
+                    named: vec![id.clone()],
+                })
+            );
+            assert_eq!(read.unrated, vec![id.clone()]);
+            assert_eq!(read.active, None);
+            assert_eq!(mark(&home, &id), None, "a pull read never marks");
+        }
+        let excluded: BTreeSet<_> = [id.as_str().to_owned()].into();
+        let read = read_for_pull(&home, &reference, &excluded, Some(at)).unwrap();
+        assert_eq!((read.reminder, read.unrated), (None, vec![id.clone()]));
+        let writer = crate::writer_test_harness::Harness::start(&home);
+        let _socket = writer.serve_unix(&home);
+        let legacy = build(&home, &reference, Some(at)).await.unwrap();
+        assert_eq!(legacy.text, line, "legacy and pull name the same reminder");
+        assert!(mark(&home, &id).is_some());
+        let read = read_for_pull(&home, &reference, &none, Some(at)).unwrap();
+        assert_eq!((read.reminder, read.unrated), (None, vec![]));
+    }
+
+    /// A zero budget reads nothing; a missing store is an error for the caller.
+    #[test]
+    fn pull_read_zero_budget_and_unavailable_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        crate::fs::private_dir(&home).unwrap();
+        let reference = OrchestratorRef {
+            transport: "claude_uds".into(),
+            external_session_id: "session".into(),
+            external_turn_id: None,
+        };
+        std::fs::write(
+            home.join("config.toml"),
+            "schema_version=2\n[capacity]\ncontext_max_chars=0\n",
+        )
+        .unwrap();
+        let none = BTreeSet::new();
+        assert_eq!(
+            read_for_pull(&home, &reference, &none, None).unwrap(),
+            PullContext::default()
+        );
+        std::fs::write(home.join("config.toml"), "schema_version=2\n").unwrap();
+        assert!(read_for_pull(&home, &reference, &none, None).is_err());
+        let many: BTreeSet<_> = (0..=MAX_PULL_REMINDED).map(|n| n.to_string()).collect();
+        assert!(read_for_pull(&home, &reference, &many, None).is_err());
+    }
 }

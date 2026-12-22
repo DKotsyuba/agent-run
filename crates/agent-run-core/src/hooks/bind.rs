@@ -10,6 +10,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Confirmation returned once a blocked start's restart wait is recorded.
+pub const RESTART_RECORDED: &str =
+    "agent-run: restart wait recorded; retry after the restart notice.";
+
 /// Native host names accepted by the common normalized lifecycle-hook projection.
 const HOOK_TRANSPORTS: [&str; 3] = ["claude_uds", "codex_queue", "opencode"];
 
@@ -57,18 +61,32 @@ pub async fn bind(
     reference: OrchestratorRef,
     at: f64,
 ) -> Result<BindResult> {
-    bind_with_service(home, agent_id, reference, at, None).await
+    bind_with_service(home, agent_id, reference, at, None, false).await
 }
 
 /// Bind through the resident writer, using API peer evidence when present.
+///
+/// With `shadow`, only reads the execution row and returns the confirmation
+/// that a binding would produce; it submits no write, so a conflicting
+/// existing destination is not detected and `session_id` is empty.
 async fn bind_with_service(
     home: &std::path::Path,
     agent_id: AgentId,
     reference: OrchestratorRef,
     at: f64,
     service: Option<&crate::service::Service>,
+    shadow: bool,
 ) -> Result<BindResult> {
     let row = Store::open(home)?.get(&agent_id)?;
+    if shadow {
+        return Ok(BindResult {
+            name: row.shown_name(),
+            profile: row.request.profile,
+            agent_id: row.root_agent_id,
+            run_id: agent_id,
+            session_id: String::new(),
+        });
+    }
     let binding = agent_run_store::ops::BindOrchestrator {
         execution: agent_id.clone(),
         reference,
@@ -112,16 +130,18 @@ pub async fn run_hook(
     transport: &str,
     at: Option<f64>,
 ) -> Result<BindResult> {
-    run_hook_with_service(home, payload, transport, at, None).await
+    run_hook_with_service(home, payload, transport, at, None, false).await
 }
 
 /// Normalize one hook payload and route the binding through its verified API connection.
+/// With `shadow`, resolves the same execution but performs no write.
 pub(crate) async fn run_hook_with_service(
     home: &std::path::Path,
     payload: &Value,
     transport: &str,
     at: Option<f64>,
     service: Option<&crate::service::Service>,
+    shadow: bool,
 ) -> Result<BindResult> {
     let agent_hint = payload
         .get("agent_id")
@@ -149,6 +169,7 @@ pub(crate) async fn run_hook_with_service(
         normalized.reference,
         at.unwrap_or_else(now),
         service,
+        shadow,
     )
     .await
     .map_err(|error| loud(&agent_id, &error))
@@ -404,6 +425,18 @@ pub async fn run_batch_hook(
     transport: &str,
     service: Option<&crate::service::Service>,
 ) -> Result<Option<BatchBindResult>> {
+    run_batch_hook_mode(home, payload, transport, service, false).await
+}
+
+/// [`run_batch_hook`], or with `shadow` the same per-job resolution and
+/// confirmations computed from reads only, without any binding write.
+pub(crate) async fn run_batch_hook_mode(
+    home: &std::path::Path,
+    payload: &Value,
+    transport: &str,
+    service: Option<&crate::service::Service>,
+    shadow: bool,
+) -> Result<Option<BatchBindResult>> {
     let Some(safe) = batch_hook_payload(payload, transport)? else {
         return Ok(None);
     };
@@ -430,7 +463,7 @@ pub async fn run_batch_hook(
             }
             let execution =
                 crate::agent_identity::resolve_sequence(&Store::open(home)?, &parsed, sequence)?.id;
-            bind_with_service(home, execution, reference.clone(), at, service)
+            bind_with_service(home, execution, reference.clone(), at, service, shadow)
                 .await
                 .map(Some)
         }
@@ -608,7 +641,7 @@ fn collect_ids(value: &Value, field: &str, ids: &mut BTreeSet<String>) -> Result
 }
 
 /// Formats the required host-visible notification-confirmation failure.
-fn loud(agent_id: &str, reason: &(impl std::fmt::Display + ?Sized)) -> Error {
+pub(crate) fn loud(agent_id: &str, reason: &(impl std::fmt::Display + ?Sized)) -> Error {
     Error::Runtime(format!(
         "agent-run: chat notification is NOT confirmed for {agent_id}: {reason}. The agent may still be running; keep this turn alive and recover with agent-run bind."
     ))

@@ -4,6 +4,11 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.40.0
+
+- Add opt-in `agent-run hook bridge-pull [--transport codex_queue|claude_uds]`, a Bridge Pull v1 producer for root Codex and Claude Code sessions. It reads one request line and writes one reply line, answers the same way standalone or through the operator socket without falling back to legacy hook routes, uses an opaque session-bound cookie for changed-only context, and makes `shadow` read-only. OpenCode remains on the existing hook path.
+- Add `agent-run hook bind --quiet`. It performs the same bindings and keeps failures and exit statuses, but prints `{}` instead of host context. Legacy `hook context` and `hook bind` behavior is unchanged.
+
 ## 0.39.10
 
 - Configure a single harness without installing the others. Doctor checks executables only for harnesses referenced by providers.

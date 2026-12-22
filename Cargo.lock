@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-adapters",
  "agent-run-config",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-adapters"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-config",
  "agent-run-domain",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-config"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-domain",
  "agent-run-platform",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-core"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-adapters",
  "agent-run-config",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-domain"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-mcp-names",
  "chrono",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-platform"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-domain",
  "libc",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "agent-run-store"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-config",
  "agent-run-core",
@@ -306,8 +306,8 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bridge-protocol"
-version = "0.9.0"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=58851e06f64c9fe8e720b68ea4f1131cb847ce44#58851e06f64c9fe8e720b68ea4f1131cb847ce44"
+version = "0.10.3"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=901460838842fd0daa569f0d5c1063454f8431b5#901460838842fd0daa569f0d5c1063454f8431b5"
 dependencies = [
  "serde",
  "serde_json",
@@ -316,8 +316,8 @@ dependencies = [
 
 [[package]]
 name = "bridge-sdk"
-version = "0.9.0"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=58851e06f64c9fe8e720b68ea4f1131cb847ce44#58851e06f64c9fe8e720b68ea4f1131cb847ce44"
+version = "0.10.3"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=901460838842fd0daa569f0d5c1063454f8431b5#901460838842fd0daa569f0d5c1063454f8431b5"
 dependencies = [
  "bridge-protocol",
  "serde",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-access"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "fs2",
  "libc",
@@ -2669,7 +2669,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.39.10"
+version = "0.40.0"
 dependencies = [
  "agent-run-config",
  "agent-run-domain",

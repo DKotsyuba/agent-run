@@ -962,7 +962,28 @@ pub enum Hook {
     /// Render context for a user prompt hook.
     Context(HookTransport),
     /// Bind a completed tool invocation from a post-tool hook.
-    Bind(HookTransport),
+    Bind(HookBind),
+    /// Answer one opt-in Bridge Pull v1 request on stdin for a root session.
+    BridgePull(BridgePullArgs),
+}
+
+/// Post-tool binding options.
+#[derive(Args, Debug)]
+pub struct HookBind {
+    #[command(flatten)]
+    pub transport: HookTransport,
+    /// Bind exactly like the default hook but print `{}` instead of host
+    /// context; failures keep their stderr diagnostics and exit status.
+    #[arg(long)]
+    pub quiet: bool,
+}
+
+/// Bridge pull producer options; only Codex and Claude root sessions.
+#[derive(Args, Debug)]
+pub struct BridgePullArgs {
+    /// The delivery transport of the pulling host session.
+    #[arg(long, default_value = "codex_queue", value_parser = ["claude_uds", "codex_queue"])]
+    pub transport: String,
 }
 
 /// Native host transport selection for normalized bind/context hook payloads.
@@ -1893,6 +1914,7 @@ pub fn log_context_failure(home: Option<&Path>, error: &Error) {
 /// socket broker. An explicit operator socket bypasses all local state and
 /// logging, and refuses commands that require local facilities. Long-lived API
 /// and supervisor processes select their own component log before initialization.
+/// `hook bridge-pull` never initializes file logging.
 pub async fn run(cli: Cli) -> Result<i32> {
     if cli.broker_uid.is_some() && cli.broker_socket.is_none() {
         return Err(invalid("--broker-uid requires --broker-socket"));
@@ -1955,8 +1977,18 @@ pub async fn run(cli: Cli) -> Result<i32> {
     };
     // A system supervisor selects its account-private logging home only
     // after authenticating and validating its frozen launch identity.
-    if !matches!(&cli.command, Command::Supervisor { .. })
-        || std::env::var_os("AGENT_RUN_SYSTEM_WRITER_SOCKET").is_none()
+    // A Bridge pull answers before its actor is checked, including shadow and
+    // refused requests, so it never creates log files; its closed diagnostics
+    // stay on stderr.
+    let bridge_pull = matches!(
+        &cli.command,
+        Command::Hook {
+            command: Hook::BridgePull(_)
+        }
+    );
+    if !bridge_pull
+        && (!matches!(&cli.command, Command::Supervisor { .. })
+            || std::env::var_os("AGENT_RUN_SYSTEM_WRITER_SOCKET").is_none())
     {
         agent_run_core::logging::configure(&home, component);
     }
@@ -2548,7 +2580,11 @@ fn restart_hook_payload(payload: &Value, transport: &str) -> Result<Option<Value
 }
 
 /// Reports all batch diagnostics to the host on its blocking stderr channel.
-fn emit_bind_output(mut value: Value, output: &CliOutput) -> Result<i32> {
+/// `quiet` drops the host context so only `{}` reaches stdout.
+fn emit_bind_output(mut value: Value, output: &CliOutput, quiet: bool) -> Result<i32> {
+    if quiet && let Some(object) = value.as_object_mut() {
+        object.remove("hookSpecificOutput");
+    }
     if let Some(object) = value.as_object_mut()
         && let Some(errors) = object.remove("bindingErrors")
     {
@@ -2594,9 +2630,13 @@ async fn run_client_command(
         }
         Command::Restart(args) => return crate::restart::run(broker.as_ref(), &output, args).await,
         Command::Hook { command } => {
-            let (bind, transport) = match command {
-                Hook::Context(transport) => (false, transport.transport),
-                Hook::Bind(transport) => (true, transport.transport),
+            let (bind, quiet, transport) = match command {
+                Hook::Context(transport) => (false, false, transport.transport),
+                Hook::Bind(args) => (true, args.quiet, args.transport.transport),
+                Hook::BridgePull(args) => {
+                    return crate::pull::run(crate::pull::Source::Broker(broker), args.transport)
+                        .await;
+                }
             };
             let result: Result<Value> = async {
                 let input = read_stdin(1024 * 1024)?;
@@ -2636,7 +2676,7 @@ async fn run_client_command(
             }
             .await;
             match result {
-                Ok(value) if bind => return emit_bind_output(value, &output),
+                Ok(value) if bind => return emit_bind_output(value, &output, quiet),
                 Ok(value) => (output)(&value)?,
                 Err(error) if !bind => {
                     hooks::context::log_failure(&error, None);
@@ -3239,10 +3279,19 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
             )?)?;
         }
         Command::Hook { command } => {
+            if let Hook::BridgePull(args) = &command {
+                let source = crate::pull::Source::Local {
+                    home: home.clone(),
+                    broker: dependencies.broker.clone(),
+                };
+                return crate::pull::run(source, args.transport.clone()).await;
+            }
             let input = read_stdin(1024 * 1024)?;
             let payload: Value = serde_json::from_str(&input)
                 .map_err(|_| invalid("hook payload must be a JSON object"))?;
             match command {
+                // Served above without reading a legacy hook payload.
+                Hook::BridgePull(_) => {}
                 Hook::Context(transport) => {
                     let reference =
                         hooks::bind::normalize(&payload, false, &transport.transport)?.reference;
@@ -3254,7 +3303,7 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
                     };
                     (dependencies.output)(&output)?;
                 }
-                Hook::Bind(transport) => {
+                Hook::Bind(HookBind { transport, quiet }) => {
                     if let Some(safe) = restart_hook_payload(&payload, &transport.transport)? {
                         let output = dependencies
                             .broker
@@ -3263,7 +3312,7 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
                                 json!({"payload":safe,"transport":transport.transport}),
                             )
                             .await?;
-                        (dependencies.output)(&output)?;
+                        (dependencies.output)(&if quiet { json!({}) } else { output })?;
                         return Ok(0);
                     }
                     if let Some(batch) =
@@ -3278,13 +3327,16 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
                         return emit_bind_output(
                             hooks::bind::hook_output(&messages, &batch.failures),
                             &dependencies.output,
+                            quiet,
                         );
                     }
                     let result =
                         hooks::bind::run_hook(&home, &payload, &transport.transport, None).await?;
-                    (dependencies.output)(
-                        &json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":result.message()}}),
-                    )?;
+                    (dependencies.output)(&if quiet {
+                        json!({})
+                    } else {
+                        json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":result.message()}})
+                    })?;
                 }
             }
         }
@@ -3684,6 +3736,52 @@ mod login_selection_tests {
         assert_eq!(safe["session_id"], "chat");
         assert_eq!(safe["tool_response"]["agent_run_restart_id"], 7);
         assert!(!safe.to_string().contains("private task"));
+    }
+
+    /// `--quiet` exists only on `hook bind` and never prints host context,
+    /// while batch failures keep their blocking exit status.
+    #[test]
+    fn quiet_bind_is_bind_only_and_prints_no_context() {
+        use clap::Parser;
+        let parse = |args: &[&str]| super::Cli::try_parse_from(args.iter().copied());
+        let quiet = parse(&["agent-run", "hook", "bind", "--quiet"]).unwrap();
+        assert!(matches!(
+            quiet.command,
+            super::Command::Hook {
+                command: super::Hook::Bind(super::HookBind { quiet: true, .. })
+            }
+        ));
+        assert!(parse(&["agent-run", "hook", "context", "--quiet"]).is_err());
+        assert!(parse(&["agent-run", "hook", "bridge-pull", "--quiet"]).is_err());
+        assert!(
+            parse(&[
+                "agent-run",
+                "hook",
+                "bridge-pull",
+                "--transport",
+                "opencode"
+            ])
+            .is_err()
+        );
+        let printed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = printed.clone();
+        let output: super::CliOutput = std::sync::Arc::new(move |value: &serde_json::Value| {
+            sink.lock().unwrap().push(value.clone());
+            Ok(())
+        });
+        let bound = agent_run_core::hooks::bind::hook_output(&["bound".into()], &[]);
+        let failed =
+            agent_run_core::hooks::bind::hook_output(&["bound".into()], &["failed".into()]);
+        assert_eq!(
+            super::emit_bind_output(bound.clone(), &output, true).unwrap(),
+            0
+        );
+        assert_eq!(super::emit_bind_output(failed, &output, true).unwrap(), 2);
+        assert_eq!(super::emit_bind_output(bound, &output, false).unwrap(), 0);
+        let printed = printed.lock().unwrap();
+        assert_eq!(printed[0], serde_json::json!({}));
+        assert_eq!(printed[1], serde_json::json!({}));
+        assert!(printed[2]["hookSpecificOutput"]["additionalContext"] == "bound");
     }
 
     /// A provider label that is another binding's global ID is ambiguous;

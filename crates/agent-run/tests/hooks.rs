@@ -2,16 +2,20 @@
 use crate::test_broker;
 
 use agent_run::{
-    cli::{Bind, Cli, Command, Context, Hook, HookTransport},
+    cli::{Bind, Cli, Command, Context, Hook, HookBind, HookTransport},
     config::Config,
     domain::StartRequest,
+};
+use bridge_sdk::pull::{
+    PullCookieUpdate, PullReplyV1, PullStatus, decode_pull_reply, decode_pull_request,
+    encode_pull_request,
 };
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
     io::Write,
     path::Path,
-    process::{Command as ProcessCommand, Stdio},
+    process::{Command as ProcessCommand, Output, Stdio},
 };
 use tempfile::tempdir;
 
@@ -116,7 +120,7 @@ fn python_context_cli_and_hook_parser_accept_only_host_transports() {
     let hook = Cli::try_parse_from(["agent-run", "hook", "bind", "--transport", "codex_queue"])
         .expect("Python-compatible hook parser");
     assert!(
-        matches!(hook.command, Command::Hook { command: Hook::Bind(HookTransport { transport }) } if transport == "codex_queue")
+        matches!(hook.command, Command::Hook { command: Hook::Bind(HookBind { transport: HookTransport { transport }, .. }) } if transport == "codex_queue")
     );
     assert!(Cli::try_parse_from(["agent-run", "hook", "context", "--transport", "other"]).is_err());
 }
@@ -164,4 +168,490 @@ async fn python_hook_context_injects_once_then_returns_an_empty_object() {
             .starts_with("Active agents (1)")
     );
     assert_eq!(second, json!({}));
+}
+
+/// Pull hooks accept only Codex and Claude transports and refuse opencode strictly.
+#[test]
+fn pull_hook_cli_refuses_unsupported_transport() {
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_agent-run"))
+        .args(["hook", "bridge-pull", "--transport", "opencode"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("pull hook CLI parser");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).expect("strict CLI error JSON");
+    assert_eq!(error["error"]["type"], "ValidationError");
+    let message = error["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("opencode"), "{message}");
+    assert!(
+        message.contains("codex_queue") && message.contains("claude_uds"),
+        "{message}"
+    );
+}
+
+/// Admits one more durable fixture agent into an existing synthetic home.
+fn admit_agent(home: &Path, task: &str) -> String {
+    let config = Config::load(home).expect("fake config loads");
+    let request: StartRequest = serde_json::from_value(
+        json!({"runtime":"mock","model":"fixture","profile":"review","task":task,"workdir":home}),
+    )
+    .expect("fake request");
+    let (id, _) = agent_run_store::fixture::open(home)
+        .expect("store")
+        .admit(&request, &config, &json!({}), None)
+        .expect("fake admission");
+    id.to_string()
+}
+
+/// Finishes one fixture execution as failed so binding owns a completion notice.
+fn finish_agent(home: &Path, agent_id: &str) {
+    let id: agent_run::domain::AgentId = agent_id.parse().expect("agent id");
+    let mut store = agent_run_store::fixture::open(home).expect("store");
+    store.running(&id, 4242).expect("running");
+    store
+        .finish(
+            &id,
+            &agent_run::domain::Outcome::failure("synthetic_cli_fixture"),
+            None,
+            None,
+        )
+        .expect("finish");
+}
+
+/// Runs one real hook CLI invocation with extra flags and captured streams.
+fn hook_output(home: &Path, args: &[&str], payload: &Value) -> Output {
+    let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_agent-run"))
+        .args(["--home", home.to_str().expect("UTF-8 temp path"), "hook"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("hook subprocess");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(payload.to_string().as_bytes())
+        .expect("hook payload");
+    child.wait_with_output().expect("hook output")
+}
+
+/// Asserts one quiet hook succeeded and wrote exactly an empty JSON object.
+fn assert_quiet_ok(output: &Output) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), b"{}\n");
+}
+
+/// Extracts the strict CLI error message rendered on stderr.
+fn cli_error(output: &Output) -> String {
+    let value: Value = serde_json::from_slice(&output.stderr).expect("strict CLI error JSON");
+    value["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned()
+}
+
+/// Durable binding facts whose equality proves no duplicate side effects.
+#[derive(Debug, PartialEq)]
+struct Binding {
+    session: Option<String>,
+    sessions: Vec<(String, String, Option<String>)>,
+    deliveries: Vec<String>,
+}
+
+/// Reads one execution's binding, session rows and completion deliveries.
+fn binding(home: &Path, agent_id: &str, session: &str) -> Binding {
+    let store = agent_run_store::fixture::open(home).expect("store");
+    let bound = store
+        .conn
+        .query_row(
+            "SELECT orchestrator_session_id FROM agents WHERE id=?",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .expect("bound session");
+    let mut session_query = store
+        .conn
+        .prepare("SELECT id,transport,external_turn_id FROM orchestrator_sessions WHERE external_session_id=? ORDER BY id")
+        .expect("session query");
+    let sessions = session_query
+        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("session rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("sessions");
+    let mut delivery_query = store
+        .conn
+        .prepare("SELECT id FROM deliveries WHERE agent_id=? ORDER BY id")
+        .expect("delivery query");
+    let deliveries = delivery_query
+        .query_map([agent_id], |row| row.get(0))
+        .expect("delivery rows")
+        .collect::<Result<Vec<String>, _>>()
+        .expect("deliveries");
+    Binding {
+        session: bound,
+        sessions,
+        deliveries,
+    }
+}
+
+/// Runs one deliver Pull v1 PostToolUse request on a synthetic home.
+fn pull_bind(home: &Path, session: &str, response: &Value) -> PullReplyV1 {
+    let frame = json!({"protocol":"bridge.pull.v1","request_id":"quiet-pull","mode":"deliver","deadline_ms":5000,"max_bytes":16384,"event":{"name":"PostToolUse"},"actor":{"address":format!("local/codex/codex-main/{session}"),"harness":"codex","role":"root","context_gen":1},"native":{"hook_event_name":"PostToolUse","session_id":session,"tool_name":"mcp__agent-run__start","tool_response":response}});
+    let request = decode_pull_request(&serde_json::to_vec(&frame).unwrap()).expect("pull request");
+    let mut line = encode_pull_request(&request).expect("pull request frame");
+    line.push(b'\n');
+    let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_agent-run"))
+        .args([
+            "--home",
+            home.to_str().expect("UTF-8 temp path"),
+            "hook",
+            "bridge-pull",
+            "--transport",
+            "codex_queue",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("pull subprocess");
+    child
+        .stdin
+        .take()
+        .expect("pull stdin")
+        .write_all(&line)
+        .expect("pull request");
+    let output = child.wait_with_output().expect("pull output");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::str::from_utf8(&output.stdout).expect("UTF-8 pull stdout");
+    let reply = text.strip_suffix('\n').expect("one pull reply line");
+    assert!(!reply.contains('\n'), "pull reply must be one line");
+    decode_pull_reply(reply.as_bytes(), &request).expect("valid Pull v1 reply")
+}
+
+/// Asserts one binding Pull item, counters and kept cookie, returning its text.
+fn assert_pull_binding(
+    reply: &PullReplyV1,
+    kind: &str,
+    code: &str,
+    bound: u64,
+    errors: u64,
+) -> String {
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Ok, code)
+    );
+    assert_eq!(reply.diag.counters.get("bound"), Some(&bound));
+    assert_eq!(reply.diag.counters.get("errors"), Some(&errors));
+    assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, kind);
+    let text = reply.items[0].text.as_str().to_owned();
+    assert!(!text.is_empty());
+    text
+}
+
+/// Counts recorded restart recipients for one exact session.
+fn restart_recipients(home: &Path, restart: i64, session: &str) -> i64 {
+    let store = agent_run_store::fixture::open(home).expect("store");
+    store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM service_restart_recipients WHERE restart_id=? AND external_session_id=?",
+            rusqlite::params![restart, session],
+            |row| row.get(0),
+        )
+        .expect("restart recipients")
+}
+
+/// One in-process synthetic API broker bound to a test home's api.sock.
+struct SyntheticBroker {
+    server: tokio::task::JoinHandle<agent_run::Result<()>>,
+    client: agent_run::transport::socket::BrokerClient,
+}
+
+impl SyntheticBroker {
+    /// Starts the broker and waits until the private socket answers ping.
+    async fn start(home: &Path) -> Self {
+        let path = home.to_path_buf();
+        let server = tokio::spawn(async move { agent_run::transport::socket::serve(&path).await });
+        let client = agent_run::transport::socket::BrokerClient::new(home.join("api.sock"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while client.call("ping", None).await.is_err() {
+                assert!(!server.is_finished(), "synthetic broker exited before ping");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("synthetic broker readiness");
+        Self { server, client }
+    }
+
+    /// Aborts the test-owned broker and waits for the task to end.
+    async fn stop(self) {
+        self.server.abort();
+        let _ = self.server.await;
+    }
+}
+
+/// Quiet bind works without Bridge, persists once and keeps errors loud.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_bind_without_bridge_persists_binding_and_preserves_errors() {
+    let (home, id) = fake_agent_home();
+    assert!(
+        Config::load(home.path())
+            .expect("config")
+            .delivery
+            .bridge
+            .is_none()
+    );
+    finish_agent(home.path(), &id);
+    let broker = test_broker::TestBroker::start(home.path()).await;
+    let payload = json!({"session_id":"quiet-session","hook_event_name":"PostToolUse","tool_response":{"agent_id":id}});
+    let output = hook_output(
+        home.path(),
+        &["bind", "--quiet", "--transport", "codex_queue"],
+        &payload,
+    );
+    assert_quiet_ok(&output);
+    let bound = binding(home.path(), &id, "quiet-session");
+    assert!(bound.session.is_some());
+    assert_eq!(bound.sessions.len(), 1);
+    assert_eq!(bound.deliveries.len(), 1);
+    let repeated = hook_output(
+        home.path(),
+        &["bind", "--transport", "codex_queue", "--quiet"],
+        &payload,
+    );
+    assert_quiet_ok(&repeated);
+    assert_eq!(binding(home.path(), &id, "quiet-session"), bound);
+
+    let conflict = json!({"session_id":"other-session","hook_event_name":"PostToolUse","tool_response":{"agent_id":id}});
+    let failed = hook_output(
+        home.path(),
+        &["bind", "--quiet", "--transport", "codex_queue"],
+        &conflict,
+    );
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(failed.stdout.is_empty());
+    assert!(cli_error(&failed).contains("NOT confirmed"));
+    assert_eq!(binding(home.path(), &id, "quiet-session"), bound);
+    assert!(
+        binding(home.path(), &id, "other-session")
+            .sessions
+            .is_empty()
+    );
+
+    let reply = pull_bind(home.path(), "other-session", &json!({"agent_id":id}));
+    assert!(
+        assert_pull_binding(&reply, "run.bind_error", "bind_failed", 0, 1)
+            .contains("NOT confirmed")
+    );
+    assert_eq!(binding(home.path(), &id, "quiet-session"), bound);
+    assert!(
+        binding(home.path(), &id, "other-session")
+            .sessions
+            .is_empty()
+    );
+    broker.stop().await;
+}
+
+/// Quiet bind and deliver Pull preserve one binding in both operation orders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_bind_and_deliver_pull_share_binding_in_both_orders() {
+    for quiet_first in [true, false] {
+        let (home, id) = fake_agent_home();
+        finish_agent(home.path(), &id);
+        let broker = test_broker::TestBroker::start(home.path()).await;
+        let session = if quiet_first {
+            "quiet-first"
+        } else {
+            "pull-first"
+        };
+        let payload = json!({"session_id":session,"hook_event_name":"PostToolUse","tool_response":{"agent_id":id}});
+        let (before, after) = if quiet_first {
+            let quiet = hook_output(
+                home.path(),
+                &["bind", "--quiet", "--transport", "codex_queue"],
+                &payload,
+            );
+            assert_quiet_ok(&quiet);
+            let before = binding(home.path(), &id, session);
+            let reply = pull_bind(home.path(), session, &json!({"agent_id":id}));
+            assert!(assert_pull_binding(&reply, "run.bind", "bound", 1, 0).contains("is bound"));
+            (before, binding(home.path(), &id, session))
+        } else {
+            let reply = pull_bind(home.path(), session, &json!({"agent_id":id}));
+            assert!(assert_pull_binding(&reply, "run.bind", "bound", 1, 0).contains("is bound"));
+            let before = binding(home.path(), &id, session);
+            let quiet = hook_output(
+                home.path(),
+                &["bind", "--transport", "codex_queue", "--quiet"],
+                &payload,
+            );
+            assert_quiet_ok(&quiet);
+            (before, binding(home.path(), &id, session))
+        };
+        assert!(before.session.is_some());
+        assert_eq!(before.sessions.len(), 1);
+        assert_eq!(before.deliveries.len(), 1);
+        assert_eq!(after, before);
+        broker.stop().await;
+    }
+}
+
+/// Quiet batch binding preserves per-job errors and idempotent side effects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiet_batch_bind_preserves_errors_and_is_idempotent() {
+    let (home, first) = fake_agent_home();
+    let second = admit_agent(home.path(), "second fake task");
+    finish_agent(home.path(), &first);
+    finish_agent(home.path(), &second);
+    let broker = test_broker::TestBroker::start(home.path()).await;
+    let session = "batch-quiet";
+    let missing = "ag-20200101-000000-0000000001";
+    let batch = |jobs: Value| {
+        hook_output(
+            home.path(),
+            &["bind", "--quiet", "--transport", "codex_queue"],
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": session,
+                "tool_name": "mcp__agent-run__start_batch",
+                "tool_response": {"jobs": jobs},
+            }),
+        )
+    };
+    let partial = batch(json!([
+        {"agent_id": &first, "sequence": 1},
+        {"agent_id": missing, "sequence": 1}
+    ]));
+    assert_eq!(partial.status.code(), Some(2));
+    assert_eq!(partial.stdout.as_slice(), b"{}\n");
+    let stderr = String::from_utf8_lossy(&partial.stderr);
+    assert!(
+        stderr.contains("binding confirmed for 1 job(s)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("NOT confirmed for {missing}")),
+        "{stderr}"
+    );
+    let first_bound = binding(home.path(), &first, session);
+    assert!(first_bound.session.is_some());
+    assert_eq!(
+        (first_bound.sessions.len(), first_bound.deliveries.len()),
+        (1, 1)
+    );
+    assert_eq!(binding(home.path(), &second, session).session, None);
+
+    let jobs = json!([
+        {"agent_id": &first, "sequence": 1},
+        {"agent_id": &second, "sequence": 1}
+    ]);
+    let success = batch(jobs.clone());
+    assert_quiet_ok(&success);
+    let first_success = binding(home.path(), &first, session);
+    let second_success = binding(home.path(), &second, session);
+    assert!(first_success.session.is_some());
+    assert_eq!(first_success.session, second_success.session);
+    assert_eq!(first_success.sessions.len(), 1);
+    assert_eq!(
+        (
+            first_success.deliveries.len(),
+            second_success.deliveries.len()
+        ),
+        (1, 1)
+    );
+    let repeated = batch(jobs);
+    assert_quiet_ok(&repeated);
+    assert_eq!(binding(home.path(), &first, session), first_success);
+    assert_eq!(binding(home.path(), &second, session), second_success);
+    broker.stop().await;
+}
+
+/// Restart quiet Bind and deliver Pull record once or refuse without broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_quiet_and_deliver_pull_record_once_or_refuse_unavailable_broker() {
+    let (home, _) = fake_agent_home();
+    let broker = SyntheticBroker::start(home.path()).await;
+    let restart = broker
+        .client
+        .call(
+            "_service_restart_begin",
+            Some(json!({"request_id": "quiet-restart"})),
+        )
+        .await
+        .expect("restart begin")["restart_id"]
+        .as_i64()
+        .expect("restart id");
+    let quiet_payload = json!({"hook_event_name":"PostToolUse","session_id":"restart-quiet","tool_response":{"accepted":false,"agent_run_restart_id":restart}});
+    let quiet = hook_output(
+        home.path(),
+        &["bind", "--quiet", "--transport", "codex_queue"],
+        &quiet_payload,
+    );
+    assert_quiet_ok(&quiet);
+    assert_eq!(restart_recipients(home.path(), restart, "restart-quiet"), 1);
+    let repeated = hook_output(
+        home.path(),
+        &["bind", "--transport", "codex_queue", "--quiet"],
+        &quiet_payload,
+    );
+    assert_quiet_ok(&repeated);
+    assert_eq!(restart_recipients(home.path(), restart, "restart-quiet"), 1);
+
+    let response = json!({"accepted":false,"agent_run_restart_id":restart});
+    let reply = pull_bind(home.path(), "restart-pull", &response);
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Ok, "restart_recorded")
+    );
+    assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "run.restart");
+    assert_eq!(
+        reply.items[0].text.as_str(),
+        "agent-run: restart wait recorded; retry after the restart notice."
+    );
+    assert_eq!(restart_recipients(home.path(), restart, "restart-pull"), 1);
+    let repeated_reply = pull_bind(home.path(), "restart-pull", &response);
+    assert_eq!(
+        (repeated_reply.status, repeated_reply.diag.code.as_str()),
+        (PullStatus::Ok, "restart_recorded")
+    );
+    assert_eq!(restart_recipients(home.path(), restart, "restart-pull"), 1);
+    broker.stop().await;
+
+    let (down, _) = fake_agent_home();
+    let response = json!({"accepted":false,"agent_run_restart_id":7});
+    let quiet_down = hook_output(
+        down.path(),
+        &["bind", "--quiet", "--transport", "codex_queue"],
+        &json!({"hook_event_name":"PostToolUse","session_id":"restart-down","tool_response":response}),
+    );
+    assert_eq!(quiet_down.status.code(), Some(2));
+    assert!(quiet_down.stdout.is_empty());
+    assert!(cli_error(&quiet_down).contains("BrokerUnavailable"));
+    assert_eq!(restart_recipients(down.path(), 7, "restart-down"), 0);
+    let reply = pull_bind(down.path(), "restart-down", &response);
+    assert_eq!(
+        (reply.status, reply.diag.code.as_str()),
+        (PullStatus::Unavailable, "restart_failed")
+    );
+    assert!(reply.items.is_empty());
+    assert_eq!(reply.cookie, PullCookieUpdate::Keep);
+    assert_eq!(restart_recipients(down.path(), 7, "restart-down"), 0);
 }

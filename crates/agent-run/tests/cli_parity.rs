@@ -230,6 +230,7 @@ fn python_cli_spec_command_surface_is_present() {
                 ],
             ),
             "bind" => (&[], &["--run-id"]),
+            "hook bind" => (&[], &["--quiet"]),
             "cancel" | "steer" | "answer" | "delivery status" => (&[], &["--run-id"]),
             "agents" => (&[], &["--follow"]),
             _ => (&[], &[]),
@@ -537,9 +538,9 @@ fn python_mcp_command_is_reserved() {
 fn hook_transport(cli: &Cli) -> &str {
     match &cli.command {
         agent_run::cli::Command::Hook { command } => match command {
-            agent_run::cli::Hook::Context(hook) | agent_run::cli::Hook::Bind(hook) => {
-                &hook.transport
-            }
+            agent_run::cli::Hook::Context(hook) => &hook.transport,
+            agent_run::cli::Hook::Bind(hook) => &hook.transport.transport,
+            agent_run::cli::Hook::BridgePull(hook) => &hook.transport,
         },
         other => panic!("expected a hook command, got {other:?}"),
     }
