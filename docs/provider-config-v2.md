@@ -929,10 +929,19 @@ enabled = true                           # false turns the brief off
 budget_bytes = 1800                      # --budget passed to the tool, 128–16384
 binary = "/usr/local/bin/agent-memory"   # absolute path
 timeout_ms = 2000                        # bound of one invocation, 100–10000
+delivery = "run"                         # "run" (legacy direct path) or "bridge"
+# pull_generation = 7                    # --pull-gen of the SessionStart Bridge hook
 ```
 
-All values default to those shown. A default section is omitted from
-snapshots, so historical configuration digests are unchanged.
+`delivery = "bridge"` requires `pull_generation`. With `delivery = "run"` a
+generation renders a shadow pull while Run keeps delivering. Either way every
+Codex and Claude Code harness needs exactly one plain `SessionStart` Bridge
+hook; [Bridge delivery](memory-brief.md#bridge-delivery) has the hook form,
+the switch order and the behaviour of existing lineages.
+
+All other values default to those shown. A default section, and `delivery`
+and `pull_generation` at their defaults, are omitted from snapshots, so
+historical configuration digests are unchanged.
 
 ## Process observation
 

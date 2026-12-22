@@ -14,7 +14,10 @@ use crate::{
     state::Store,
     verify,
 };
-use agent_run_config::role_plan::ResolvedRolePlan;
+use agent_run_config::{
+    provider_config::{BriefDelivery, MemoryBrief},
+    role_plan::ResolvedRolePlan,
+};
 use agent_run_domain::catalog::{AccountId, HarnessId};
 use agent_run_store::{ops, writer::StoreReader};
 use rusqlite::OptionalExtension;
@@ -2044,6 +2047,25 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &planned.role,
             row.request.explicit_finish,
         )?;
+        // Managed and research homes carry no ordinary harness hook.
+        let session_hooks = managed_selection.is_none() && !planned.role.research_tools_only();
+        // Bridge delivers this worker's memory brief or nobody does, so a hook
+        // that would silently ignore the Pull generation refuses the launch.
+        // Checked per attempt: the program behind a frozen path can change.
+        if session_hooks
+            && identity.authority.harness != HarnessId::OpenCode
+            && config.memory_brief.enabled
+            && config.memory_brief.delivery == BriefDelivery::Bridge
+        {
+            let id = identity.authority.harness;
+            let hook = MemoryBrief::pull_hook(id, &harness.hooks)?;
+            let hook = std::path::PathBuf::from(&harness.hooks[hook].command[0]);
+            tokio::task::spawn_blocking(move || {
+                adapters::memory_brief::check_pull_support(&hook, id)
+            })
+            .await
+            .map_err(|_| Error::Runtime("Bridge hook check did not complete".into()))??;
+        }
         #[cfg(not(target_os = "linux"))]
         if managed_selection.is_some() {
             return Err(Error::Unsupported(
@@ -2456,9 +2478,11 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         } else {
             let config = (*identity.provider_config.memory_brief).clone();
             let workdir = row.request.workdir.clone();
-            tokio::task::spawn_blocking(move || crate::memory_brief::prepare(&config, &workdir))
-                .await
-                .unwrap_or_default()
+            tokio::task::spawn_blocking(move || {
+                crate::memory_brief::prepare(&config, &workdir, session_hooks)
+            })
+            .await
+            .unwrap_or_default()
         };
         let mut process =
             match planned.launch_process(kind, &runtime_home, harness, config_owner_uid) {

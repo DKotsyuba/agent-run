@@ -4,7 +4,17 @@ Run gives each Codex and Claude Code worker a compact project memory brief
 produced by `agent-memory brief`, so a fresh, resumed or compacted session
 starts from the project's recorded facts, decisions and gotchas.
 
+`[memory_brief] delivery` selects who delivers it:
+
+- `run` (default, **legacy**): Run appends the brief to the worker's input, as
+  described under [Source](#source) and
+  [Triggers and delivery](#triggers-and-delivery). This direct path will be
+  removed after the cutover to Bridge.
+- `bridge`: Agent Bridge delivers it; see [Bridge delivery](#bridge-delivery).
+
 ## Source
+
+This section and the next describe the legacy `run` path.
 
 ```text
 <binary> brief --cwd <worker workdir> --budget <budget_bytes>
@@ -52,32 +62,81 @@ next Run-owned turn. Journaled user messages keep the original steering text.
 Within an attempt the same digest is not resent, except after a compaction,
 because the model lost the earlier copy. A new attempt starts with fresh state.
 
-## Why Run's own native input and not Bridge inject
+## Bridge delivery
 
-Run already owns every worker's native input: Claude Code stream-json stdin
-and the Codex app-server `turn/start`/`turn/steer` exchange, with correlation,
-deadlines and the explicit-finish fence. Run's Bridge integration is
-delivery-only toward the caller's (orchestrator's) native session: it
-addresses `host/transport/namespace/<caller session>` from the completion
-binding and has no registration of worker sessions. Bridge-originated input
-for a worker (native owner calls of managed Pool bindings) itself ends in Run's same stdin/`turn/start`
-writer. Routing the brief through Bridge would therefore add a socket round
-trip, credentials and a second ordering domain only to come back to the
-writer Run already holds. Appending to input Run already sends also satisfies
-"no wake for the brief alone" by construction.
+`delivery = "bridge"` hands the brief to Agent Bridge. The Bridge
+`SessionStart` hook of the worker pulls it from the Agent Memory producer,
+and Bridge returns it as hook context. Run renders the hook, records the
+delegation and does nothing else: it never runs the brief tool, never appends
+a brief to any input and has no fallback when Bridge, its hook or Memory
+fails. `budget_bytes`, `binary` and `timeout_ms` do not apply; Bridge and the
+producer own the limits.
+
+Run appends `--pull-gen <pull_generation>` to the harness's `SessionStart`
+Bridge hook and to no other hook. Every configured Codex and Claude Code
+harness must have exactly one `SessionStart` hook of this form, without a
+matcher:
+
+```toml
+[[harnesses.codex.hooks]]
+event = "SessionStart"
+command = ["/opt/agent-bridge/current/bin/bridge-hook", "<channel socket>", "codex"]
+```
+
+Before each start or resume of a Bridge lineage the supervisor checks that the
+hook binary supports `--pull-gen` (Agent Bridge 0.11.0 or newer). An older
+hook silently ignores the option, so the launch is refused with a clear error
+instead of running without a brief.
+
+Both harnesses fire `SessionStart` for a start, a resume and a compaction and
+put its context before the next model request. After a compaction in the middle
+of a turn the brief is therefore back in that same turn, earlier than on the
+Run path.
+
+### Switching
+
+1. **Shadow.** Keep `delivery = "run"`, set `pull_generation` to a generation
+   Bridge lists as shadow and restart the broker. Run still delivers; the
+   Bridge plan only records item digests to compare with the `digest` and
+   `bytes` of Run's events. Run does not check hook support in this mode.
+2. **Deliver.** Activate a **new** generation as deliver in Bridge first, then
+   set `delivery = "bridge"` with that generation.
+
+Never move a generation from shadow to deliver: lineages started in shadow
+keep its number and Run's own delivery, so they would get two briefs. Run
+cannot see which list a generation is on; a generation Bridge does not know, or
+knows only as shadow, delivers nothing.
+
+The delivery choice, the generation and the rendered hook are frozen with the
+lineage's provider configuration and native home. Resumes and automatic
+continuations keep them after the current configuration changes, in either
+direction. A lineage from before the switch keeps the Run path until it ends.
+A release older than this setting cannot read the configuration of a lineage
+launched with a non-default value.
+
+### Workers without the hook
+
+Managed Pool launches and research roles have no configured `SessionStart`
+hook. Under `bridge` they get no brief; Run records `skipped` with reason
+`no_hook`. OpenCode workers receive no brief on either path.
 
 ## Events and configuration
 
 Each decision is a `memory_brief_v1` event:
 
 ```json
-{"version":1,"trigger":"compaction","outcome":"delivered","digest":"0011223344556677","bytes":812}
-{"version":1,"trigger":"start","outcome":"skipped","bytes":0,"reason":"timeout"}
-{"version":1,"trigger":"compaction","outcome":"pending"}
+{"version":1,"delivery":"run","trigger":"compaction","outcome":"delivered","digest":"0011223344556677","bytes":812}
+{"version":1,"delivery":"run","trigger":"start","outcome":"skipped","bytes":0,"reason":"timeout"}
+{"version":1,"delivery":"run","trigger":"compaction","outcome":"pending","bytes":0}
+{"version":1,"delivery":"bridge","trigger":"resume","outcome":"delegated","bytes":0,"pull_generation":8}
 ```
 
+`delivery` names the frozen path and `pull_generation` appears when one is
+rendered. `delegated` says that Run left the brief to Bridge, not that Bridge
+delivered it; the delivery evidence is Bridge's `pull_result` log.
+
 Skip reasons are `disabled`, `empty`, `timeout`, `unavailable`, `failed`,
-`malformed` and `duplicate`. The brief text is never stored. Configuration is
+`malformed`, `duplicate` and `no_hook`. The brief text is never stored. Configuration is
 the `[memory_brief]` section of [provider configuration](provider-config-v2.md#project-memory-brief);
 it is omitted from snapshots at its defaults. Legacy schema-1 launches and
 OpenCode workers receive no brief.

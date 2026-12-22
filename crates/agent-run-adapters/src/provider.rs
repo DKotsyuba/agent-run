@@ -12,7 +12,7 @@ use agent_run_config::{
     config::{self, Config, Runtime},
     policy,
     profiles::Profile,
-    provider_config::ProviderConfig,
+    provider_config::{MemoryBrief, ProviderConfig},
     role_plan::{ResolvedRolePlan, role_from_authority},
 };
 use agent_run_domain::{
@@ -166,12 +166,23 @@ impl ProviderLaunchPlan {
 
 /// Returns one v1-shaped runtime solely to reuse the established asset and
 /// grant materializer and policy evaluation; no v1 provider selection or GLM
-/// adapter is invoked. Errors when `harness` is not configured.
+/// adapter is invoked. A configured `[memory_brief] pull_generation` is added
+/// to the harness's `SessionStart` Bridge hook as `--pull-gen <G>`. Errors when
+/// `harness` is not configured or has no such hook.
 pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Result<Runtime> {
     let native = config
         .harnesses
         .get(&harness)
         .ok_or_else(|| invalid("unknown harness"))?;
+    let mut hooks = native.hooks.clone();
+    if let Some(generation) = config.memory_brief.pull()
+        && harness != HarnessId::OpenCode
+    {
+        let hook = MemoryBrief::pull_hook(harness, &hooks)?;
+        hooks[hook]
+            .command
+            .extend(["--pull-gen".into(), generation.to_string()]);
+    }
     serde_json::from_value(json!({
         "enabled": true,
         "adapter": match harness { HarnessId::Codex => "codex", HarnessId::ClaudeCode => "claude", HarnessId::OpenCode => "opencode" },
@@ -180,7 +191,7 @@ pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Resu
         "models": [model],
         "max_active_agents": native.max_active_agents,
         "native_settings": native.native_settings,
-        "hooks": native.hooks,
+        "hooks": hooks,
         "plugins": native.plugins,
         "plugin_snapshot_assets": native.plugin_snapshot_assets,
         "plugin_options": native.plugin_options,

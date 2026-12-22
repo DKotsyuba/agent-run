@@ -4,6 +4,9 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- Add `[memory_brief] delivery = "run" | "bridge"` and `pull_generation`. With `bridge`, Agent Bridge delivers the project memory brief of Codex and Claude Code workers through their `SessionStart` hook; Run renders `--pull-gen`, refuses a hook without Pull support and never fetches, appends or falls back. `run` with a generation supports a shadow comparison. The default stays `run`, renders the same homes and keeps snapshot digests; that direct path is legacy and will be removed after the cutover. The choice is frozen per lineage. OpenCode workers still receive no brief.
+- `memory_brief_v1` events name the `delivery` path and the rendered `pull_generation`, and add the outcome `delegated` and the skip reason `no_hook`.
+
 ## 0.40.0
 
 - Add opt-in `agent-run hook bridge-pull [--transport codex_queue|claude_uds]`, a Bridge Pull v1 producer for root Codex and Claude Code sessions. It reads one request line and writes one reply line, answers the same way standalone or through the operator socket without falling back to legacy hook routes, uses an opaque session-bound cookie for changed-only context, and makes `shadow` read-only. OpenCode remains on the existing hook path.

@@ -3515,3 +3515,91 @@ fn claude_subagents_follow_the_frozen_role_opt_in() {
         }
     }
 }
+
+/// `[memory_brief] pull_generation` reaches only the `SessionStart` Bridge
+/// hook of both harnesses, with its own Codex trust receipt; without it the
+/// rendered hooks are the configured ones. The delivery choice itself does not change the rendering.
+#[test]
+fn pull_generation_is_rendered_on_the_session_start_bridge_hook() {
+    use agent_run_config::{config::Hook, provider_config::BriefDelivery};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut config = config(&root, &fake_engine(&root));
+    for (id, harness) in &mut config.harnesses {
+        for event in ["SessionStart", "Stop"] {
+            harness.hooks.push(Hook {
+                event: event.into(),
+                command: vec![
+                    "/opt/bridge-hook".into(),
+                    "/run/bridge.sock".into(),
+                    id.as_str().into(),
+                ],
+                matcher: None,
+            });
+        }
+    }
+    let account_home = agent_run_adapters::materialize::account_home(
+        &root,
+        agent_run_config::config::Adapter::Codex,
+        "work",
+    );
+    fs::create_dir_all(&account_home).unwrap();
+    fs::write(account_home.join("auth.json"), "{}\n").unwrap();
+    fs::set_permissions(
+        account_home.join("auth.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let catalog = catalog(&config);
+    let role = role(&root, false);
+    let mut trust = BTreeSet::new();
+    for (name, delivery, generation) in [
+        ("default", BriefDelivery::Run, None),
+        ("shadow", BriefDelivery::Run, Some(7)),
+        ("bridge", BriefDelivery::Bridge, Some(8)),
+    ] {
+        config.memory_brief.delivery = delivery;
+        config.memory_brief.pull_generation = generation;
+        for (provider, model, account, harness) in [
+            ("codex-plus", "gpt", "acct-native", "codex"),
+            ("claude-main", "sonnet", "acct-claude", "claude-code"),
+        ] {
+            let home = root.join(format!("{name}-{provider}"));
+            materialize_selected(
+                &config,
+                &catalog,
+                &provider.parse().unwrap(),
+                model,
+                &account.parse().unwrap(),
+                &role,
+                &root,
+                &home,
+                &root,
+            )
+            .unwrap();
+            let native: serde_json::Value = if harness == "codex" {
+                let text = fs::read_to_string(home.join("config.toml")).unwrap();
+                serde_json::to_value(toml::from_str::<toml::Value>(&text).unwrap()).unwrap()
+            } else {
+                serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap()
+            };
+            let plain = format!("/opt/bridge-hook /run/bridge.sock {harness}");
+            let expected = match generation {
+                Some(generation) => format!("{plain} --pull-gen {generation}"),
+                None => plain.clone(),
+            };
+            let hooks = &native["hooks"];
+            assert_eq!(hooks["SessionStart"].as_array().unwrap().len(), 1);
+            let start = &hooks["SessionStart"][0]["hooks"][0];
+            assert_eq!(start["command"], expected.as_str(), "{name} {provider}");
+            assert_eq!(hooks["Stop"][0]["hooks"][0]["command"], plain.as_str());
+            if harness == "codex" {
+                let key = format!("{}:session_start:0:0", home.join("config.toml").display());
+                let hash = hooks["state"][key.as_str()]["trusted_hash"]
+                    .as_str()
+                    .unwrap();
+                assert!(trust.insert(hash.to_owned()), "{name}: stale trust receipt");
+            }
+        }
+    }
+}
