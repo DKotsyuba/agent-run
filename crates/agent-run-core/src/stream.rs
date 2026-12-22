@@ -1062,6 +1062,7 @@ type ManagedClaudeInputs<'a> = (
     &'a str,
 );
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     process: &mut Process,
     store: &mut Persist,
