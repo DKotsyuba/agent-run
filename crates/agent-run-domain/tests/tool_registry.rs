@@ -614,6 +614,11 @@ fn extend_stable_identity(value: &mut Value) {
     }
     match name.as_str() {
         "resume" => value["description"] = "Continue the latest terminal execution of a stable agent in the same native context. agent_id stays constant. Concurrent continuations cannot create parallel active runs. Reuse request_id for an identical retry, including after later resumes. Identity, permissions, native-history and cleanup checks remain mandatory. Replays are idempotent only with the same nonempty request_id and identical arguments; without a key each call may admit new work.".into(),
+        "steer" => {
+            value["description"] = "Durably steer an active capable agent. Returns a receipt with the command state; repeat the call with the same nonempty request_id and identical text to read the current receipt, including result once known, without a second instruction. Without a key each call adds an instruction. result.accepted is true when delivered, false when provably not delivered, null when unknown; an unknown instruction is never sent again.".into();
+            value["inputSchema"]["properties"]["request_id"] =
+                serde_json::json!({"type":["string","null"]});
+        }
         "list_agents" => value["description"] = "List a bounded page of logical agents with an exact total. Each agent appears once with its stable agent_id and latest execution state; filters and pagination apply to these latest views.".into(),
         "answer" => value["description"] = "Read the latest execution’s verified bounded answer using the stable agent_id. Use transcript for retained earlier conversation history.".into(),
         "transcript" => value["description"] = "Read a bounded cursor page of retained conversation history across all resumes of the stable agent_id. Raw rows remain the default; view=blocks groups only consecutive known native identities. tail_blocks returns the last 1..200 blocks; use previous_cursor as before_cursor for older pages, or next_cursor as cursor for forward pages. Partial blocks and omitted inline content are explicit; raw_ref stays opaque.".into(),

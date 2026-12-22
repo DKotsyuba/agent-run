@@ -747,9 +747,21 @@ failure, delivery and answer facts), never reprinting a page whose only
 movement is observation time. Ctrl-C ends the viewer only; supervised agents
 keep running, and a closed output pipe terminates the process.
 
-Durable steering outcomes are truthful about evidence. `steer` still queues
-one command and returns the same acknowledgement; the command's recorded
-outcome distinguishes a correlated native reply (`accepted:true` — the
+`steer` queues one command and returns its receipt:
+`{command_id, agent_id, kind, state, route}`, plus `result` once the command is
+completed. `route` is `direct` when the supervisor writes to the harness,
+`direct_no_carrier` when it does so because the launch has no session Bridge can
+address, `bridge` when Agent Bridge delivers, and null until the launch has
+fixed it. The optional `request_id` makes the call safe to repeat: the same id
+and text return the first command's current receipt, also after the worker ended
+or was resumed, and the same id with other text returns `RequestConflict`. This
+is also how a caller reads the outcome. Without `request_id` every call adds an
+instruction. On the `bridge` route text is limited to 64 KiB without control
+characters other than newline, carriage return and tab; other text is refused
+before it is stored.
+
+Durable steering outcomes are truthful about evidence. The command's recorded
+result distinguishes a correlated native reply (`accepted:true` — the
 engine accepted the input, which is not a claim the model consumed it), a
 correlated native rejection (`accepted:false`, `native_rejected`), a refusal
 to send under bounded backlog pressure (`accepted:false`,

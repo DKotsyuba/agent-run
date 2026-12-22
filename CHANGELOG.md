@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- `steer` accepts an optional `request_id`. Repeating it with the same text returns the first command's current receipt, including its result once known; other text is refused as `RequestConflict`. The receipt now names the input `route`.
+
 ## 0.40.0
 
 - Add opt-in `agent-run hook bridge-pull [--transport codex_queue|claude_uds]`, a Bridge Pull v1 producer for root Codex and Claude Code sessions. It reads one request line and writes one reply line, answers the same way standalone or through the operator socket without falling back to legacy hook routes, uses an opaque session-bound cookie for changed-only context, and makes `shadow` read-only. OpenCode remains on the existing hook path.

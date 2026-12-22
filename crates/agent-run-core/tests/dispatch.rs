@@ -75,6 +75,34 @@ async fn retained_agent_tools_dispatch() {
     );
 }
 
+/// `steer` passes its retry identity through the writer: the repeated call
+/// returns the same command and other text is a typed conflict.
+#[tokio::test]
+async fn steer_request_id_is_a_retry_identity() {
+    let home = common::Home::new();
+    let writer = common::writer::Harness::start(&home.path);
+    let (agent_id, _) = home
+        .store()
+        .admit(&home.request(), &home.config, &identity(&home), None)
+        .unwrap();
+    let service = Service::new(home.path.clone()).with_writer(writer.broker());
+    let steer = |text: &str| json!({"agent_id":agent_id,"text":text,"request_id":"retry-1"});
+    let first = dispatch::call(&service, "steer", steer("continue"))
+        .await
+        .unwrap();
+    let second = dispatch::call(&service, "steer", steer("continue"))
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    let error = dispatch::call(&service, "steer", steer("stop"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.public().kind, "RequestConflict");
+    let blank = json!({"agent_id":agent_id,"text":"continue","request_id":" "});
+    let error = dispatch::call(&service, "steer", blank).await.unwrap_err();
+    assert_eq!(error.public().kind, "ValidationError");
+}
+
 /// The removed legacy pool tools are not in the shared registry and every
 /// transport refuses them before any store read or write.
 #[tokio::test]

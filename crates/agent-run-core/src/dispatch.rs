@@ -302,6 +302,9 @@ struct Steer {
     run_id: Option<AgentId>,
     /// Nonblank UTF-8 control text, validated by the service before enqueue.
     text: String,
+    /// Caller's retry identity; an identical repeat returns the first command.
+    #[serde(default)]
+    request_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -714,7 +717,12 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
         "steer" => {
             let a: Steer = args(raw)?;
             let row = service.resolve_run(&a.agent_id, a.run_id.as_ref())?;
-            agent_identity::result(&row, service.steer(&row.id, &a.text).await?)
+            agent_identity::result(
+                &row,
+                service
+                    .steer(&row.id, &a.text, a.request_id.as_deref())
+                    .await?,
+            )
         }
         "answer" => {
             let a: Id = args(raw)?;

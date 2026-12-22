@@ -280,6 +280,21 @@ struct CommandTextView {
     kind: String,
     /// Validated durable queue state.
     state: String,
+    /// How the instruction ended, once it is over.
+    outcome: Option<String>,
+}
+
+/// Puts a finished steer's recorded result into one line.
+fn steer_outcome(result: &Value) -> Option<String> {
+    let outcome = match result.get("accepted")? {
+        Value::Bool(true) => "delivered",
+        Value::Bool(false) => "not delivered",
+        _ => "delivery unknown, never sent again",
+    };
+    Some(match result["reason"].as_str() {
+        Some(reason) => format!("{outcome} ({})", exact_display(reason)),
+        None => outcome.into(),
+    })
 }
 
 /// Whole offset page; every incoming row is rendered or the entire page refused.
@@ -1244,7 +1259,10 @@ fn validate_result(tool: &str, value: &Value) -> Result<()> {
             required_reference(value, "agent_id")?;
             if value["command_id"].as_i64().is_none_or(|n| n < 1)
                 || value["kind"] != "steer"
-                || !matches!(value["state"].as_str(), Some("pending" | "completed"))
+                || !matches!(
+                    value["state"].as_str(),
+                    Some("pending" | "claimed" | "completed")
+                )
             {
                 return Err(shape_error());
             }
@@ -1490,7 +1508,8 @@ fn render(name: &str, value: &Value, limit: usize) -> Result<String> {
         "steer" => render_view(
             name,
             &projected::<CommandTextView>(json!({
-                "agent_id": value["agent_id"], "command_id": value["command_id"], "kind": value["kind"], "state": value["state"]
+                "agent_id": value["agent_id"], "command_id": value["command_id"], "kind": value["kind"], "state": value["state"],
+                "outcome": steer_outcome(&value["result"])
             }))?,
             limit,
         ),
@@ -2510,6 +2529,24 @@ mod tests {
         assert!(steer.contains("steer #1 (pending)"), "{steer}");
         assert!(!steer.contains("presentation_failed"), "{steer}");
         assert!(steer.contains("applies to the active run"), "{steer}");
+        assert!(!steer.contains("Outcome"), "{steer}");
+        for (result, line) in [
+            (json!({"accepted":true}), "- Outcome: delivered\n"),
+            (
+                json!({"accepted":false,"reason":"finish_accepted"}),
+                "- Outcome: not delivered (finish_accepted)\n",
+            ),
+            (
+                json!({"accepted":null,"reason":"write_interrupted"}),
+                "- Outcome: delivery unknown, never sent again (write_interrupted)\n",
+            ),
+        ] {
+            let mut replay = row.clone();
+            replay["state"] = json!("completed");
+            replay["result"] = result;
+            let steer = text("steer", &replay);
+            assert!(steer.contains(line), "{steer}");
+        }
         let mut terminal = agent_view();
         terminal["status"] = json!("cancelled");
         let finished = text("cancel", &terminal);

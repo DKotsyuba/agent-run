@@ -2579,11 +2579,17 @@ impl Service {
     }
     /// Enqueues one nonblank bounded steering message for an active agent.
     ///
-    /// `text` may contain arbitrary UTF-8 up to 256 KiB. The command is
+    /// `text` may contain arbitrary UTF-8 up to 256 KiB; the Bridge route takes
+    /// at most 64 KiB without control characters. The command is
     /// persisted before this method returns; unknown agents, invalid text, and
     /// storage failures are returned without contacting the runtime directly.
-    pub async fn steer(&self, id: &AgentId, text: &str) -> Result<Value> {
+    /// Repeating a `request_id` with the same text returns the first command's
+    /// current receipt instead of a second command; other text is a conflict.
+    pub async fn steer(&self, id: &AgentId, text: &str, request_id: Option<&str>) -> Result<Value> {
         crate::domain::nonblank("steer text", text)?;
+        if let Some(request_id) = request_id {
+            crate::domain::external_id("request_id", request_id)?;
+        }
         if text.len() > 256 * 1024 {
             return Err(invalid("steer text exceeds 256 KiB"));
         }
@@ -2592,7 +2598,10 @@ impl Service {
                 agent_run_store::ops::EnqueueCommand {
                     execution: id.clone(),
                     kind: "steer".into(),
-                    payload: json!({"text":text}),
+                    payload: match request_id {
+                        Some(request_id) => json!({"text":text,"request_id":request_id}),
+                        None => json!({"text":text}),
+                    },
                 },
                 crate::broker_writer::BROKER_BUDGET,
             )
