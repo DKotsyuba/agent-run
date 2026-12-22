@@ -2591,7 +2591,8 @@ fn restart_hook_payload(payload: &Value, transport: &str) -> Result<Option<Value
 }
 
 /// Reports all batch diagnostics to the host on its blocking stderr channel.
-/// With `quiet` the host gets `{}` and exit 0, and the log gets the failures.
+/// With `quiet` the host gets `{}` and exit 0, and the log gets the failures;
+/// stderr gets only those the log dropped.
 fn emit_bind_output(mut value: Value, output: &CliOutput, quiet: bool) -> Result<i32> {
     if quiet {
         for error in value["bindingErrors"].as_array().into_iter().flatten() {
