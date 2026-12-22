@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.41.1
+
 - Codex workers start again when process watching is off: the check of the worker tools before the first turn expects the `wait` tool that such workers are served. Before, every explicit-finish Codex launch without `process_observation.watch_enabled` ended as `runtime_contract_rejected`.
 - Qualify OpenCode 2.6.6 beside 2.3.0 and 2.0.28, including mapped providers and effort variants. Run refused 2.6.6 as unqualified before any model input. 2.6.6 loads its configuration in the background, so Run now waits up to 30 seconds for the managed agent. It also keeps tool calls and text in a new `session_part` table: the continuation seal covers those rows, refuses unsettled or misfiled ones, and refuses a session marked to be woken by the next server. Sessions written by 2.3.0 do not continue under 2.6.6. In 2.6.6 a foreground shell command that outlives its timeout keeps running in the background instead of being terminated.
 
