@@ -238,7 +238,8 @@ fn hook_output(home: &Path, args: &[&str], payload: &Value) -> Output {
     child.wait_with_output().expect("hook output")
 }
 
-/// Asserts one quiet hook succeeded and wrote exactly an empty JSON object.
+/// Asserts one quiet hook gave the host session nothing: exit 0, an empty JSON
+/// object and no stderr, whether or not the binding succeeded.
 fn assert_quiet_ok(output: &Output) {
     assert_eq!(
         output.status.code(),
@@ -247,6 +248,31 @@ fn assert_quiet_ok(output: &Output) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout.as_slice(), b"{}\n");
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The failed quiet bindings recorded in the CLI log, oldest first.
+fn logged_bind_failures(home: &Path) -> Vec<Value> {
+    let mut files: Vec<_> = std::fs::read_dir(home.join("logs"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.expect("log entry").path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|path| {
+            let text = std::fs::read_to_string(path).expect("log text");
+            text.lines()
+                .filter_map(|line| line.split_once("hook_bind_failed "))
+                .map(|(_, metadata)| serde_json::from_str(metadata).expect("log metadata"))
+                .collect::<Vec<Value>>()
+        })
+        .collect()
 }
 
 /// Extracts the strict CLI error message rendered on stderr.
@@ -406,9 +432,10 @@ impl SyntheticBroker {
     }
 }
 
-/// Quiet bind works without Bridge, persists once and keeps errors loud.
+/// Quiet bind works without Bridge, persists once and only logs its failures;
+/// the same failure without `--quiet` stays strict, and Pull carries it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quiet_bind_without_bridge_persists_binding_and_preserves_errors() {
+async fn quiet_bind_without_bridge_persists_binding_and_logs_failures() {
     let (home, id) = fake_agent_home();
     assert!(
         Config::load(home.path())
@@ -444,9 +471,27 @@ async fn quiet_bind_without_bridge_persists_binding_and_preserves_errors() {
         &["bind", "--quiet", "--transport", "codex_queue"],
         &conflict,
     );
-    assert_eq!(failed.status.code(), Some(2));
-    assert!(failed.stdout.is_empty());
-    assert!(cli_error(&failed).contains("NOT confirmed"));
+    assert_quiet_ok(&failed);
+    let logged = logged_bind_failures(home.path());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let message = logged[0]["message"].as_str().expect("logged message");
+    assert!(message.contains(&format!("NOT confirmed for {id}")));
+    let strict = hook_output(
+        home.path(),
+        &["bind", "--transport", "codex_queue"],
+        &conflict,
+    );
+    assert_eq!(strict.status.code(), Some(2));
+    assert!(strict.stdout.is_empty());
+    assert_eq!(cli_error(&strict), message);
+    for (args, payload) in [
+        (vec!["bind", "--quiet"], json!("not an object")),
+        (vec!["bind", "--quiet", "--transport", "unknown"], conflict),
+    ] {
+        let refused = hook_output(home.path(), &args, &payload);
+        assert_eq!(refused.status.code(), Some(0));
+        assert_eq!(refused.stdout.as_slice(), b"{}\n");
+    }
     assert_eq!(binding(home.path(), &id, "quiet-session"), bound);
     assert!(
         binding(home.path(), &id, "other-session")
@@ -455,9 +500,9 @@ async fn quiet_bind_without_bridge_persists_binding_and_preserves_errors() {
     );
 
     let reply = pull_bind(home.path(), "other-session", &json!({"agent_id":id}));
-    assert!(
-        assert_pull_binding(&reply, "run.bind_error", "bind_failed", 0, 1)
-            .contains("NOT confirmed")
+    assert_eq!(
+        assert_pull_binding(&reply, "run.bind_error", "bind_failed", 0, 1),
+        message
     );
     assert_eq!(binding(home.path(), &id, "quiet-session"), bound);
     assert!(
@@ -512,9 +557,10 @@ async fn quiet_bind_and_deliver_pull_share_binding_in_both_orders() {
     }
 }
 
-/// Quiet batch binding preserves per-job errors and idempotent side effects.
+/// Quiet batch binding logs per-job errors, keeps idempotent side effects and
+/// loses nothing Pull reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quiet_batch_bind_preserves_errors_and_is_idempotent() {
+async fn quiet_batch_bind_logs_errors_and_is_idempotent() {
     let (home, first) = fake_agent_home();
     let second = admit_agent(home.path(), "second fake task");
     finish_agent(home.path(), &first);
@@ -538,17 +584,11 @@ async fn quiet_batch_bind_preserves_errors_and_is_idempotent() {
         {"agent_id": &first, "sequence": 1},
         {"agent_id": missing, "sequence": 1}
     ]));
-    assert_eq!(partial.status.code(), Some(2));
-    assert_eq!(partial.stdout.as_slice(), b"{}\n");
-    let stderr = String::from_utf8_lossy(&partial.stderr);
-    assert!(
-        stderr.contains("binding confirmed for 1 job(s)"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("NOT confirmed for {missing}")),
-        "{stderr}"
-    );
+    assert_quiet_ok(&partial);
+    let logged = logged_bind_failures(home.path());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let message = logged[0]["message"].as_str().expect("logged message");
+    assert!(message.contains(&format!("NOT confirmed for {missing}")));
     let first_bound = binding(home.path(), &first, session);
     assert!(first_bound.session.is_some());
     assert_eq!(
@@ -642,16 +682,19 @@ async fn restart_quiet_and_deliver_pull_record_once_or_refuse_unavailable_broker
         &["bind", "--quiet", "--transport", "codex_queue"],
         &json!({"hook_event_name":"PostToolUse","session_id":"restart-down","tool_response":response}),
     );
-    assert_eq!(quiet_down.status.code(), Some(2));
-    assert!(quiet_down.stdout.is_empty());
-    assert!(cli_error(&quiet_down).contains("BrokerUnavailable"));
+    assert_quiet_ok(&quiet_down);
+    let logged = logged_bind_failures(down.path());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0]["class"], "BrokerUnavailable");
     assert_eq!(restart_recipients(down.path(), 7, "restart-down"), 0);
     let reply = pull_bind(down.path(), "restart-down", &response);
     assert_eq!(
         (reply.status, reply.diag.code.as_str()),
-        (PullStatus::Unavailable, "restart_failed")
+        (PullStatus::Ok, "restart_failed")
     );
-    assert!(reply.items.is_empty());
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "run.bind_error");
+    assert!(reply.items[0].text.as_str().contains("NOT recorded"));
     assert_eq!(reply.cookie, PullCookieUpdate::Keep);
     assert_eq!(restart_recipients(down.path(), 7, "restart-down"), 0);
 }

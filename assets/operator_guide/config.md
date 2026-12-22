@@ -21,7 +21,11 @@ of waiting out its retry loop; 0 disables, at most 100.
 `agent-memory brief` output to a worker's initial input at start and resume,
 and to its next steering or wake turn after a native compaction. A failed,
 slow or empty brief is skipped and never fails the run; each decision is a
-content-free `memory_brief_v1` event.
+content-free `memory_brief_v1` event. This direct path (`delivery = "run"`) is
+legacy. `delivery = "bridge"` with `pull_generation = <deliver generation>`
+leaves the brief to the `SessionStart` Bridge hook: Run only adds `--pull-gen`,
+refuses a hook older than Agent Bridge 0.11.0 and never falls back. The choice
+is frozen per lineage.
 
 `[delivery.bridge] worker_input = "direct"` is the default: the supervisor
 writes `steer` and other instructions to the harness itself. The value

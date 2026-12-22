@@ -262,6 +262,7 @@ fn research_native_plans_remove_command_and_inherited_tools() {
             let native = serde_json::to_value(native).unwrap();
             agent_run_adapters::codex::verify_research_config(
                 &serde_json::json!({"config":native}),
+                false,
             )
             .unwrap();
             assert_eq!(native["tools"]["view_image"], false);
@@ -2292,6 +2293,186 @@ fn configured_plugin_skill_is_admitted_and_checked_as_effective_source() {
     }
 }
 
+/// Managed Pool and research homes drop every operator hook except their own
+/// contract: the Pool hook, and the memory brief's `SessionStart` Bridge hook
+/// exactly when a Pull generation is configured, with its trust receipt.
+#[cfg(target_os = "linux")]
+#[test]
+fn restricted_homes_keep_only_the_memory_brief_hook() {
+    use agent_run_config::{
+        config::Hook,
+        provider_config::{BriefDelivery, ManagedAttemptBinding},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut config = config(&root, &fake_engine(&root));
+    fs::create_dir_all(root.join("accounts/codex/work")).unwrap();
+    fs::write(root.join("accounts/codex/work/auth.json"), "{}\n").unwrap();
+    let binary = |name: &str, source: &str| {
+        let path = root.join(name);
+        fs::copy(source, &path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let pool = binary("pool-frontend", "/usr/bin/true");
+    let bridge = binary("bridge-hook", "/usr/bin/false");
+    let sha256 = |path: &str| agent_run_platform::fs::sha256(&fs::read(path).unwrap());
+    config.mcp.insert(
+        "pool".into(),
+        serde_json::from_value(serde_json::json!({"transport":"stdio","command":pool,
+            "args":["mcp","--config",root.join("pool.toml")],"env_from":[],
+            "approval_mode":"approve","allowed_tools":["pool_get"]}))
+        .unwrap(),
+    );
+    for (id, harness) in &mut config.harnesses {
+        let hook = |event: &str, program: &str, matcher: Option<&str>| Hook {
+            event: event.into(),
+            command: vec![program.into(), "/run/bridge.sock".into(), id.to_string()],
+            matcher: matcher.map(Into::into),
+        };
+        harness.hooks = vec![
+            hook("SessionStart", "/opt/operator-hook", None),
+            hook("SessionStart", &bridge, None),
+            hook("PreToolUse", &bridge, Some("mcp__pool__.*")),
+            hook("PreToolUse", &bridge, Some("mcp__leader__.*")),
+            hook("UserPromptSubmit", &bridge, None),
+            hook("Stop", &bridge, None),
+        ];
+    }
+    config.managed_attempt_binding = Some(Box::new(ManagedAttemptBinding {
+        enabled: true,
+        role_name: "managed".into(),
+        pool_server: "pool".into(),
+        pool_executable_sha256: sha256(&pool),
+        bridge_hook_sha256: sha256(&bridge),
+        host_id: "host".into(),
+        pool_resident_executable: None,
+        pool_resident_sha256: None,
+        transport: None,
+        codex_code_mode_host_sha256: None,
+        bridge_receipt_readers: vec![],
+        bridge_custody_readers: vec![],
+    }));
+    let role = |name: &str, research: bool| {
+        let profile = Profile {
+            name: name.into(),
+            body: "fixture".into(),
+            write: false,
+            network: research,
+            revision: "1".into(),
+            canonical: true,
+            allow_external_read_roots: false,
+            read_roots: vec![],
+            skills: vec![],
+            mcp: if research {
+                vec![]
+            } else {
+                vec!["pool".into()]
+            },
+            mcp_tools: BTreeMap::new(),
+            required_constraints: BTreeSet::from([if research {
+                Constraint::ResearchToolsOnly
+            } else {
+                Constraint::WebToolsDisabled
+            }]),
+            subagents: false,
+        };
+        resolve_role_plan(&profile, &root, &config.mcp, "account", Some("work")).unwrap()
+    };
+    let roles = [role("managed", false), role("research", true)];
+    let catalog = catalog(&config);
+    for (delivery, generation) in [
+        (BriefDelivery::Run, None),
+        (BriefDelivery::Run, Some(7)),
+        (BriefDelivery::Bridge, Some(8)),
+    ] {
+        config.memory_brief.delivery = delivery;
+        config.memory_brief.pull_generation = generation;
+        for role in &roles {
+            for (provider, model, account, harness) in [
+                ("codex-plus", "gpt", "acct-native", "codex"),
+                ("claude-main", "sonnet", "acct-claude", "claude-code"),
+            ] {
+                let name = format!("{}-{provider}-{generation:?}", role.role_name);
+                let home = root.join(&name);
+                materialize_selected(
+                    &config,
+                    &catalog,
+                    &provider.parse().unwrap(),
+                    model,
+                    &account.parse().unwrap(),
+                    role,
+                    &root,
+                    &home,
+                    &root,
+                )
+                .unwrap();
+                let native: serde_json::Value = if harness == "codex" {
+                    let text = fs::read_to_string(home.join("config.toml")).unwrap();
+                    serde_json::to_value(toml::from_str::<toml::Value>(&text).unwrap()).unwrap()
+                } else {
+                    serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap()
+                };
+                let research = role.research_tools_only();
+                let mut commands = BTreeSet::new();
+                for (event, groups) in native["hooks"].as_object().into_iter().flatten() {
+                    if event == "state" || event == "PermissionRequest" {
+                        continue;
+                    }
+                    for group in groups.as_array().unwrap() {
+                        for handler in group["hooks"].as_array().unwrap() {
+                            let command = handler["command"].as_str().unwrap();
+                            commands.insert(format!("{event} {command}"));
+                        }
+                    }
+                }
+                let plain = format!("{bridge} /run/bridge.sock {harness}");
+                let mut expected = BTreeSet::new();
+                if !research {
+                    expected.insert(format!("PreToolUse {plain}"));
+                }
+                if let Some(generation) = generation {
+                    expected.insert(format!("SessionStart {plain} --pull-gen {generation}"));
+                }
+                assert_eq!(commands, expected, "{name}");
+                if harness == "codex" {
+                    let key = format!("{}:session_start:0:0", home.join("config.toml").display());
+                    assert_eq!(
+                        native["hooks"]["state"].get(&key).is_some(),
+                        generation.is_some()
+                    );
+                    if research {
+                        let hook = agent_run_adapters::codex::research_session_hook(&home);
+                        assert_eq!(
+                            hook.unwrap(),
+                            generation.map(|value| format!("{plain} --pull-gen {value}"))
+                        );
+                        assert_eq!(native["features"]["hooks"], generation.is_some());
+                        agent_run_adapters::codex::verify_research_config(
+                            &serde_json::json!({"config":native}),
+                            generation.is_some(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    // A managed launch runs only pinned programs, this hook included.
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    let foreign = binary("other/bridge-hook", "/usr/bin/true");
+    for harness in config.harnesses.values_mut() {
+        harness.hooks[1].command[0] = foreign.clone();
+    }
+    let select = |config: &ProviderConfig| {
+        agent_run_adapters::managed_role::select(config, HarnessId::ClaudeCode, &roles[0], true)
+    };
+    assert!(select(&config).is_err());
+    config.memory_brief.enabled = false;
+    assert!(select(&config).unwrap().unwrap().pull_hook.is_none());
+}
+
 /// Restricted research uses no plugin, so the catalog skill stays the effective source.
 #[test]
 fn research_profiles_keep_catalog_skill_sources() {
@@ -3512,6 +3693,94 @@ fn claude_subagents_follow_the_frozen_role_opt_in() {
             assert_eq!(lists("--tools"), expect_agent);
             assert_eq!(lists("--allowedTools"), expect_agent);
             assert!(!lists("--disallowedTools"));
+        }
+    }
+}
+
+/// `[memory_brief] pull_generation` reaches only the `SessionStart` Bridge
+/// hook of both harnesses, with its own Codex trust receipt; without it the
+/// rendered hooks are the configured ones. The delivery choice itself does not change the rendering.
+#[test]
+fn pull_generation_is_rendered_on_the_session_start_bridge_hook() {
+    use agent_run_config::{config::Hook, provider_config::BriefDelivery};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut config = config(&root, &fake_engine(&root));
+    for (id, harness) in &mut config.harnesses {
+        for event in ["SessionStart", "Stop"] {
+            harness.hooks.push(Hook {
+                event: event.into(),
+                command: vec![
+                    "/opt/bridge-hook".into(),
+                    "/run/bridge.sock".into(),
+                    id.as_str().into(),
+                ],
+                matcher: None,
+            });
+        }
+    }
+    let account_home = agent_run_adapters::materialize::account_home(
+        &root,
+        agent_run_config::config::Adapter::Codex,
+        "work",
+    );
+    fs::create_dir_all(&account_home).unwrap();
+    fs::write(account_home.join("auth.json"), "{}\n").unwrap();
+    fs::set_permissions(
+        account_home.join("auth.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let catalog = catalog(&config);
+    let role = role(&root, false);
+    let mut trust = BTreeSet::new();
+    for (name, delivery, generation) in [
+        ("default", BriefDelivery::Run, None),
+        ("shadow", BriefDelivery::Run, Some(7)),
+        ("bridge", BriefDelivery::Bridge, Some(8)),
+    ] {
+        config.memory_brief.delivery = delivery;
+        config.memory_brief.pull_generation = generation;
+        for (provider, model, account, harness) in [
+            ("codex-plus", "gpt", "acct-native", "codex"),
+            ("claude-main", "sonnet", "acct-claude", "claude-code"),
+        ] {
+            let home = root.join(format!("{name}-{provider}"));
+            materialize_selected(
+                &config,
+                &catalog,
+                &provider.parse().unwrap(),
+                model,
+                &account.parse().unwrap(),
+                &role,
+                &root,
+                &home,
+                &root,
+            )
+            .unwrap();
+            let native: serde_json::Value = if harness == "codex" {
+                let text = fs::read_to_string(home.join("config.toml")).unwrap();
+                serde_json::to_value(toml::from_str::<toml::Value>(&text).unwrap()).unwrap()
+            } else {
+                serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap()
+            };
+            let plain = format!("/opt/bridge-hook /run/bridge.sock {harness}");
+            let expected = match generation {
+                Some(generation) => format!("{plain} --pull-gen {generation}"),
+                None => plain.clone(),
+            };
+            let hooks = &native["hooks"];
+            assert_eq!(hooks["SessionStart"].as_array().unwrap().len(), 1);
+            let start = &hooks["SessionStart"][0]["hooks"][0];
+            assert_eq!(start["command"], expected.as_str(), "{name} {provider}");
+            assert_eq!(hooks["Stop"][0]["hooks"][0]["command"], plain.as_str());
+            if harness == "codex" {
+                let key = format!("{}:session_start:0:0", home.join("config.toml").display());
+                let hash = hooks["state"][key.as_str()]["trusted_hash"]
+                    .as_str()
+                    .unwrap();
+                assert!(trust.insert(hash.to_owned()), "{name}: stale trust receipt");
+            }
         }
     }
 }

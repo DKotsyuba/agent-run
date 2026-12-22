@@ -19,7 +19,7 @@ Global MCP servers and plugin execution paths are excluded.
 
 Codex research uses native hosted web and the native isolated composition host.
 Generated controls disable shell tools, local REPLs, apps, plugins, hooks,
-permission expansion and skill installation. `agents.enabled=false` disables
+permission expansion and skill installation. The one hook exception is below. `agents.enabled=false` disables
 both direct and composed delegation; feature flags alone are insufficient when
 model metadata selects the newer agent tool implementation. Empty sticky
 `environments=[]` on thread start/resume removes environment tools, including
@@ -34,6 +34,14 @@ native isolate exposes the allowed tools and has no Node process, filesystem,
 module loading or general network globals. An ordinary unmarked Codex
 read-only/network profile remains unsupported. No MCP proxy, global policy
 change or model-capability override is used.
+
+Research homes carry no operator hook. The one exception, only while
+`[memory_brief]` configures a Pull generation, is the Agent Bridge
+`SessionStart` hook that asks for the
+[project memory brief](memory-brief.md#managed-pool-and-research-launches). The
+Codex `hooks` feature is then on, and before a thread starts the runner
+requires `hooks/list` to report that hook as the only one that can run.
+Untrusted hooks of the checkout never run and do not refuse the launch.
 
 ## Confined reports
 

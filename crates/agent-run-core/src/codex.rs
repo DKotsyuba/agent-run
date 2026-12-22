@@ -899,6 +899,8 @@ pub(crate) async fn run_with_worker_temp(
 pub(crate) struct ManagedCodexRole<'a> {
     pub pre_tool_use: &'a Value,
     pub permission_request: &'a Value,
+    /// The memory brief's hook group; null when the home carries none.
+    pub session_start: &'a Value,
     pub hook_state: &'a Value,
     pub inventory: &'a BTreeMap<String, BTreeSet<String>>,
     pub selection: &'a agent_run_adapters::managed_role::Selection,
@@ -928,6 +930,7 @@ async fn verify_live_managed_config(
         &config,
         managed.pre_tool_use,
         managed.permission_request,
+        managed.session_start,
         managed.hook_state,
         managed.code_mode,
     )?;
@@ -1010,6 +1013,11 @@ async fn run_inner(
     } else {
         None
     };
+    let research_hook = if role.research_tools_only() {
+        agent_run_adapters::codex::research_session_hook(home)?
+    } else {
+        None
+    };
     if role.research_tools_only() {
         let config = process
             .rpc(
@@ -1018,7 +1026,17 @@ async fn run_inner(
                 Duration::from_secs(30),
             )
             .await?;
-        agent_run_adapters::codex::verify_research_config(&config)?;
+        agent_run_adapters::codex::verify_research_config(&config, research_hook.is_some())?;
+        if let Some(command) = &research_hook {
+            let listed = process
+                .rpc(
+                    "hooks/list",
+                    json!({"cwds": [record.request.workdir]}),
+                    Duration::from_secs(30),
+                )
+                .await?;
+            agent_run_adapters::codex::verify_research_hook_list(&listed, command)?;
+        }
     }
     // Managed and research checks above already require both switches. For
     // ordinary launches the sealed bytes distinguish new homes from legacy ones.
@@ -1254,7 +1272,7 @@ async fn run_inner(
                 &record.id,
                 "research_runtime_tools_v1",
                 &json!({
-                    "disabled_features": agent_run_adapters::codex::RESEARCH_DISABLED_FEATURES,
+                    "disabled_features": agent_run_adapters::codex::research_disabled(research_hook.is_some()).collect::<Vec<_>>(),
                     "agents_enabled": false, "environment_access": false,
                     "raw_command_network": false, "composition": "native_isolate",
                     "worker_tools": expected,
@@ -3289,6 +3307,7 @@ mod tests {
                 command: vec!["/fixture/bridge-hook".into()],
                 matcher: Some("mcp__agent-pool__.*".into()),
             },
+            pull_hook: None,
             codex: Some(agent_run_adapters::managed_role::CodexSelection {
                 pool_server: "agent-pool".into(),
                 pool_namespace: "agent_pool".into(),
@@ -3310,6 +3329,7 @@ mod tests {
             let role = super::ManagedCodexRole {
                 pre_tool_use: pinned,
                 permission_request: &permission,
+                session_start: &serde_json::Value::Null,
                 hook_state: &state,
                 inventory: &inventory,
                 selection: &selection,
@@ -3426,6 +3446,7 @@ mod tests {
         let managed = super::ManagedCodexRole {
             pre_tool_use: &hooks["PreToolUse"],
             permission_request: &hooks["PermissionRequest"],
+            session_start: &hooks["SessionStart"],
             hook_state: &hooks["state"],
             inventory: &live.selection.inventory,
             selection: &live.selection,

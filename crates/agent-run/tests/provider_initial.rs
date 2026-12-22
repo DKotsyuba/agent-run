@@ -8247,3 +8247,156 @@ async fn fixture_service(home: std::path::PathBuf) -> Service {
     let broker = test_broker::broker_for(&home).await;
     Service::new(home).with_writer(broker.writer())
 }
+
+/// The delivery choice and the rendered Pull generation are frozen per
+/// lineage: a lineage admitted under Run delivery keeps getting the brief from
+/// Run, one admitted under Bridge delivery never does, whatever the current
+/// configuration says. A Bridge hook without Pull support refuses only the
+/// Bridge lineage, before its engine starts.
+async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, account: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = |name: &str, body: &str| {
+        let path = home.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let memory = script(
+        "fake-agent-memory",
+        "echo run >> \"${0%/*}/brief-runs\"; echo 'brief digest 0011223344556677'",
+    );
+    let hook = script("bridge-hook", "echo \"ignored a malformed $3 value\" >&2");
+    let runs = || {
+        fs::read_to_string(home.join("brief-runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let choose = |delivery: &str, generation: i64| {
+        edit_config(home, |config| {
+            config.as_table_mut().unwrap().insert(
+                "memory_brief".into(),
+                toml::toml! { binary = (memory.clone()) delivery = delivery pull_generation = generation }
+                    .into(),
+            );
+            for name in ["codex", "claude-code"] {
+                if let Some(entry) = config["harnesses"].get_mut(name) {
+                    let hook = toml::toml! {
+                        event = "SessionStart"
+                        command = [(hook.clone()), "/run/fixture.sock", name]
+                    };
+                    entry
+                        .as_table_mut()
+                        .unwrap()
+                        .insert("hooks".into(), toml::Value::Array(vec![hook.into()]));
+                }
+            }
+        });
+    };
+    let service = fixture_service(home.to_owned()).await;
+    let row = |id: &AgentId| {
+        agent_run_store::fixture::open(home)
+            .unwrap()
+            .get(id)
+            .unwrap()
+    };
+    let event = |id: &AgentId| {
+        agent_run_store::fixture::open(home)
+            .unwrap()
+            .last_event(id, "memory_brief_v1")
+            .unwrap()
+            .unwrap()
+    };
+    let start = async |request_id: &str| -> AgentId {
+        let admitted = service
+            .admit_provider(request_for(home, provider, request_id, Some(account)))
+            .await
+            .unwrap();
+        serde_json::from_value(admitted["agent_id"].clone()).unwrap()
+    };
+    let resume = async |parent: &AgentId, request_id: &str| -> AgentId {
+        let admitted = service
+            .admit_provider_resume(
+                &row(parent),
+                "fixture:answer".into(),
+                Some(request_id.into()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        serde_json::from_value(admitted["agent_id"].clone()).unwrap()
+    };
+    let rendered = |id: &AgentId| {
+        let runtime = row(id).identity.unwrap()["runtime_home"].clone();
+        let file = if harness == "codex" {
+            "config.toml"
+        } else {
+            "settings.json"
+        };
+        fs::read_to_string(Path::new(runtime.as_str().unwrap()).join(file)).unwrap()
+    };
+    let delivered = |trigger: &str| {
+        serde_json::json!({"version":1,"delivery":"run","trigger":trigger,
+            "outcome":"delivered","digest":"0011223344556677","bytes":29,"pull_generation":7})
+    };
+    let delegated = |trigger: &str| {
+        serde_json::json!({"version":1,"delivery":"bridge","trigger":trigger,
+            "outcome":"delegated","bytes":0,"pull_generation":8})
+    };
+
+    choose("run", 7);
+    let old = start("old").await;
+    run_to_end(home, &old).await;
+    assert_eq!(event(&old), delivered("start"));
+    assert!(rendered(&old).contains(&format!("{harness} --pull-gen 7")));
+    assert_eq!(runs(), 1);
+
+    choose("bridge", 8);
+    let old_child = resume(&old, "old-child").await;
+    run_to_end(home, &old_child).await;
+    assert_eq!(event(&old_child), delivered("resume"));
+    assert!(rendered(&old_child).contains("--pull-gen 7"));
+    assert_eq!(runs(), 2);
+    let new = start("new").await;
+    run_to_end(home, &new).await;
+    assert_eq!(event(&new), delegated("start"));
+    assert!(rendered(&new).contains(&format!("{harness} --pull-gen 8")));
+
+    choose("run", 7);
+    let new_child = resume(&new, "new-child").await;
+    run_to_end(home, &new_child).await;
+    assert_eq!(event(&new_child), delegated("resume"));
+    assert!(rendered(&new_child).contains("--pull-gen 8"));
+    assert_eq!(runs(), 2, "Run never fetches for a Bridge lineage");
+
+    script("bridge-hook", "echo 'not a JSON object' >&2");
+    let refused = resume(&new_child, "new-refused").await;
+    let mut child = supervisor(home, &refused).await;
+    tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = row(&refused);
+    assert_eq!(refused.status, Status::Failed);
+    let text = refused.failure_text.unwrap_or_default();
+    assert!(text.contains("does not support --pull-gen"), "{text}");
+    let old_grandchild = resume(&old_child, "old-grandchild").await;
+    run_to_end(home, &old_grandchild).await;
+    assert_eq!(event(&old_grandchild), delivered("resume"));
+    assert_eq!(runs(), 3);
+}
+
+/// Claude Code start and resume across the delivery switch.
+#[tokio::test]
+async fn claude_brief_delivery_is_frozen_per_lineage() {
+    let (_temp, home) = home();
+    brief_delivery_is_frozen(&home, "claude-code", "glm-user", "work").await;
+}
+
+/// Codex start and resume across the delivery switch.
+#[tokio::test]
+async fn codex_brief_delivery_is_frozen_per_lineage() {
+    let (_temp, home) = codex_home_with(&["healthy"]);
+    brief_delivery_is_frozen(&home, "codex", "codex-user", "a").await;
+}

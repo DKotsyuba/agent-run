@@ -908,9 +908,13 @@ both standalone and operator-socket calls; it is refused on `hook context` and
 `hook bridge-pull`. It performs the same bindings as the default hook,
 including independent per-job batch bindings and their successes or failures,
 but prints `{}` on stdout instead of the PostToolUse `hookSpecificOutput`
-context (also for a restart wait). Failures keep their existing stderr
-diagnostics and exit status; a batch with any failed job still prints every
-diagnostic to stderr and exits 2. Without `--quiet`, and on the existing
+context (also for a restart wait). A failure never reaches the host session
+either: the hook still prints `{}`, leaves stderr empty and exits 0, and each
+failed binding is one `hook_bind_failed` warning in the Run log. An operator
+call and an invocation that cannot be parsed have no log; they write that
+record to stderr, still with exit 0. The session learns about failures from
+`hook bridge-pull`, whose `run.bind_error` item carries every failed binding
+and a restart wait that was not recorded. Without `--quiet`, and on the existing
 `hook context` and `hook bind` commands, payload handling, output, exit behavior
 and OpenCode transport support are unchanged.
 

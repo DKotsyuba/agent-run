@@ -9,10 +9,10 @@ use crate::{
     materialize::{self, Snapshot},
 };
 use agent_run_config::{
-    config::{self, Config, Runtime},
+    config::{self, Config, Hook, Runtime},
     policy,
     profiles::Profile,
-    provider_config::ProviderConfig,
+    provider_config::{BriefDelivery, MemoryBrief, ProviderConfig},
     role_plan::{ResolvedRolePlan, role_from_authority},
 };
 use agent_run_domain::{
@@ -166,12 +166,18 @@ impl ProviderLaunchPlan {
 
 /// Returns one v1-shaped runtime solely to reuse the established asset and
 /// grant materializer and policy evaluation; no v1 provider selection or GLM
-/// adapter is invoked. Errors when `harness` is not configured.
+/// adapter is invoked. A configured `[memory_brief] pull_generation` is added
+/// to the harness's `SessionStart` Bridge hook as `--pull-gen <G>`. Errors when
+/// `harness` is not configured or has no such hook.
 pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Result<Runtime> {
     let native = config
         .harnesses
         .get(&harness)
         .ok_or_else(|| invalid("unknown harness"))?;
+    let mut hooks = native.hooks.clone();
+    if let Some((index, hook)) = configured_pull_hook(config, harness)? {
+        hooks[index] = hook;
+    }
     serde_json::from_value(json!({
         "enabled": true,
         "adapter": match harness { HarnessId::Codex => "codex", HarnessId::ClaudeCode => "claude", HarnessId::OpenCode => "opencode" },
@@ -180,7 +186,7 @@ pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Resu
         "models": [model],
         "max_active_agents": native.max_active_agents,
         "native_settings": native.native_settings,
-        "hooks": native.hooks,
+        "hooks": hooks,
         "plugins": native.plugins,
         "plugin_snapshot_assets": native.plugin_snapshot_assets,
         "plugin_options": native.plugin_options,
@@ -190,6 +196,64 @@ pub fn runtime(config: &ProviderConfig, harness: HarnessId, model: &str) -> Resu
         "rust": native.rust,
     }))
     .map_err(|_| invalid("cannot translate validated harness settings"))
+}
+
+/// The harness's `SessionStart` Bridge hook with the configured Pull generation
+/// appended, and its position among the declared hooks.
+fn configured_pull_hook(
+    config: &ProviderConfig,
+    harness: HarnessId,
+) -> Result<Option<(usize, Hook)>> {
+    let Some(generation) = config
+        .memory_brief
+        .pull()
+        .filter(|_| harness != HarnessId::OpenCode)
+    else {
+        return Ok(None);
+    };
+    let hooks = &config
+        .harnesses
+        .get(&harness)
+        .ok_or_else(|| invalid("unknown harness"))?
+        .hooks;
+    let index = MemoryBrief::pull_hook(harness, hooks)?;
+    let mut hook = hooks[index].clone();
+    hook.command
+        .extend(["--pull-gen".into(), generation.to_string()]);
+    Ok(Some((index, hook)))
+}
+
+/// The rendered `SessionStart` Bridge hook a launch of `role` carries for its
+/// memory brief; `None` when no Pull generation is configured or the brief is
+/// disabled. Managed Pool and research homes, which drop every other operator
+/// hook, keep exactly this one.
+///
+/// A Codex research home has no other route into its session, but on macOS
+/// Bridge can queue messages into any registered Codex thread. The hook, which
+/// registers the session, is therefore left out there: a shadow generation is
+/// not rendered, and Bridge delivery is refused because nobody would deliver.
+pub fn pull_hook(
+    config: &ProviderConfig,
+    harness: HarnessId,
+    role: &ResolvedRolePlan,
+) -> Result<Option<Hook>> {
+    let hook = configured_pull_hook(config, harness)?.map(|(_, hook)| hook);
+    let queueable = harness == HarnessId::Codex && !cfg!(target_os = "linux");
+    if queueable && role.research_tools_only() {
+        return without_pull_hook(hook, config.memory_brief.delivery);
+    }
+    Ok(hook)
+}
+
+/// Leaves a configured `hook` out of a launch that must not register with
+/// Bridge; refused when Bridge is the one to deliver the brief.
+fn without_pull_hook(hook: Option<Hook>, delivery: BriefDelivery) -> Result<Option<Hook>> {
+    if hook.is_some() && delivery == BriefDelivery::Bridge {
+        return Err(invalid(
+            "[memory_brief] delivery = \"bridge\" cannot serve Codex research roles on this platform: registering the session would let Bridge queue messages into it",
+        ));
+    }
+    Ok(None)
 }
 
 /// Returns existing shared role, skill, MCP, and environment declarations for
@@ -523,6 +587,7 @@ pub fn materialize_selected_for_route(
         append_worker_instructions(&mut role_profile.body, worker_instructions.as_deref());
     }
     let mut runtime = runtime(config, definition.harness, model)?;
+    let pull_hook = pull_hook(config, definition.harness, &role)?;
     let managed = crate::managed_role::select(config, definition.harness, &role, role.worker_mcp)?;
     crate::validate_executable(&runtime)?;
     crate::validate_role(&runtime, &role_profile)?;
@@ -588,6 +653,7 @@ pub fn materialize_selected_for_route(
         worker_instructions.as_deref(),
         &role.skills,
         managed.as_ref(),
+        pull_hook.as_ref(),
         otel,
     )?;
     Ok((snapshot, Sha256Digest::from_str(&digest)?))
@@ -1239,4 +1305,32 @@ fn claude_args(
         args.extend(["--session-id".into(), uuid::Uuid::new_v4().to_string()]);
     }
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where a launch must not register with Bridge, a shadow generation is
+    /// left out and Bridge delivery is refused instead of dropping the brief.
+    #[test]
+    fn a_launch_without_the_pull_hook_never_loses_its_brief_silently() {
+        let hook = || {
+            Some(Hook {
+                event: "SessionStart".into(),
+                command: vec!["/opt/bridge-hook".into()],
+                matcher: None,
+            })
+        };
+        for (hook, delivery, accepted) in [
+            (None, BriefDelivery::Run, true),
+            (hook(), BriefDelivery::Run, true),
+            (None, BriefDelivery::Bridge, true),
+            (hook(), BriefDelivery::Bridge, false),
+        ] {
+            let result = without_pull_hook(hook, delivery);
+            assert_eq!(result.is_ok(), accepted);
+            assert!(result.is_err() || result.unwrap().is_none());
+        }
+    }
 }
