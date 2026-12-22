@@ -3,7 +3,7 @@
 //! The supervisor freezes an instruction in its command row and the carrier
 //! stores the result of the native write. This pass does the rest: it publishes
 //! the frozen event and ends instructions the carrier will never report. It
-//! never writes to a worker. [`fix_route`] is the supervisor's part at launch.
+//! never writes to a worker. `fix_route` is the supervisor's part at launch.
 
 use crate::{
     Result, broker_writer::BROKER_BUDGET, delivery::bridge, persist::Persist, service::Service,
