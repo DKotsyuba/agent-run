@@ -824,6 +824,116 @@ fn held_instruction_of_an_ended_worker_blocks_its_continuation() {
     }
 }
 
+/// With Bridge down, an earlier instruction holds a continuation back only while
+/// Bridge could still hand it over: a write that was made, or a final state
+/// Bridge reported, releases it, and anything less does not.
+#[test]
+fn only_a_proven_end_admits_a_continuation_without_bridge() {
+    type Setup = fn(&Fixture, &Bridge, i64);
+    /// Writes the instruction as the carrier does and stores how that ended.
+    fn written(fixture: &Fixture, command: i64, result: Value) {
+        let mut store = fixture.store();
+        let home = fixture.temp.path();
+        assert!(carry(
+            &mut store,
+            home,
+            &fixture.id,
+            &fixture.attempt,
+            command
+        ));
+        store
+            .complete_command(&fixture.id, command, &result)
+            .unwrap();
+    }
+    /// Lets the broker read `delivery` while the execution still runs.
+    fn reported(fixture: &Fixture, bridge: &Bridge, delivery: DeliveryState) {
+        bridge.deliver(delivery);
+        assert_eq!(pass(fixture), 1);
+    }
+    let cases: [(&str, bool, Setup); 12] = [
+        ("frame written", true, |fixture, _, command| {
+            written(
+                fixture,
+                command,
+                json!({"accepted":true,"evidence":"stdin_written"}),
+            )
+        }),
+        ("native reply", true, |fixture, _, command| {
+            written(
+                fixture,
+                command,
+                json!({"accepted":true,"evidence":"native_reply"}),
+            )
+        }),
+        ("Bridge accepted", true, |fixture, bridge, _| {
+            reported(fixture, bridge, DeliveryState::Accepted)
+        }),
+        ("Bridge hook", true, |fixture, bridge, _| {
+            reported(fixture, bridge, DeliveryState::HookSubmitted)
+        }),
+        ("Bridge refused", true, |fixture, bridge, _| {
+            reported(fixture, bridge, DeliveryState::Refused)
+        }),
+        ("open", false, |_, _, _| {}),
+        ("write started", false, |fixture, _, command| {
+            let home = fixture.temp.path();
+            let mut store = fixture.store();
+            assert!(carry(
+                &mut store,
+                home,
+                &fixture.id,
+                &fixture.attempt,
+                command
+            ));
+        }),
+        ("write interrupted", false, |fixture, _, command| {
+            written(
+                fixture,
+                command,
+                json!({"accepted":null,"reason":"write_interrupted"}),
+            )
+        }),
+        ("unknown write", false, |fixture, _, command| {
+            written(
+                fixture,
+                command,
+                json!({"accepted":null,"reason":"native_delivery_uncertain"}),
+            )
+        }),
+        ("Bridge review", false, |fixture, bridge, _| {
+            reported(fixture, bridge, DeliveryState::Review)
+        }),
+        ("Bridge lost it", false, |fixture, bridge, _| {
+            bridge.with(|state| state.events.clear());
+            assert_eq!(pass(fixture), 1);
+        }),
+        ("refused without Bridge", false, |fixture, _, command| {
+            written(
+                fixture,
+                command,
+                json!({"accepted":false,"reason":"agent_terminal"}),
+            )
+        }),
+    ];
+    for (name, admitted, setup) in cases {
+        let fixture = worker();
+        let home = fixture.temp.path();
+        let bridge = Bridge::start(home);
+        let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
+        pass(&fixture);
+        setup(&fixture, &bridge, command);
+        fs::remove_file(&bridge.socket).unwrap();
+        end_execution(&fixture);
+        continued(&fixture);
+        block_on(async {
+            let writer = Harness::start(home);
+            let service = Service::new(home.to_owned()).with_writer(writer.broker());
+            let gate = retire_before(&service, &fixture.id).await;
+            assert_eq!(gate.is_ok(), admitted, "{name}: {gate:?}");
+        });
+    }
+}
+
 /// With Bridge taken out of the configuration, an ended worker's published
 /// instruction is closed as unknown after the budget, never as not delivered. An
 /// unreadable instruction beside it changes nothing.
@@ -1036,7 +1146,7 @@ fn bridge_states_map_to_honest_ends() {
         },
     };
     let plain = input(None, true);
-    let end = |delivery, attempt_state, terminal| {
+    let report = |delivery, attempt_state, custody, terminal| {
         let mut status = status(EventReceipt {
             event_id: "event".into(),
             producer: "agent-run".into(),
@@ -1053,7 +1163,11 @@ fn bridge_states_map_to_honest_ends() {
         });
         status.delivery.delivery = delivery;
         status.delivery.attempt_state = attempt_state;
+        status.custody_state = custody;
         bridge_end(Some(&status), &plain, terminal)
+    };
+    let end = |delivery, attempt, terminal| {
+        report(delivery, attempt, CustodyState::Pending, terminal).map(|(end, _)| end)
     };
     for (delivery, attempt, running, ended) in [
         (D::Unhanded, None, None, Some(BridgeEnd::NotDelivered)),
@@ -1093,11 +1207,32 @@ fn bridge_states_map_to_honest_ends() {
         assert_eq!(end(delivery, attempt, false), running, "{delivery:?}");
         assert_eq!(end(delivery, attempt, true), ended, "{delivery:?}");
     }
-    // An event Bridge confirmed and then lost has no evidence left.
-    assert_eq!(bridge_end(None, &plain, false), Some(BridgeEnd::Unknown));
+    // Only a final state of Bridge itself rules out a later hand-over.
+    let pending = CustodyState::Pending;
+    for (delivery, attempt, custody, ruled_out) in [
+        (D::Accepted, Some(A::NativeAccepted), pending, true),
+        (D::HookSubmitted, Some(A::HookSubmitted), pending, true),
+        (D::Refused, Some(A::PermanentRefusal), pending, true),
+        (D::Disposed, None, pending, true),
+        (D::Unhanded, None, CustodyState::Expired, true),
+        (D::Unhanded, None, pending, false),
+        (D::Reserved, Some(A::Reserved), pending, false),
+        (D::Held, Some(A::NativeHeld), pending, false),
+        (D::Review, Some(A::OutcomeUnknown), pending, false),
+        (D::Disposed, Some(A::OutcomeUnknown), pending, false),
+    ] {
+        let ended = report(delivery, attempt, custody, true).map(|(_, proof)| proof);
+        assert_eq!(ended, Some(ruled_out), "{delivery:?} {custody:?}");
+    }
+    // An event Bridge confirmed and then lost has no evidence left, and one it
+    // never showed proves nothing either.
+    assert_eq!(
+        bridge_end(None, &plain, false),
+        Some((BridgeEnd::Unknown, false))
+    );
     assert_eq!(
         bridge_end(None, &input(Some(1), false), false),
-        Some(BridgeEnd::Expired)
+        Some((BridgeEnd::Expired, false))
     );
 }
 

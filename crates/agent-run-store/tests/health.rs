@@ -1002,7 +1002,14 @@ fn ping_through_bridge_is_rechecked_and_expiry_blames_no_worker() {
     let (_home, mut store, run, id) = handed();
     assert!(
         store
-            .update_input(&run, id, &InputChange::Settle(BridgeEnd::Expired))
+            .update_input(
+                &run,
+                id,
+                &InputChange::Settle {
+                    end: BridgeEnd::Expired,
+                    ruled_out: false,
+                }
+            )
             .unwrap()
     );
     control(&mut store, &run, 461.0);

@@ -277,10 +277,10 @@ impl InputBroker {
             let Step::Change(change) = step else {
                 return Ok(false);
             };
-            let settles = matches!(change, InputChange::Settle(_));
+            let settles = matches!(change, InputChange::Settle { .. });
             let progress = match &change {
                 InputChange::Delivery(delivery) => delivery.waiting.is_none(),
-                InputChange::Settle(_) => false,
+                InputChange::Settle { .. } => false,
             };
             let applied = pass.store(open, change.clone()).await?;
             *changed += usize::from(applied);
@@ -298,7 +298,9 @@ impl InputBroker {
 
     /// Decides the next change of one instruction and does its Bridge call.
     async fn step(&mut self, pass: &mut Pass<'_>, open: &OpenInput, queued: bool) -> Result<Step> {
-        let settle = |end| Ok(Step::Change(InputChange::Settle(end)));
+        let close = |end, ruled_out| Ok(Step::Change(InputChange::Settle { end, ruled_out }));
+        // Ends Agent Run decides itself say nothing about what Bridge holds.
+        let settle = |end| close(end, false);
         match open.write {
             OpenWrite::Live => return Ok(Step::Unchanged),
             OpenWrite::Lost => return settle(BridgeEnd::Unknown),
@@ -344,7 +346,7 @@ impl InputBroker {
                 return Ok(Step::Change(InputChange::Delivery(InputDelivery {
                     target: Some(if accepted { target.clone() } else { current }),
                     accepted,
-                    waiting: None,
+                    ..Default::default()
                 })));
             }
             if !pass.publish(input, target).await? {
@@ -354,7 +356,7 @@ impl InputBroker {
             return Ok(Step::Change(InputChange::Delivery(InputDelivery {
                 target: Some(target.clone()),
                 accepted: true,
-                waiting: None,
+                ..Default::default()
             })));
         }
         // The end of the execution is worth a question at once: its scope must be
@@ -370,9 +372,10 @@ impl InputBroker {
         }
         self.checked.insert(open.command, Instant::now());
         let status = pass.status(input, target, open.terminal).await?;
-        if let Some(end) = status.and_then(|event| bridge_end(event.as_ref(), input, open.terminal))
+        if let Some((end, ruled_out)) =
+            status.and_then(|event| bridge_end(event.as_ref(), input, open.terminal))
         {
-            return settle(end);
+            return close(end, ruled_out);
         }
         if !open.terminal {
             return Ok(Step::Unchanged);
@@ -393,13 +396,14 @@ const RETIRE_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const SCOPE_OPEN_REFUSAL: &str = "continuation_unavailable: Agent Bridge has not confirmed that it dropped instructions of an earlier execution. Start the Agent Bridge that held them and retry resume.";
 
 /// Refuses to continue `parent` while Bridge may still hand over instructions of
-/// it or of an execution it continues.
+/// it or of an execution it continues, that is while one of them has no durable
+/// proof of its end; see [`unretired_scopes`].
 ///
 /// Call before the continuation is admitted. Bridge addresses the native
 /// session, which the continuation shares, and a hook would deliver an old
 /// instruction there, whatever route the continuation takes. Scopes not yet
-/// confirmed closed are closed now, within a few seconds. A lineage without them
-/// does not depend on Bridge.
+/// confirmed closed are closed now, within a few seconds. A lineage without them,
+/// including one whose instructions are proven over, does not depend on Bridge.
 ///
 /// # Errors
 /// `Unsupported` with [`SCOPE_OPEN_REFUSAL`] when Bridge does not confirm, which
@@ -486,44 +490,48 @@ fn wait(input: &HandedInput, waiting: InputWait) -> Step {
 ///
 /// The caller asks only when no carrier recorded a write. For an ended execution
 /// the scope is retired, so an event Bridge has not invoked is never delivered.
+/// The flag is true when the reported state itself is final: Bridge never hands
+/// the event over afterwards. It is what lets a later continuation go on without
+/// asking Bridge, so every doubtful state leaves it false.
 fn bridge_end(
     status: Option<&EventStatus>,
     input: &HandedInput,
     terminal: bool,
-) -> Option<BridgeEnd> {
+) -> Option<(BridgeEnd, bool)> {
     let Some(status) = status else {
         // Bridge confirmed custody earlier and lost the event with its evidence.
-        if input.delivery.accepted {
-            return Some(BridgeEnd::Unknown);
-        }
-        return Some(if terminal {
+        let end = if input.delivery.accepted {
+            BridgeEnd::Unknown
+        } else if terminal {
             BridgeEnd::NotDelivered
         } else {
             BridgeEnd::Expired
-        });
+        };
+        return Some((end, false));
     };
     let undelivered = match status.custody_state {
         CustodyState::Expired if input.expires_at_ms.is_some() => BridgeEnd::Expired,
         _ => BridgeEnd::NotDelivered,
     };
+    // Bridge closed custody of the event, whatever the delivery state says.
+    let closed = status.custody_state != CustodyState::Pending;
     match status.delivery.delivery {
-        DeliveryState::Accepted => Some(BridgeEnd::NativeReply),
-        DeliveryState::HookSubmitted => Some(BridgeEnd::HookSubmitted),
-        DeliveryState::Refused => Some(undelivered),
-        DeliveryState::Review => Some(BridgeEnd::Unknown),
+        DeliveryState::Accepted => Some((BridgeEnd::NativeReply, true)),
+        DeliveryState::HookSubmitted => Some((BridgeEnd::HookSubmitted, true)),
+        DeliveryState::Refused => Some((undelivered, true)),
+        // An operator may still retry it.
+        DeliveryState::Review => Some((BridgeEnd::Unknown, false)),
         DeliveryState::Disposed => Some(match status.delivery.attempt_state {
             None
             | Some(AttemptState::Reserved | AttemptState::KnownUnsent | AttemptState::Closed) => {
-                undelivered
+                (undelivered, true)
             }
-            Some(_) => BridgeEnd::Unknown,
+            Some(_) => (BridgeEnd::Unknown, false),
         }),
-        DeliveryState::Unhanded => {
-            (terminal || status.custody_state != CustodyState::Pending).then_some(undelivered)
-        }
-        DeliveryState::Reserved => terminal.then_some(undelivered),
+        DeliveryState::Unhanded => (terminal || closed).then_some((undelivered, closed)),
+        DeliveryState::Reserved => terminal.then_some((undelivered, false)),
         // The harness that held it has ended with the execution.
-        DeliveryState::Held => terminal.then_some(BridgeEnd::Unknown),
+        DeliveryState::Held => terminal.then_some((BridgeEnd::Unknown, false)),
         DeliveryState::Invoking => None,
     }
 }

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 /// Event that records the input route a supervisor fixed at launch.
 pub const ROUTE_EVENT: &str = "worker_input_route";
 
-/// Event of an execution admitted with the `bridge` input setting.
+/// Admission event of an execution admitted with the `bridge` input setting.
 const SETTING_EVENT: &str = "worker_input_setting";
 
 /// Event that records Bridge's confirmation that it closed the delivery scope of
@@ -308,6 +308,10 @@ pub struct InputDelivery {
     /// Why the instruction has not reached Bridge yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<InputWait>,
+    /// Bridge reported a final state of the undelivered event when the
+    /// instruction ended, so it is never handed over later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ruled_out: bool,
 }
 
 /// Fixed Bridge deployment and session address of one instruction.
@@ -353,7 +357,13 @@ pub enum InputChange {
     /// Records publication progress.
     Delivery(InputDelivery),
     /// Ends the instruction.
-    Settle(BridgeEnd),
+    Settle {
+        /// How it ended.
+        end: BridgeEnd,
+        /// Bridge's own final state says that the event is never handed over
+        /// later; absence of an event or of a report says nothing.
+        ruled_out: bool,
+    },
 }
 
 /// Write recorded for an instruction that has no result yet.
@@ -404,15 +414,20 @@ pub fn open_inputs(conn: &Connection) -> Result<Vec<(i64, Result<OpenInput>)>> {
 /// Lists the delivery scopes of ended executions that Bridge has not confirmed closed.
 ///
 /// An execution is listed once per Bridge deployment that may hold an event of
-/// it, whatever result the instruction got, until [`SCOPE_RETIRED_EVENT`] is
-/// recorded for it. `continued` limits the list to that execution and the ones
-/// it continues. A deployment that cannot be read is left out.
+/// it, until [`SCOPE_RETIRED_EVENT`] is recorded for it. Without `continued`
+/// every published instruction counts, whatever result it got. With it the list
+/// covers that execution and the ones it continues, and only the instructions
+/// Bridge could still hand over: those without a result that says the native
+/// write was made (`accepted: true`) and without Bridge's final state
+/// ([`InputDelivery::ruled_out`]). A deployment that cannot be read is left out.
 pub fn unretired_scopes(
     conn: &Connection,
     continued: Option<&AgentId>,
 ) -> Result<Vec<(AgentId, BridgeOwner)>> {
     let only = if continued.is_some() {
-        "c.agent_id IN (SELECT id FROM line)"
+        "c.agent_id IN (SELECT id FROM line) AND NOT (c.state='completed' \
+         AND (json_type(c.result_json,'$.accepted') IS 'true' \
+         OR json_type(c.payload_json,'$.bridge.delivery.ruled_out') IS 'true'))"
     } else {
         "?1 IS NULL"
     };
@@ -866,7 +881,14 @@ impl crate::Store<'_> {
                 let mut row = CommandRow::read(&tx, execution, command)?.ok_or(Error::Conflict)?;
                 store_handed(&tx, command, &mut row.payload, &input)?;
             }
-            InputChange::Settle(end) => {
+            InputChange::Settle { end, ruled_out } => {
+                if *ruled_out && open.write == OpenWrite::None {
+                    let mut input = open.input.ok_or(Error::Conflict)?;
+                    input.delivery.ruled_out = true;
+                    let mut row =
+                        CommandRow::read(&tx, execution, command)?.ok_or(Error::Conflict)?;
+                    store_handed(&tx, command, &mut row.payload, &input)?;
+                }
                 let result = match (open.write, end) {
                     (OpenWrite::Live, _) => return Ok(false),
                     (OpenWrite::Lost, _) => write_interrupted(),

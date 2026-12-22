@@ -338,13 +338,28 @@ scope of an ended execution is therefore a duty of its own, apart from the
 results of its instructions. While such an execution may have published an event
 and Bridge has not confirmed that it closed the scope, the pass asks again, at
 most every five seconds, and records the confirmation as one
-`worker_input_scope_retired` event. A continuation is not admitted while a scope
-of its parent or of an earlier execution is unconfirmed, whatever route it would
-take: admission asks Bridge, waits at most five seconds and otherwise refuses
-with `continuation_unavailable`, before any harness starts. A planned restart
-retries that refusal within its resume window. A lineage without such a scope
-does not need Bridge. A deployment removed from or changed in the configuration
-cannot confirm, so restore it to continue those executions.
+`worker_input_scope_retired` event. This covers every published event, whatever
+result it got.
+
+A continuation asks less. An unconfirmed scope of its parent or of an earlier
+execution holds it back only while Bridge could still hand over an instruction
+of that scope, whatever route the continuation would take:
+
+| Published instruction | Without Bridge's confirmation |
+| --- | --- |
+| The native write was made (`accepted: true`: the harness replied, or the Claude frame was written), or Bridge reported it accepted or submitted by a hook | admitted |
+| Not delivered, and Bridge itself reported a final state: refused, disposed with no possible effect, or custody closed, as on expiry | admitted |
+| No result yet, with or without a started write | refused |
+| `accepted: null`: an unknown native outcome, `write_interrupted`, an event Bridge holds for review or in the harness, or one it lost | refused |
+| Not delivered without such a report: Bridge did not show the event, or had not closed it | refused |
+
+The broker records the second row in `payload_json.bridge.delivery.ruled_out`
+together with the result. To continue, admission asks Bridge to close the
+scopes, waits at most five seconds and otherwise refuses with
+`continuation_unavailable`, before any harness starts. A planned restart retries
+that refusal within its resume window. A lineage whose instructions are all
+admitted rows does not need Bridge. A deployment removed from or changed in the
+configuration cannot confirm, so restore it to continue the other ones.
 
 Bridge then calls the supervisor's owner socket. The supervisor rechecks expiry,
 cancellation and `finish`, commits `write_started` before its single native

@@ -1016,7 +1016,14 @@ mod tests {
         );
         assert!(
             store
-                .update_input(&run, command, &InputChange::Settle(BridgeEnd::NotDelivered))
+                .update_input(
+                    &run,
+                    command,
+                    &InputChange::Settle {
+                        end: BridgeEnd::NotDelivered,
+                        ruled_out: false,
+                    }
+                )
                 .unwrap()
         );
         assert_eq!(

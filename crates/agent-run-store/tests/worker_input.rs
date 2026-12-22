@@ -631,7 +631,10 @@ fn settlement_never_contradicts_a_started_write() {
     run(&mut store, &id, ATTEMPT);
     let command = handed(&mut store, &id, "go on");
     begin(&mut store, &id, command);
-    let settle = InputChange::Settle(BridgeEnd::NotDelivered);
+    let settle = InputChange::Settle {
+        end: BridgeEnd::NotDelivered,
+        ruled_out: false,
+    };
     assert_eq!(open_write(&store), [OpenWrite::Live]);
     assert!(!store.update_input(&id, command, &settle).unwrap());
     end(&store, &id);
