@@ -305,6 +305,38 @@ fn write_not_taken_stays_with_bridge() {
     }
 }
 
+/// The payload names the subject and the expiry; an unmarked payload of an older
+/// broker is a steer or a native job's result.
+#[test]
+fn payload_names_the_subject() {
+    for (payload, kind, expires) in [
+        (json!({"text":"go"}), InputKind::Steer, None),
+        (
+            json!({"text":"t","native_completion":true}),
+            InputKind::NativeJob,
+            None,
+        ),
+        (
+            json!({"text":"t","native_completion":true,"input_kind":"wait"}),
+            InputKind::Wait,
+            None,
+        ),
+        (
+            json!({"text":"t","input_kind":"restart","expires_at":12.5}),
+            InputKind::Restart,
+            Some(12_500),
+        ),
+        (
+            json!({"process_watch_id":"w","native_completion":true}),
+            InputKind::Process,
+            None,
+        ),
+    ] {
+        assert_eq!(worker_input::subject(&payload).unwrap(), (kind, expires));
+    }
+    assert!(worker_input::subject(&json!({"input_kind":"other"})).is_err());
+}
+
 /// Events of another execution, scope, attempt or command are refused before
 /// anything is recorded, so an old instruction cannot reach a resumed worker.
 #[test]

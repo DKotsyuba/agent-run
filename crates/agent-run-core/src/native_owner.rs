@@ -4,11 +4,11 @@ use agent_run_adapters::{
     io::Process,
     native_owner::{self, Call, Reply},
 };
-use agent_run_domain::domain::{Constraint, Status};
+use agent_run_domain::domain::{AgentId, Constraint, Status};
 use agent_run_platform::process;
 use agent_run_store::{
     ops::JournalFragment,
-    worker_input::{self, WriteRefusal, WriteStart},
+    worker_input::{self, InputKind, WriteRefusal, WriteStart},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -150,8 +150,34 @@ pub enum InputStart {
     /// Write the request text once, then call [`finish_input`].
     Write {
         /// Agent Run's own instruction behind the event, absent for another producer.
-        command: Option<i64>,
+        instruction: Option<Instruction>,
     },
+}
+
+/// Agent Run's own instruction that a harness loop is about to write.
+pub struct Instruction {
+    /// Command that receives the result.
+    pub command: i64,
+    /// Subject of the instruction.
+    kind: InputKind,
+    /// Text without Bridge's frame.
+    text: String,
+}
+
+impl Instruction {
+    /// Transcript rows of the instruction, as the direct route journals them: the
+    /// redacted text without Bridge's frame, and nothing for a process result.
+    pub fn fragments(
+        &self,
+        process: &Process,
+        store: &Persist,
+        run: &AgentId,
+    ) -> Result<Vec<JournalFragment>> {
+        if self.kind == InputKind::Process {
+            return Ok(Vec::new());
+        }
+        store.user_fragments(run, &process.redact(&self.text))
+    }
 }
 
 /// How the one native write of an owner request ended.
@@ -206,10 +232,17 @@ pub async fn begin_input(
         }
         _ => None,
     };
+    let mut handed = None;
     if let Some(source) = source {
         let scope = source.scope.as_deref();
         match worker_input::find_write(&store.conn, &record.id, &source.event_id, scope) {
-            Ok(Ok(_)) => {}
+            Ok(Ok((command, input))) => {
+                handed = Some(Instruction {
+                    command,
+                    kind: input.kind,
+                    text: input.text,
+                });
+            }
             Ok(Err(over)) => return InputStart::Answer(write_reply(id, &over)),
             Err(_) => return unsent("unavailable"),
         }
@@ -219,12 +252,12 @@ pub async fn begin_input(
         return unsent(reason);
     }
     let Some(source) = source else {
-        return InputStart::Write { command: None };
+        return InputStart::Write { instruction: None };
     };
     let started = store.begin_command_write(&record.id, &source.event_id, source.scope.as_deref());
     match process.observing(started).await {
-        Ok(WriteStart::Started { command_id }) => InputStart::Write {
-            command: Some(command_id),
+        Ok(WriteStart::Started { .. }) => InputStart::Write {
+            instruction: handed,
         },
         Ok(over) => InputStart::Answer(write_reply(id, &over)),
         Err(_) => unsent("unavailable"),
@@ -318,6 +351,7 @@ fn write_reply(call_id: &str, over: &WriteStart) -> Reply {
                 WriteRefusal::InvalidRequest => "invalid_request",
                 WriteRefusal::Finished => "finished",
                 WriteRefusal::Cancelled => "cancelled",
+                WriteRefusal::Stale => "unavailable",
             },
         ),
         WriteStart::Started { .. } | WriteStart::Interrupted => Reply::unknown(call_id),

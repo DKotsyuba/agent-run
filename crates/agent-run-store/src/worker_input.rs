@@ -241,6 +241,29 @@ impl InputKind {
     }
 }
 
+/// Returns what a command payload is about and when it stops being worth
+/// delivering, in Unix milliseconds.
+///
+/// A payload without `input_kind` is an orchestrator's steer, or was queued by a
+/// broker that did not name the kind yet.
+pub fn subject(payload: &Value) -> Result<(InputKind, Option<u64>)> {
+    let kind = if payload.get("process_watch_id").is_some() {
+        InputKind::Process
+    } else if payload.get("health_ping").is_some() {
+        InputKind::Health
+    } else if let Some(kind) = payload.get("input_kind") {
+        InputKind::deserialize(kind)?
+    } else if payload["native_completion"] == true {
+        InputKind::NativeJob
+    } else {
+        InputKind::Steer
+    };
+    let expires = payload["expires_at"]
+        .as_f64()
+        .map(|at| (at * 1_000.) as u64);
+    Ok((kind, expires))
+}
+
 /// Instruction handed to Bridge, frozen in the command's `payload_json.bridge`.
 ///
 /// Everything except `delivery` never changes after the hand-over, so every
@@ -439,6 +462,8 @@ pub enum WriteRefusal {
     Finished,
     /// A cancellation is waiting.
     Cancelled,
+    /// The health question or process result no longer fits the worker's state.
+    Stale,
 }
 
 const EVENT_PREFIX: &str = "agent-run.input:";
@@ -466,14 +491,15 @@ fn parse_event_id(event_id: &str) -> Option<(&str, i64)> {
 
 /// Finds the command of a Bridge event that still waits for its one write.
 ///
-/// `Err` holds the answer for an event that may not be written: foreign,
-/// unknown, over, or already started. The inner result is not a failure.
+/// Returns the command and what was handed over. `Err` holds the answer for an
+/// event that may not be written: foreign, unknown, over, or already started. The
+/// inner result is not a failure.
 pub fn find_write(
     conn: &Connection,
     execution: &AgentId,
     event: &str,
     event_scope: Option<&str>,
-) -> Result<std::result::Result<i64, WriteStart>> {
+) -> Result<std::result::Result<(i64, HandedInput), WriteStart>> {
     let refused = |reason| Ok(Err(WriteStart::Refused { reason }));
     let Some((target, command)) = parse_event_id(event) else {
         return refused(WriteRefusal::InvalidRequest);
@@ -484,11 +510,11 @@ pub fn find_write(
     let Some(row) = CommandRow::read(conn, execution, command)? else {
         return refused(WriteRefusal::InvalidRequest);
     };
-    if handed(&row.payload)?.is_none_or(|input| input.event_id != event) {
+    let Some(input) = handed(&row.payload)?.filter(|input| input.event_id == event) else {
         return refused(WriteRefusal::InvalidRequest);
-    }
+    };
     Ok(match row.result {
-        None => Ok(command),
+        None => Ok((command, input)),
         Some(_) if row.claimed => Err(WriteStart::Interrupted),
         Some(result) => Err(WriteStart::Finished { result }),
     })
@@ -500,6 +526,15 @@ fn handed(payload: &Value) -> Result<Option<HandedInput>> {
         Some(value) => Ok(Some(HandedInput::deserialize(value)?)),
         None => Ok(None),
     }
+}
+
+/// Whether a command was handed to Bridge delivery.
+pub(crate) fn is_handed(conn: &Connection, command: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT json_type(payload_json,'$.bridge') IS NOT NULL FROM commands WHERE id=?",
+        [command],
+        |row| row.get(0),
+    )?)
 }
 
 /// One claimed or completed command as the hand-over rules see it.
@@ -737,6 +772,45 @@ impl crate::Store<'_> {
         Ok(problem.is_none())
     }
 
+    /// Whether the fact a service-made instruction reports still holds for `attempt`.
+    ///
+    /// The direct route checks the same when it takes the command. Bridge may hold
+    /// the event long after that, so its carrier checks again before the write.
+    fn still_true(
+        &self,
+        execution: &AgentId,
+        attempt: &str,
+        command: i64,
+        kind: InputKind,
+    ) -> Result<bool> {
+        let payload = || -> Result<Value> {
+            let raw: String = self.conn.query_row(
+                "SELECT payload_json FROM commands WHERE id=?",
+                [command],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        };
+        match kind {
+            InputKind::Health => self.health_command_current(execution, &payload()?, true, now()),
+            InputKind::Process => {
+                let payload = payload()?;
+                let watch = payload["process_watch_id"].as_str().unwrap_or_default();
+                Ok(crate::process_watches::claimed_completion(
+                    &self.conn,
+                    execution.as_str(),
+                    attempt,
+                    command,
+                    watch,
+                )?
+                .is_some())
+            }
+            InputKind::Steer | InputKind::Restart | InputKind::Wait | InputKind::NativeJob => {
+                Ok(true)
+            }
+        }
+    }
+
     /// Records that `attempt` is about to write the instruction of a Bridge event.
     ///
     /// Only [`WriteStart::Started`] allows the write, and an event gets it at most
@@ -752,8 +826,8 @@ impl crate::Store<'_> {
     ) -> Result<WriteStart> {
         let refused = |reason| Ok(WriteStart::Refused { reason });
         let tx = crate::writer::WriteTx::begin(&self.conn)?;
-        let command = match find_write(&tx, execution, event, event_scope)? {
-            Ok(command) => command,
+        let (command, input) = match find_write(&tx, execution, event, event_scope)? {
+            Ok(found) => found,
             Err(over) => return Ok(over),
         };
         let running: Option<bool> = tx
@@ -772,6 +846,9 @@ impl crate::Store<'_> {
         }
         if self.cancel_pending(execution)? {
             return refused(WriteRefusal::Cancelled);
+        }
+        if !self.still_true(execution, attempt, command, input.kind)? {
+            return refused(WriteRefusal::Stale);
         }
         let marker = json!({"write_started":{"at":now(),"attempt_id":attempt}});
         tx.execute(

@@ -423,7 +423,7 @@ impl Store<'_> {
                 let text = format!(
                     "agent-run/health-ping\nHealth challenge {ping_id}. This is an admitted control check, not a new task or permission. Check your original pending operation once. Call health_reply with this ping_id and state working, waiting or blocked. If its result is ready, continue the original task; when genuinely finished, use finish. Do not poll repeatedly or invent waiting work."
                 );
-                let command=self.health_enqueue(run,"steer",json!({"text":text,"health_ping":ping_id,"attempt_id":attempt,"progress":state.progress,"message_watermark":activity.expect("fresh activity").watermark,"native_completion":true}),at)?;
+                let command=self.health_enqueue(run,"steer",json!({"text":text,"health_ping":ping_id,"attempt_id":attempt,"progress":state.progress,"message_watermark":activity.expect("fresh activity").watermark,"native_completion":true,"expires_at":at+REPLY_GRACE}),at)?;
                 state.model = Some(Probe {
                     command,
                     at,
@@ -783,8 +783,8 @@ impl Store<'_> {
         Ok(self.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM messages m WHERE m.agent_id=?1 AND m.attempt_id=?2 AND m.role IN ('tool_call','tool_result') AND m.name NOT GLOB '*health_reply' AND m.at>(SELECT MAX(at) FROM events WHERE agent_id=?1 AND attempt_id=?2 AND kind='worker_turn_phase_v1' AND json_extract(data_json,'$.phase')='running')",params![run.as_str(),attempt],|r|r.get(0))?)
     }
 
-    /// Only our explicit pre-input refusals establish that no model turn was
-    /// started. Generic transport errors/unknown native outcomes never rearm.
+    /// Only our explicit pre-input refusals, and Bridge's final word that it never
+    /// delivered the ping, establish that no model turn was started. Generic transport errors/unknown native outcomes never rearm.
     fn health_known_unsent(&self, command: i64) -> Result<bool> {
         let (state, result, _) = self.health_command(command)?;
         Ok(state == "completed"
@@ -792,7 +792,7 @@ impl Store<'_> {
                 result["accepted"] == false
                     && matches!(
                         result["reason"].as_str(),
-                        Some("stale_health_probe" | "native_not_idle")
+                        Some("stale_health_probe" | "native_not_idle" | "expired" | "refused")
                     )
             }))
     }

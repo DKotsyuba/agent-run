@@ -872,7 +872,7 @@ async fn serve_input(
     let started = begin_input(process, persist, row, &call, Some("s"), false, false).await;
     let command = match started {
         InputStart::Answer(reply) => return call.answer(reply),
-        InputStart::Write { command } => command,
+        InputStart::Write { instruction } => instruction.map(|own| own.command),
     };
     process
         .send(&json!({"text":call.request.text}))
