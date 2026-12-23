@@ -4,7 +4,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
-- With `delivery.bridge.worker_input = "bridge"`, new research-only and managed launches of Codex and Claude Code receive Agent Run's instructions through Agent Bridge when Bridge offers supervised sessions. The supervisor binds an owner socket after the spawn and registers the session itself, so nothing enters the worker, and Bridge accepts only Agent Run's own events for it. The owner-v2 socket of a managed attempt is unchanged. With an earlier Bridge these launches record `direct_no_carrier` as before. See [Supervised sessions](docs/architecture.md#supervised-sessions).
+- With `delivery.bridge.worker_input = "bridge"`, new research-only and managed launches of Codex and Claude Code receive Agent Run's instructions through Agent Bridge when Bridge offers supervised sessions. The supervisor binds an owner socket after the spawn and registers the session itself, so nothing enters the worker, and Bridge accepts only Agent Run's own events for it. The owner-v2 socket of a managed attempt is unchanged. With an earlier Bridge these launches record `direct_no_carrier` as before. The supervisor waits for the answer to a registration as long as Bridge may need, and a `worker_input_session_v1` event records why Bridge refuses one and when it takes it after all. See [Supervised sessions](docs/architecture.md#supervised-sessions).
 
 ## 0.42.0
 

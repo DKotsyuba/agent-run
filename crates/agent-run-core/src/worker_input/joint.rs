@@ -212,7 +212,7 @@ impl Worker {
         let persist = writer.supervisor(&root, prep, &id).await;
         if let Some(session) = session {
             assert!(session.offered().await, "{}", daemon.log());
-            process.native_owner = Some(session.open(&store_directory, &leader).unwrap());
+            process.native_owner = Some(session.open(&store_directory, &leader, |_| {}).unwrap());
             nothing_entered(leader.pid, launch);
         }
         Self {

@@ -459,10 +459,16 @@ variable.
 3. *When the harness names its session*, one task connects to the channel and
    registers harness, session, store, process id, start time, socket, `active_v1`
    and the only accepted producer: `agent-run` of the account that owns the Run
-   home. It then reports every change between running and idle.
+   home. It waits up to 1230 seconds for the answer, because Bridge first records
+   the session in every account's store and a repeated request would start that
+   again; a stopped Bridge ends the wait at once. It then reports every change
+   between running and idle.
 4. *When the connection ends*, because Bridge restarted or refused, the task
    registers the current state again, after half a second at first and at most every
-   five seconds. A changed session registers anew.
+   five seconds. A changed session registers anew. The first refusal, and each one
+   with another reason, is a `worker_input_session_v1` event with state `refused` and
+   Bridge's `class` and `detail`; the registration that follows it is one with state
+   `registered`.
 5. *When the loop drops the owner*, the task, the connection and the socket end,
    and with them the registration.
 

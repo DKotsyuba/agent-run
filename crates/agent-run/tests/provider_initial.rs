@@ -1572,8 +1572,8 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
     }
 }
 
-/// Serves a scripted Bridge channel in `directory`: it takes or, like an older
-/// Bridge, refuses every session request. Sends each received line and `None` at
+/// Serves a scripted Bridge channel in `directory`: it takes every session request
+/// but the first registration or, like an older Bridge, refuses all. Sends each received line and `None` at
 /// the end of a connection that sent one.
 #[cfg(target_os = "linux")]
 fn scripted_bridge(
@@ -1590,9 +1590,11 @@ fn scripted_bridge(
     let listener = UnixListener::bind(&channel).unwrap();
     fs::set_permissions(&channel, fs::Permissions::from_mode(0o600)).unwrap();
     let (lines, received) = std::sync::mpsc::channel();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let (mut stream, lines) = (stream.unwrap(), lines.clone());
+            let refuse = refuse.clone();
             std::thread::spawn(move || {
                 let reader = BufReader::new(stream.try_clone().unwrap());
                 let mut spoke = false;
@@ -1600,12 +1602,15 @@ fn scripted_bridge(
                     let line: serde_json::Value = serde_json::from_str(&line).unwrap();
                     spoke = true;
                     let report = line["op"] == "session_turn";
+                    let refused = !offers
+                        || line["op"] == "session_register"
+                            && refuse.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let _ = lines.send(Some(line));
                     if !report {
-                        let answer: &[u8] = if offers {
-                            b"{\"result\":\"ok\"}\n"
-                        } else {
+                        let answer: &[u8] = if refused {
                             b"{\"result\":\"refused\",\"class\":\"not_evidence\",\"detail\":\"malformed channel request\"}\n"
+                        } else {
+                            b"{\"result\":\"ok\"}\n"
                         };
                         let _ = stream.write_all(answer);
                     }
@@ -1718,8 +1723,21 @@ async fn the_supervisor_registers_a_research_only_session() {
             .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
             .unwrap();
         if offers {
+            // The refused registration is journaled, then the one that Bridge takes.
+            let refused = next().unwrap();
+            assert_eq!(refused["op"], "session_register");
+            assert_eq!(next(), None);
             let line = next().unwrap();
             assert_eq!(line["op"], "session_register");
+            let events = read("SELECT CASE COUNT(*) WHEN 2 THEN GROUP_CONCAT(data_json) END FROM (SELECT data_json FROM events WHERE agent_id=? AND attempt_id IS NOT NULL AND kind='worker_input_session_v1' ORDER BY seq)").await;
+            let events: serde_json::Value = serde_json::from_str(&format!("[{events}]")).unwrap();
+            assert_eq!(
+                events,
+                serde_json::json!([
+                    {"state":"refused","class":"not_evidence","detail":"malformed channel request"},
+                    {"state":"registered"},
+                ])
+            );
             assert_eq!(line["native_pid"].to_string(), pid);
             assert_eq!(line["producers"], serde_json::json!(["agent-run"]));
             assert_eq!(line["turn"], "running");

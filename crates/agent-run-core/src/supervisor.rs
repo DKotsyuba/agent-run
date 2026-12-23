@@ -603,6 +603,29 @@ fn ownership_sink(producer: &persist::Producer, attempt: String) -> adapters::io
     })
 }
 
+/// Journals what Bridge answers to the session registration as
+/// `worker_input_session_v1` events of `attempt`, without waiting for the write.
+fn session_events(
+    producer: &persist::Producer,
+    agent: &AgentId,
+    attempt: &str,
+) -> impl Fn(serde_json::Value) + Send + 'static {
+    let (producer, agent, attempt) = (producer.clone(), agent.clone(), attempt.to_owned());
+    move |data| {
+        drop(producer.submit(
+            ops::AppendJournal {
+                execution: agent.clone(),
+                fragments: vec![ops::JournalFragment::Event {
+                    kind: "worker_input_session_v1".to_owned(),
+                    data,
+                    attempt: Some(attempt.clone()),
+                }],
+            },
+            persist::JOURNAL_BUDGET,
+        ));
+    }
+}
+
 /// The owned future persisting one discovery-child ownership snapshot as an
 /// `mcp_discovery_ownership` journal event of `attempt`. Like
 /// [`ownership_sink`], the submission position is claimed when it is built and
@@ -2567,7 +2590,10 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             {
                 let opened = history_root(identity.authority.harness, &planned.launch.environment)
                     .ok_or_else(|| invalid("the harness has no session store"))
-                    .and_then(|root| session.open(&root, &leader));
+                    .and_then(|root| {
+                        let record = session_events(store.producer(), id, &attempt_id);
+                        session.open(&root, &leader, record)
+                    });
                 match opened {
                     Ok(owner) => process.native_owner = Some(owner),
                     Err(error) => {
