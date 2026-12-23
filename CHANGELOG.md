@@ -5,6 +5,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 ## Unreleased
 
 - OpenCode launches with many skills start again: OpenCode 2.6.6 lists its skills in the background, after the managed agent, so Run now waits up to 30 seconds for every selected skill. It compared the first, incomplete list and ended the launch as `runtime_contract_rejected` ("OpenCode selected skill differs from its frozen asset"). A duplicate or foreign skill is still refused.
+- Agent Run prints no text into an owner's chat itself; Agent Bridge is the only delivery path. `hook bind` now always prints `{}` and exits 0, with or without `--quiet`: it still binds and records a restart caller, and a failure goes to the Run log (`hook_bind_failed`). `hook context` is retired: it prints `{}`, exits 0 and reads no state, so an old hook file does not block a prompt. Configure `hook bridge-pull` as a Bridge producer to keep active-agent context and binding confirmations, see [Bridge pull hook and binding](docs/api.md#bridge-pull-hook-and-binding). `hook bridge-pull` and the explicit `context` command are unchanged.
 - `install.sh` no longer keeps its scratch directory or holds its output open when its download watchdog is stopped at an unlucky moment.
 
 ## 0.43.0

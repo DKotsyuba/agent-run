@@ -506,16 +506,7 @@ async fn shared_worker_runs_a_real_supervisor_with_a_fake_engine() {
         }),
     )
     .await;
-    assert_eq!(
-        binding["hookSpecificOutput"]["hookEventName"],
-        "PostToolUse"
-    );
-    assert!(
-        binding["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap()
-            .contains("notifications are not configured")
-    );
+    assert_eq!(binding, serde_json::json!({}));
     let context = hook(
         &api,
         broker_uid,
@@ -525,7 +516,7 @@ async fn shared_worker_runs_a_real_supervisor_with_a_fake_engine() {
         }),
     )
     .await;
-    assert!(context.is_object());
+    assert_eq!(context, serde_json::json!({}));
     let request = serde_json::json!({
         "provider":"claude", "model":"fixture", "profile":"review", "explicit_finish":false,
         "task":"fixture:load-barrier:answer", "workdir":root, "account":"reserve", "request_id":"shared-worker-fixture"

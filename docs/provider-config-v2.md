@@ -923,7 +923,7 @@ terminal executions (first backfilling every retained execution without a
 record), sends up to 20 `record_task` requests per pass about every 15 s, and
 backs off from 5 s to 5 min while Stats is unreachable or busy. Stats must
 list the broker's UID in `task_writer_uids`. The same switch enables the
-UserPromptSubmit reminder that names at most three unrated agents, once each.
+unrated reminder in the orchestrator context (at most three agents, once each).
 Omitting the section keeps historical configuration snapshot digests.
 
 ## Background waits

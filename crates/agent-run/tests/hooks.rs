@@ -133,41 +133,24 @@ async fn python_hook_bind_reads_raw_json_stdin_and_is_idempotent() {
     let payload = json!({"session_id":"session-1","hook_event_name":"PostToolUse","tool_response":{"agent_id":agent_id}});
     let first = hook(home.path(), "bind", payload.clone());
     let second = hook(home.path(), "bind", payload);
-    assert_eq!(first["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-    assert_eq!(first, second);
-    assert!(
-        first["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .expect("message")
-            .contains("is bound")
-    );
+    assert_eq!((first, second), (json!({}), json!({})));
+    let bound = binding(home.path(), &agent_id, "session-1");
+    assert!(bound.session.is_some());
+    assert_eq!(bound.sessions.len(), 1);
 }
 
-/// Mirrors Python `test_context_hook.py::test_first_prompt_creates_receipt_dedups_and_reuses_later_binding`.
+/// The retired context hook says nothing about an active bound agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_hook_context_injects_once_then_returns_an_empty_object() {
+async fn retired_hook_context_returns_an_empty_object() {
     let (home, agent_id) = fake_agent_home();
     let _broker = test_broker::broker_for(home.path()).await;
-    // Run context carries only the session's active agents, so bind one first.
     hook(
         home.path(),
         "bind",
         json!({"session_id":"session-1","hook_event_name":"PostToolUse","tool_response":{"agent_id":agent_id}}),
     );
     let payload = json!({"session_id":"session-1","hook_event_name":"UserPromptSubmit"});
-    let first = hook(home.path(), "context", payload.clone());
-    let second = hook(home.path(), "context", payload);
-    assert_eq!(
-        first["hookSpecificOutput"]["hookEventName"],
-        "UserPromptSubmit"
-    );
-    assert!(
-        first["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .expect("context")
-            .starts_with("Active agents (1)")
-    );
-    assert_eq!(second, json!({}));
+    assert_eq!(hook(home.path(), "context", payload), json!({}));
 }
 
 /// Pull hooks accept only Codex and Claude transports and refuse opencode strictly.
@@ -312,15 +295,6 @@ fn logged_bind_failures(home: &Path) -> Vec<Value> {
                 .collect::<Vec<Value>>()
         })
         .collect()
-}
-
-/// Extracts the strict CLI error message rendered on stderr.
-fn cli_error(output: &Output) -> String {
-    let value: Value = serde_json::from_slice(&output.stderr).expect("strict CLI error JSON");
-    value["error"]["message"]
-        .as_str()
-        .expect("error message")
-        .to_owned()
 }
 
 /// Durable binding facts whose equality proves no duplicate side effects.
@@ -471,8 +445,8 @@ impl SyntheticBroker {
     }
 }
 
-/// Quiet bind works without Bridge, persists once and only logs its failures;
-/// the same failure without `--quiet` stays strict, and Pull carries it.
+/// Bind works without Bridge, persists once and only logs its failures, with or
+/// without `--quiet`; Pull carries them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quiet_bind_without_bridge_persists_binding_and_logs_failures() {
     let (home, id) = fake_agent_home();
@@ -520,9 +494,8 @@ async fn quiet_bind_without_bridge_persists_binding_and_logs_failures() {
         &["bind", "--transport", "codex_queue"],
         &conflict,
     );
-    assert_eq!(strict.status.code(), Some(2));
-    assert!(strict.stdout.is_empty());
-    assert_eq!(cli_error(&strict), message);
+    assert_quiet_ok(&strict);
+    assert_eq!(logged_bind_failures(home.path()).len(), 2);
     for (args, payload) in [
         (vec!["bind", "--quiet"], json!("not an object")),
         (vec!["bind", "--quiet", "--transport", "unknown"], conflict),

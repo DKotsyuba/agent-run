@@ -1,6 +1,7 @@
-//! Bounded changed-only active-agent context for UserPromptSubmit hooks.
+//! Bounded active-agent context: the Bridge pull read and the changed-only
+//! view of the explicit `agent-run context` command.
 //!
-//! Run injects only its own execution state. Provider capacity and quota
+//! Run reports only its own execution state. Provider capacity and quota
 //! context belong to Agent Quota's own hook.
 
 use crate::{
@@ -16,15 +17,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Absolute ceiling for every host-injected context block.
+/// Absolute ceiling for every context block.
 pub const CONTEXT_HARD_LIMIT_CHARS: usize = 2500;
 /// Reserved maximum allocation for the active-agent summary.
 pub const ACTIVE_BLOCK_MAX_CHARS: usize = 600;
-/// End-to-end cooperative budget for optional context, including SQL and persistence.
-const HOOK_BUDGET: Duration = Duration::from_millis(750);
-/// Local SQL allowance before persistence.
+/// Local SQL allowance of one Bridge pull read.
 const READ_BUDGET: Duration = Duration::from_millis(250);
-/// Existing maximum wait for the writer acknowledgement.
+/// Maximum wait for the writer acknowledgement.
 const WRITE_BUDGET: Duration = Duration::from_millis(500);
 const MAX_LISTED_AGENTS: usize = 5;
 /// Most unrated agents one reminder line names (task records v1, section 8.5).
@@ -33,50 +32,17 @@ const SILENCE_THRESHOLD_SECONDS: f64 = 60.0;
 /// Visible notice when active-agent state cannot be read.
 const ACTIVE_UNAVAILABLE: &str = "Active-agent state unavailable; do not start replacements for existing agents. Retry their stored ids when state is readable.";
 
-/// The visible context outcome for one host turn.
+/// The visible context outcome of one explicit request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContextResult {
     /// Existing or newly recorded session id; absent for disabled or unrecorded context.
     pub orchestrator_session_id: Option<String>,
     /// Stable bounded digest of the currently visible component fingerprints.
     pub context_key: String,
-    /// Changed components, or the full prepared snapshot after an advisory write failure.
+    /// Changed components.
     pub text: String,
-    /// Whether `text` should be injected by the host hook response.
+    /// Whether `text` carries anything new for the caller.
     pub injected: bool,
-}
-
-/// Builds strict changed-only context for an explicit operator request.
-///
-/// Uses the existing read and write allowances. Configuration, validation and
-/// persistence failures propagate; no successful result claims an unconfirmed
-/// write. `home` must contain a current store and validated configuration;
-/// `reference` identifies the host session. `at` is finite nonnegative Unix
-/// seconds or absent for the current clock. A zero budget makes no write.
-pub async fn build(
-    home: &Path,
-    reference: &OrchestratorRef,
-    at: Option<f64>,
-) -> Result<ContextResult> {
-    build_inner(home, reference, at, false).await
-}
-
-/// Builds optional host context without losing a prepared snapshot when its
-/// deduplication write fails or becomes unknown. Local SQL has a 250 ms read
-/// deadline; persistence uses the remainder of the 750 ms call budget, never
-/// more than 500 ms. No SQL transaction spans an await.
-///
-/// Available components survive an independent component read failure. Failures
-/// before any context can be prepared propagate for the CLI's nonblocking hook
-/// boundary. No fallback confirms a session binding, write or completion.
-/// `home`, `reference` and optional Unix timestamp `at` follow [`build`]. A zero
-/// character budget performs no state read or mutation and returns no session.
-pub async fn build_for_hook(
-    home: &Path,
-    reference: &OrchestratorRef,
-    at: Option<f64>,
-) -> Result<ContextResult> {
-    build_inner(home, reference, at, true).await
 }
 
 /// Read-only active-agent context and unrated reminder for one Bridge pull.
@@ -113,7 +79,7 @@ pub struct PullComponent {
 /// The unrated reminder line and the executions it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullReminder {
-    /// Exactly the legacy reminder line for the named executions.
+    /// Exactly the reminder line of [`build`] for the named executions.
     pub text: String,
     /// The executions named by `text`, in reminder order.
     pub named: Vec<AgentId>,
@@ -127,12 +93,12 @@ const UNRATED_QUERY_LIMIT: usize = MAX_UNRATED + MAX_PULL_REMINDED;
 
 /// Reads the Bridge pull context without any store mutation.
 ///
-/// Uses the legacy hook's configuration, budget, 250 ms cooperative SQL read
-/// deadline, snapshot transaction and component texts. Unrated candidates
-/// already carrying the legacy once-only mark stay excluded; candidates in
+/// Uses the configured character budget, a 250 ms cooperative SQL read
+/// deadline, one snapshot transaction and the component texts of [`build`].
+/// Unrated candidates already carrying its once-only mark stay excluded; candidates in
 /// `reminded` (at most [`MAX_PULL_REMINDED`], named by an earlier delivered
 /// cookie, as execution id strings) are skipped instead of marked, so deliver and shadow read alike.
-/// An active-state read failure yields the legacy unavailable notice; a
+/// An active-state read failure yields the unavailable notice; a
 /// reminder read failure is logged and omits the reminder. Configuration,
 /// open, deadline and validation failures propagate. `at` is finite
 /// nonnegative Unix seconds or absent for the current clock.
@@ -248,7 +214,7 @@ pub fn read_for_pull(
     })
 }
 
-/// Records a secret-safe optional-context failure in the existing bounded log.
+/// Records a secret-safe Bridge pull context failure in the existing bounded log.
 /// `stored_schema` is an independently observed schema number, or absent when
 /// unknown. With no configured sink, emits only closed metadata to stderr.
 /// Never reads the database or exposes the raw error, prompt or config.
@@ -267,17 +233,19 @@ pub fn log_failure(error: &Error, stored_schema: Option<i64>) {
     }
 }
 
-/// Shared strict/advisory implementation. Only the advisory caller may retain
-/// read components after errors and bypass a failed deduplication write.
-/// Store handles are dropped before awaiting the authenticated writer operation.
-async fn build_inner(
+/// Builds changed-only context for an explicit operator request.
+///
+/// Configuration, validation and persistence failures propagate; no successful
+/// result claims an unconfirmed write. `home` must contain a current store and
+/// validated configuration; `reference` identifies the host session. `at` is
+/// finite nonnegative Unix seconds or absent for the current clock. A zero
+/// budget makes no write. Store handles are dropped before awaiting the
+/// authenticated writer operation, which waits at most 500 ms.
+pub async fn build(
     home: &Path,
     reference: &OrchestratorRef,
     at: Option<f64>,
-    advisory: bool,
 ) -> Result<ContextResult> {
-    let started = Instant::now();
-    let deadline = started + HOOK_BUDGET;
     reference.validate()?;
     let providers = agent_run_config::provider_config::ProviderConfig::load(home).ok();
     let legacy = if providers.is_none() {
@@ -303,30 +271,8 @@ async fn build_inner(
     let reminders = providers
         .as_ref()
         .is_some_and(|(config, _)| config.stats.enabled_socket().is_some());
-    if budget == 0 && advisory {
-        return Ok(ContextResult {
-            orchestrator_session_id: None,
-            context_key: combine_key("", "0:0"),
-            text: String::new(),
-            injected: false,
-        });
-    }
-    let read_deadline = started + READ_BUDGET;
     let now = at.unwrap_or_else(now);
-    let store = if advisory {
-        let remaining = read_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::Runtime("context read budget exhausted".into()));
-        }
-        let mut store =
-            agent_run_store::writer::StoreReader::open_with(home, remaining)?.into_inner();
-        store
-            .conn
-            .progress_handler(1000, Some(move || Instant::now() >= read_deadline))?;
-        store
-    } else {
-        Store::open(home)?
-    };
+    let store = Store::open(home)?;
     let snapshot = store.conn.unchecked_transaction()?;
     let active = (|| {
         let session = store.find_orchestrator_session(reference)?;
@@ -341,36 +287,16 @@ async fn build_inner(
         .ok()
         .and_then(|(session, _)| session.as_ref())
     {
-        Some(session) if reminders => {
-            match agent_run_store::task_records::unrated_candidates(
-                &store.conn,
-                session,
-                now,
-                MAX_UNRATED,
-            ) {
-                Ok(candidates) => candidates,
-                Err(error) if advisory => {
-                    log_failure(&error, None);
-                    Vec::new()
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        Some(session) if reminders => agent_run_store::task_records::unrated_candidates(
+            &store.conn,
+            session,
+            now,
+            MAX_UNRATED,
+        )?,
         _ => Vec::new(),
     };
-    let (prior_session, agents, active_unavailable) = match active {
-        Ok((session, agents)) => (session, agents, false),
-        Err(error) if advisory => {
-            log_failure(&error, None);
-            (None, Vec::new(), true)
-        }
-        Err(error) => return Err(error),
-    };
-    let (active_text, active_key) = if active_unavailable {
-        (ACTIVE_UNAVAILABLE.into(), "unavailable".into())
-    } else {
-        active_block(&agents, now)
-    };
+    let (prior_session, agents) = active?;
+    let (active_text, active_key) = active_block(&agents, now);
     let active_slot = ACTIVE_BLOCK_MAX_CHARS.min(budget);
     let active_text = truncate(&active_text, active_slot);
     let mut components = BTreeMap::new();
@@ -404,52 +330,31 @@ async fn build_inner(
             injected: false,
         });
     }
-    let write_budget = if advisory {
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(WRITE_BUDGET)
-    } else {
-        WRITE_BUDGET
-    };
-    let persisted = if write_budget.is_zero() {
-        Err(Error::Runtime(
-            "context persistence budget exhausted".into(),
-        ))
-    } else {
-        crate::persist::operator_producer(home)
-            .call(
-                agent_run_store::ops::RecordContextComponents {
-                    reference: reference.clone(),
-                    components: components.clone(),
-                    at: now,
-                    reminded: reminded.clone(),
-                },
-                write_budget,
-            )
-            .await
-    };
-    let (session_id, changed, recorded) = match persisted {
-        Ok((session_id, changed)) => (Some(session_id), changed, true),
-        Err(error) if advisory => {
-            log_failure(&error, None);
-            (prior_session, components.keys().cloned().collect(), false)
-        }
-        Err(error) => return Err(error),
-    };
+    let (session_id, changed) = crate::persist::operator_producer(home)
+        .call(
+            agent_run_store::ops::RecordContextComponents {
+                reference: reference.clone(),
+                components,
+                at: now,
+                reminded,
+            },
+            WRITE_BUDGET,
+        )
+        .await?;
     let mut text = if changed.iter().any(|name| name == "active") {
         active_text
     } else {
         String::new()
     };
     // The reminder names an execution only after its once-only mark committed.
-    if recorded && !unrated_text.is_empty() && changed.iter().any(|name| name == "unrated") {
+    if !unrated_text.is_empty() && changed.iter().any(|name| name == "unrated") {
         if !text.is_empty() {
             text.push('\n');
         }
         text.push_str(&unrated_text);
     }
     Ok(ContextResult {
-        orchestrator_session_id: session_id,
+        orchestrator_session_id: Some(session_id),
         context_key,
         injected: !text.is_empty(),
         text,
@@ -590,9 +495,9 @@ mod tests {
             .unwrap()
     }
 
-    /// The pull read names the same unrated agent as the legacy hook without
-    /// consuming its once-only mark, honours cookie exclusions, and stops once
-    /// the legacy hook has marked it.
+    /// The pull read names the same unrated agent as the explicit context
+    /// command without consuming its once-only mark, honours cookie
+    /// exclusions, and stops once that command has marked it.
     #[tokio::test]
     async fn pull_read_keeps_the_reminder_without_marking_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -662,8 +567,11 @@ mod tests {
         assert_eq!((read.reminder, read.unrated), (None, vec![id.clone()]));
         let writer = crate::writer_test_harness::Harness::start(&home);
         let _socket = writer.serve_unix(&home);
-        let legacy = build(&home, &reference, Some(at)).await.unwrap();
-        assert_eq!(legacy.text, line, "legacy and pull name the same reminder");
+        let explicit = build(&home, &reference, Some(at)).await.unwrap();
+        assert_eq!(
+            explicit.text, line,
+            "context and pull name the same reminder"
+        );
         assert!(mark(&home, &id).is_some());
         let read = read_for_pull(&home, &reference, &none, Some(at)).unwrap();
         assert_eq!((read.reminder, read.unrated), (None, vec![]));

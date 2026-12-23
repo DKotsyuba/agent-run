@@ -67,28 +67,26 @@ A known exhausted window can result in `QuotaExhausted`. Native Codex
 accounts with reported paid or unlimited credits remain eligible and rank
 last. The delegation guide flags this fallback when available.
 
-## Optional prompt context
+## Chat context and binding hooks
 
-`hook context` is advisory for both `codex_queue` and `claude_uds`: an optional
-context failure never blocks a submitted prompt. If the state was read but its
-deduplication write fails or has an unknown outcome, the bounded prepared
-context is still injected. Repeated context is possible on that recovery path;
-normal successful writes retain changed-only injection. Independently readable
-components survive another component's failure. Unavailable data is not invented.
+Agent Run prints no text into a chat itself: Agent Bridge is the only delivery
+path. Active-agent context, unrated reminders and binding confirmations or
+failures come from `hook bridge-pull`, which Bridge runs.
 
-The context carries only the active-agent summary; provider capacity context
-belongs to Agent Quota's own hook. SQL preparation has a 250 ms cooperative
-deadline; the whole context operation has a 750 ms budget, including at most
-500 ms for its writer acknowledgement.
-`hook_context_unavailable` in the bounded CLI log records closed failure facts,
-not prompt/configuration text. An empty successful hook response alone is not
-proof that context works: verify a first injection and a deduplicated second one.
+`hook bind` only binds (and records a restart caller). It always prints `{}` and
+exits 0; a failed binding is a `hook_bind_failed` warning in the Run log, or a
+line on stderr when there is no log. `--quiet` is still accepted and changes
+nothing.
 
-Ordinary `context`, `hook bind`, start and completion retain their strict error
-and durability contracts. A context fallback never confirms notification binding.
-No hook migrates an incompatible store. After an accepted installation, project
-both external clients' hook commands from Crew against the same compatible
-sealed release; do not retain a separately pinned old context binary.
+`hook context` is retired. It prints `{}`, exits 0 and reads no state, so an old
+hook file cannot block a prompt; remove its entry. No hook migrates an
+incompatible store.
+
+The pull context carries only the active-agent summary and the unrated
+reminder; provider capacity context belongs to Agent Quota's own hook. Its SQL
+read has a 250 ms cooperative deadline, and `hook_context_unavailable` in the
+CLI log records closed failure facts, not prompt or configuration text. The
+explicit `context` command stays strict.
 
 Native delivery needs independent receiver evidence; Bridge custody alone is
 insufficient.

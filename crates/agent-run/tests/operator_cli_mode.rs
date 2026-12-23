@@ -769,8 +769,8 @@ fn operator_refusals_are_strict_for_unsupported_commands() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // The retired context hook must not block a prompt even so.
     for args in [
-        vec!["--broker-uid", "1", "capabilities"],
         vec!["hook", "context", "--broker-uid", "1"],
         vec!["hook", "context", "--broker-socket", ""],
     ] {
@@ -780,12 +780,18 @@ fn operator_refusals_are_strict_for_unsupported_commands() {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert!(!output.status.success(), "unexpected success for {args:?}");
-        assert!(
-            output.stdout.is_empty(),
-            "context hook error was masked for {args:?}"
-        );
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(output.stdout.as_slice(), b"{}\n", "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
     }
+    let output = fixture
+        .command()
+        .args(["--broker-uid", "1", "capabilities"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
     fixture.assert_homes_absent();
 }
 

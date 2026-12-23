@@ -995,53 +995,45 @@ async fn legacy_pool_receipts_never_bind() {
     );
 }
 
-/// The hook never contacts Quota, even when a Quota socket is configured, and
-/// a zero budget performs no read; the active block is the whole context.
+/// The pull read never contacts Quota, even when a Quota socket is configured,
+/// and a zero budget performs no read; the active block is the whole context.
 #[tokio::test]
-async fn quota_hook_timeout_preserves_active_and_zero_budget_makes_no_request() {
+async fn pull_context_skips_quota_and_zero_budget_reads_nothing() {
     let home = common::Home::new();
     let reference = reference();
     routes(&home, &[("codex", 1.0)]).await;
     active_agent(&home, &reference);
-    let writer = common::writer::Harness::start(&home.path);
-    let _socket = writer.serve_unix(&home.path);
     let (dir, listener) = quota_listener();
     quota_endpoint(&home, &dir.path().join("quota.sock"));
+    let none = std::collections::BTreeSet::new();
     budget(&home, 0);
-    let disabled = context::build_for_hook(&home.path, &reference, None)
-        .await
-        .unwrap();
-    assert!(!disabled.injected);
+    let disabled = context::read_for_pull(&home.path, &reference, &none, None).unwrap();
+    assert_eq!(disabled, context::PullContext::default());
     budget(&home, 2500);
-    let result = context::build_for_hook(&home.path, &reference, None)
-        .await
-        .unwrap();
-    assert!(
-        result.text.starts_with("Active agents (1)"),
-        "{}",
-        result.text
-    );
+    let result = context::read_for_pull(&home.path, &reference, &none, None).unwrap();
+    let text = result.active.expect("active block").text;
+    assert!(text.starts_with("Active agents (1)"), "{text}");
     for removed in [
         "Provider capacity order",
         "\"fixture\":",
         "quota",
         "acct-codex",
     ] {
-        assert!(!result.text.contains(removed), "{removed}: {}", result.text);
+        assert!(!text.contains(removed), "{removed}: {text}");
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
             .await
             .is_err(),
-        "the hook context must not read Quota"
+        "the pull context must not read Quota"
     );
 }
 
-/// An unreadable active-agent component is reported as unavailable in
-/// advisory context, while strict operator context still reports the
-/// storage failure rather than success.
+/// An unreadable active-agent component is reported as unavailable in the pull
+/// context, while strict operator context still reports the storage failure
+/// rather than success.
 #[tokio::test]
-async fn advisory_context_preserves_independently_available_components() {
+async fn pull_context_reports_unreadable_active_agents() {
     let home = common::Home::new();
     let reference = OrchestratorRef {
         transport: "claude_uds".into(),
@@ -1054,64 +1046,13 @@ async fn advisory_context_preserves_independently_available_components() {
         .conn
         .execute_batch("DROP TABLE messages")
         .unwrap();
-    let writer = common::writer::Harness::start(&home.path);
-    let _socket = writer.serve_unix(&home.path);
-    let result = context::build_for_hook(&home.path, &reference, None)
-        .await
-        .unwrap();
-    assert!(result.injected);
-    assert!(
-        result.text.contains("Active-agent state unavailable"),
-        "{}",
-        result.text
-    );
-    assert!(!result.text.contains("Provider capacity order"));
+    let none = std::collections::BTreeSet::new();
+    let result = context::read_for_pull(&home.path, &reference, &none, None).unwrap();
+    let text = result.active.expect("unavailable notice").text;
+    assert!(text.contains("Active-agent state unavailable"), "{text}");
     assert!(context::build(&home.path, &reference, None).await.is_err());
 }
 
-/// A deliberately expensive read is interrupted by SQLite itself, preserving
-/// the active component without leaving a detached blocking worker behind.
-#[tokio::test]
-async fn advisory_context_bounds_sql_work_and_keeps_the_prepared_active_block() {
-    let home = common::Home::new();
-    let reference = OrchestratorRef {
-        transport: "codex_queue".into(),
-        external_session_id: "slow-context".into(),
-        external_turn_id: None,
-    };
-    routes(&home, &[("alpha", 1.0)]).await;
-    active_agent(&home, &reference);
-    home.store()
-        .conn
-        .execute_batch(
-            "DROP TABLE binding_cooldowns;
-        CREATE VIEW binding_cooldowns AS WITH RECURSIVE n(x) AS
-        (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000000)
-        SELECT 'alpha' AS provider_id,'acct-alpha' AS account_id,
-        'billing_unavailable' AS reason,2000000000+x AS blocked_until,0 AS observed_at FROM n;",
-        )
-        .unwrap();
-    let writer = common::writer::Harness::start(&home.path);
-    let _socket = writer.serve_unix(&home.path);
-    let started = std::time::Instant::now();
-    let result = context::build_for_hook(&home.path, &reference, None)
-        .await
-        .unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    assert!(result.text.contains("Active agents (1)"));
-    assert!(!result.text.contains("Provider capacity order"));
-    assert_eq!(
-        home.store()
-            .conn
-            .query_row(
-                "SELECT count(*) FROM operation_receipts WHERE op_kind='record_context_components'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        1
-    );
-}
 /// A refused first start can use the same post-tool hook without an agent ID.
 #[test]
 fn restart_waiter_uses_the_host_session() {

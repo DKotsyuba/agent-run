@@ -962,7 +962,7 @@ pub struct Context {
 /// An input hook subcommand.
 #[derive(Subcommand, Debug)]
 pub enum Hook {
-    /// Render context for a user prompt hook.
+    /// Retired: discards the payload and prints `{}`.
     Context(HookTransport),
     /// Bind a completed tool invocation from a post-tool hook.
     Bind(HookBind),
@@ -975,8 +975,7 @@ pub enum Hook {
 pub struct HookBind {
     #[command(flatten)]
     pub transport: HookTransport,
-    /// Bind exactly like the default hook but tell the host session nothing:
-    /// print `{}`, exit 0 and record any failure in the Run log instead.
+    /// Accepted for installed hook configurations; `hook bind` is always quiet.
     #[arg(long)]
     pub quiet: bool,
 }
@@ -1872,18 +1871,17 @@ pub fn doctor_invocation(arguments: &[std::ffi::OsString]) -> bool {
     false
 }
 
-/// Identifies only the leading `hook context` command before Clap validation.
-/// Task text, ordinary `context`, and `hook bind` never gain advisory handling.
-/// Parse failures of recognized context hooks remain validation failures in
-/// diagnostics, with a nonblocking process exit.
+/// Identifies only the leading retired `hook context` command before Clap
+/// validation, so that no old hook configuration can block a user prompt.
+/// Task text, ordinary `context`, and `hook bind` are not matched.
 pub fn context_hook_invocation(arguments: &[std::ffi::OsString]) -> bool {
     leading_hook(arguments, "context")
 }
 
-/// Identifies `hook bind --quiet` before Clap validation, so that even a parse
-/// failure stays out of the host session. Without `--quiet` the hook is strict.
-pub fn quiet_bind_invocation(arguments: &[std::ffi::OsString]) -> bool {
-    leading_hook(arguments, "bind") && arguments.iter().any(|argument| argument == "--quiet")
+/// Identifies `hook bind` before Clap validation, so that even a parse failure
+/// stays out of the host session.
+pub fn bind_hook_invocation(arguments: &[std::ffi::OsString]) -> bool {
+    leading_hook(arguments, "bind")
 }
 
 /// Whether the leading command is `hook <name>`, ignoring global options.
@@ -1911,12 +1909,13 @@ fn leading_hook(arguments: &[std::ffi::OsString], name: &str) -> bool {
     false
 }
 
-/// Logs a context hook's final failure using closed metadata, including the
-/// read-only schema observation when available. Missing/invalid homes and
-/// unreadable metadata remain unknown; they never trigger initialization.
-pub fn log_context_failure(home: Option<&Path>, error: &Error) {
-    let version = home.and_then(|home| crate::migrate::stored_version(home).ok().flatten());
-    hooks::context::log_failure(error, version);
+/// Answers the retired `hook context`: discards the host payload and prints
+/// `{}`. Installed hook files may still call it after an upgrade, so it needs
+/// no home, store or broker and never fails on what it reads.
+fn retired_context_hook(output: &CliOutput) -> Result<i32> {
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    output(&json!({}))?;
+    Ok(0)
 }
 
 /// Executes one parsed command and returns its public process exit status.
@@ -1930,6 +1929,15 @@ pub fn log_context_failure(home: Option<&Path>, error: &Error) {
 /// and supervisor processes select their own component log before initialization.
 /// `hook bridge-pull` never initializes file logging.
 pub async fn run(cli: Cli) -> Result<i32> {
+    // Retired and inert: answered before any option, home or store check.
+    if matches!(
+        cli.command,
+        Command::Hook {
+            command: Hook::Context(_)
+        }
+    ) {
+        return retired_context_hook(&(Arc::new(emit) as CliOutput));
+    }
     if cli.broker_uid.is_some() && cli.broker_socket.is_none() {
         return Err(invalid("--broker-uid requires --broker-socket"));
     }
@@ -2593,39 +2601,16 @@ fn restart_hook_payload(payload: &Value, transport: &str) -> Result<Option<Value
     )
 }
 
-/// Reports all batch diagnostics to the host on its blocking stderr channel.
-/// With `quiet` the host gets `{}` and exit 0, and the log gets the failures;
-/// stderr gets only those the log dropped.
-fn emit_bind_output(mut value: Value, output: &CliOutput, quiet: bool) -> Result<i32> {
-    if quiet {
-        for error in value["bindingErrors"].as_array().into_iter().flatten() {
-            hooks::bind::log_failure(&Error::Runtime(
-                error.as_str().unwrap_or_default().to_owned(),
-            ));
-        }
-        output(&json!({}))?;
-        return Ok(0);
+/// Ends one `hook bind`: the host always gets `{}` and exit 0, and the log gets
+/// the failed bindings; stderr gets only those the log dropped. Whatever text a
+/// broker's `reply` carries is discarded.
+fn emit_bind_output(reply: &Value, output: &CliOutput) -> Result<i32> {
+    for error in reply["bindingErrors"].as_array().into_iter().flatten() {
+        hooks::bind::log_failure(&Error::Runtime(
+            error.as_str().unwrap_or_default().to_owned(),
+        ));
     }
-    if let Some(object) = value.as_object_mut()
-        && let Some(errors) = object.remove("bindingErrors")
-    {
-        let count = object
-            .remove("boundCount")
-            .and_then(|count| count.as_u64())
-            .unwrap_or_default();
-        eprintln!("agent-run: start_batch binding confirmed for {count} job(s).");
-        for error in errors
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            eprintln!("{error}");
-        }
-        output(&value)?;
-        return Ok(2);
-    }
-    output(&value)?;
+    output(&json!({}))?;
     Ok(0)
 }
 
@@ -2651,60 +2636,45 @@ async fn run_client_command(
         }
         Command::Restart(args) => return crate::restart::run(broker.as_ref(), &output, args).await,
         Command::Hook { command } => {
-            let (bind, quiet, transport) = match command {
-                Hook::Context(transport) => (false, false, transport.transport),
-                Hook::Bind(args) => (true, args.quiet, args.transport.transport),
+            let transport = match command {
+                Hook::Context(_) => return retired_context_hook(&output),
+                Hook::Bind(args) => args.transport.transport,
                 Hook::BridgePull(args) => {
                     return crate::pull::run(crate::pull::Source::Broker(broker), args.transport)
                         .await;
                 }
             };
-            let result: Result<Value> = async {
-                let input = read_stdin(1024 * 1024)?;
-                let payload: Value = serde_json::from_str(&input)
-                    .map_err(|_| invalid("hook payload must be a JSON object"))?;
-                if bind {
-                    let safe = match restart_hook_payload(&payload, &transport)? {
-                        Some(restart) => Some(restart),
-                        None => hooks::bind::batch_hook_payload(&payload, &transport)?,
-                    };
-                    if let Some(safe) = safe {
-                        return broker
-                            .call("_hook_bind", json!({"payload":safe,"transport":transport}))
-                            .await;
+            let input = read_stdin(1024 * 1024)?;
+            let payload: Value = serde_json::from_str(&input)
+                .map_err(|_| invalid("hook payload must be a JSON object"))?;
+            let safe = match restart_hook_payload(&payload, &transport)? {
+                Some(restart) => Some(restart),
+                None => hooks::bind::batch_hook_payload(&payload, &transport)?,
+            };
+            let safe = match safe {
+                Some(safe) => safe,
+                None => {
+                    let normalized = hooks::bind::normalize(&payload, true, &transport)?;
+                    let mut safe = json!({
+                        "transport": normalized.reference.transport,
+                        "external_session_id": normalized.reference.external_session_id,
+                    });
+                    if let Some(turn) = normalized.reference.external_turn_id {
+                        safe["external_turn_id"] = json!(turn);
                     }
+                    if let Some(agent) = normalized.agent_id {
+                        safe["agent_id"] = json!(agent);
+                    }
+                    if let Some(sequence) = normalized.sequence {
+                        safe["sequence"] = json!(sequence);
+                    }
+                    safe
                 }
-                let normalized = hooks::bind::normalize(&payload, bind, &transport)?;
-                let mut safe = json!({
-                    "transport": normalized.reference.transport,
-                    "external_session_id": normalized.reference.external_session_id,
-                });
-                if let Some(turn) = normalized.reference.external_turn_id {
-                    safe["external_turn_id"] = json!(turn);
-                }
-                if let Some(agent) = normalized.agent_id {
-                    safe["agent_id"] = json!(agent);
-                }
-                if let Some(sequence) = normalized.sequence {
-                    safe["sequence"] = json!(sequence);
-                }
-                broker
-                    .call(
-                        if bind { "_hook_bind" } else { "_hook_context" },
-                        json!({"payload":safe,"transport":transport}),
-                    )
-                    .await
-            }
-            .await;
-            match result {
-                Ok(value) if bind => return emit_bind_output(value, &output, quiet),
-                Ok(value) => (output)(&value)?,
-                Err(error) if !bind => {
-                    hooks::context::log_failure(&error, None);
-                    (output)(&json!({}))?;
-                }
-                Err(error) => return Err(error),
-            }
+            };
+            let reply = broker
+                .call("_hook_bind", json!({"payload":safe,"transport":transport}))
+                .await?;
+            return emit_bind_output(&reply, &output);
         }
         Command::Start(a) => {
             let task = task_text(&a.task, 1024 * 1024)?;
@@ -3307,59 +3277,31 @@ pub async fn run_with(cli: Cli, dependencies: CliDependencies) -> Result<i32> {
                 };
                 return crate::pull::run(source, args.transport.clone()).await;
             }
+            let transport = match command {
+                // Served above without reading a legacy hook payload.
+                Hook::BridgePull(_) => return Ok(0),
+                Hook::Context(_) => return retired_context_hook(&dependencies.output),
+                Hook::Bind(HookBind { transport, .. }) => transport.transport,
+            };
             let input = read_stdin(1024 * 1024)?;
             let payload: Value = serde_json::from_str(&input)
                 .map_err(|_| invalid("hook payload must be a JSON object"))?;
-            match command {
-                // Served above without reading a legacy hook payload.
-                Hook::BridgePull(_) => {}
-                Hook::Context(transport) => {
-                    let reference =
-                        hooks::bind::normalize(&payload, false, &transport.transport)?.reference;
-                    let context = hooks::context::build_for_hook(&home, &reference, None).await?;
-                    let output = if context.injected && !context.text.trim().is_empty() {
-                        json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":context.text}})
-                    } else {
-                        json!({})
-                    };
-                    (dependencies.output)(&output)?;
-                }
-                Hook::Bind(HookBind { transport, quiet }) => {
-                    if let Some(safe) = restart_hook_payload(&payload, &transport.transport)? {
-                        let output = dependencies
-                            .broker
-                            .call(
-                                "_hook_bind",
-                                json!({"payload":safe,"transport":transport.transport}),
-                            )
-                            .await?;
-                        (dependencies.output)(&if quiet { json!({}) } else { output })?;
-                        return Ok(0);
-                    }
-                    if let Some(batch) =
-                        hooks::bind::run_batch_hook(&home, &payload, &transport.transport, None)
-                            .await?
-                    {
-                        let messages = batch
-                            .bound
-                            .iter()
-                            .map(|bound| bound.message())
-                            .collect::<Vec<_>>();
-                        return emit_bind_output(
-                            hooks::bind::hook_output(&messages, &batch.failures),
-                            &dependencies.output,
-                            quiet,
-                        );
-                    }
-                    let result =
-                        hooks::bind::run_hook(&home, &payload, &transport.transport, None).await?;
-                    (dependencies.output)(&if quiet {
-                        json!({})
-                    } else {
-                        json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":result.message()}})
-                    })?;
-                }
+            if let Some(safe) = restart_hook_payload(&payload, &transport)? {
+                let reply = dependencies
+                    .broker
+                    .call("_hook_bind", json!({"payload":safe,"transport":transport}))
+                    .await?;
+                return emit_bind_output(&reply, &dependencies.output);
             }
+            let reply = match hooks::bind::run_batch_hook(&home, &payload, &transport, None).await?
+            {
+                Some(batch) => json!({"bindingErrors":batch.failures}),
+                None => {
+                    hooks::bind::run_hook(&home, &payload, &transport, None).await?;
+                    json!({})
+                }
+            };
+            return emit_bind_output(&reply, &dependencies.output);
         }
         Command::Agents(a) => {
             if !a.follow {
@@ -3759,10 +3701,10 @@ mod login_selection_tests {
         assert!(!safe.to_string().contains("private task"));
     }
 
-    /// `--quiet` exists only on `hook bind` and never reaches the host session,
-    /// while batch failures without it keep their blocking exit status.
+    /// `--quiet` stays accepted on `hook bind` only, and no reply reaches the
+    /// host session with or without it.
     #[test]
-    fn quiet_bind_is_bind_only_and_prints_no_context() {
+    fn bind_hook_prints_no_context() {
         use clap::Parser;
         let parse = |args: &[&str]| super::Cli::try_parse_from(args.iter().copied());
         let quiet = parse(&["agent-run", "hook", "bind", "--quiet"]).unwrap();
@@ -3790,26 +3732,16 @@ mod login_selection_tests {
             sink.lock().unwrap().push(value.clone());
             Ok(())
         });
-        let bound = agent_run_core::hooks::bind::hook_output(&["bound".into()], &[]);
-        let failed =
-            agent_run_core::hooks::bind::hook_output(&["bound".into()], &["failed".into()]);
-        assert_eq!(
-            super::emit_bind_output(bound.clone(), &output, true).unwrap(),
-            0
-        );
-        assert_eq!(
-            super::emit_bind_output(failed.clone(), &output, true).unwrap(),
-            0
-        );
-        assert_eq!(super::emit_bind_output(bound, &output, false).unwrap(), 0);
-        let printed = printed.lock().unwrap();
-        assert_eq!(printed[0], serde_json::json!({}));
-        assert_eq!(printed[1], serde_json::json!({}));
-        assert!(printed[2]["hookSpecificOutput"]["additionalContext"] == "bound");
-        drop(printed);
-        assert_eq!(super::emit_bind_output(failed, &output, false).unwrap(), 2);
+        // An older broker still answers with text; none of it is printed.
+        let older = serde_json::json!({"hookSpecificOutput":{"additionalContext":"bound"}});
+        let failed = serde_json::json!({"bindingErrors":["failed"]});
+        for reply in [&older, &failed] {
+            assert_eq!(super::emit_bind_output(reply, &output).unwrap(), 0);
+        }
+        let empty = serde_json::json!({});
+        assert_eq!(*printed.lock().unwrap(), [empty.clone(), empty]);
         let invocation = |args: &[&str]| {
-            super::quiet_bind_invocation(&args.iter().map(Into::into).collect::<Vec<_>>())
+            super::bind_hook_invocation(&args.iter().map(Into::into).collect::<Vec<_>>())
         };
         assert!(invocation(&[
             "agent-run",
@@ -3817,10 +3749,9 @@ mod login_selection_tests {
             "/h",
             "hook",
             "bind",
-            "--quiet",
             "--bad"
         ]));
-        assert!(!invocation(&["agent-run", "hook", "bind"]));
+        assert!(!invocation(&["agent-run", "hook", "context"]));
         assert!(!invocation(&["agent-run", "start", "hook bind --quiet"]));
     }
 

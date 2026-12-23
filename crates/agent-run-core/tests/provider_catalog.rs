@@ -891,10 +891,10 @@ async fn historical_quota_sources_do_not_drive_admission() {
     }
 }
 
-/// The UserPromptSubmit context carries no provider capacity block: with no
-/// active agents nothing is injected, even when the writer is missing.
+/// The pull context carries no provider capacity block: with no active agents
+/// there is nothing to deliver.
 #[tokio::test]
-async fn hook_context_carries_no_provider_capacity_block() {
+async fn pull_context_carries_no_provider_capacity_block() {
     use agent_run_core::hooks::context;
     for transport in ["codex_queue", "claude_uds"] {
         let home = home();
@@ -903,17 +903,9 @@ async fn hook_context_carries_no_provider_capacity_block() {
             external_session_id: "provider-context".into(),
             external_turn_id: None,
         };
-        let fallback = context::build_for_hook(home.path(), &reference, None)
-            .await
-            .unwrap();
-        assert!(!fallback.injected, "{}", fallback.text);
-        assert!(fallback.text.is_empty());
-        let writer = common::writer::Harness::start(home.path());
-        let _socket = writer.serve_unix(home.path());
-        let first = context::build_for_hook(home.path(), &reference, None)
-            .await
-            .unwrap();
-        assert!(!first.injected);
-        assert!(!first.text.contains("capacity"), "{}", first.text);
+        let none = std::collections::BTreeSet::new();
+        let read = context::read_for_pull(home.path(), &reference, &none, None).unwrap();
+        assert_eq!(read.active, None);
+        assert_eq!(read.reminder, None);
     }
 }

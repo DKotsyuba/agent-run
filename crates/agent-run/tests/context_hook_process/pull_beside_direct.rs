@@ -1,5 +1,6 @@
-//! The Pull producer beside the direct hooks: what each context path repeats,
-//! and the quiet binding hook running next to the binding producer. Every home,
+//! The Pull producer beside the direct hooks: what the context producer
+//! repeats while the retired context hook stays silent, and the binding hook
+//! running next to the binding producer. Every home,
 //! session and receipt is synthetic.
 use super::*;
 
@@ -83,121 +84,82 @@ impl Bridge {
     }
 }
 
-/// The text the direct context hook puts into the same prompt, if any.
-async fn direct(home: &Path) -> Option<String> {
-    let output = hook(home, "context", "claude_uds", prompt()).await;
-    assert_eq!(output.status.code(), Some(0));
-    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    value["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .map(str::to_owned)
-}
-
-/// Replaces a home's agent ids by their admission order, so that two homes
-/// running the same sequence can be compared.
-fn anonymous(text: Option<String>, ids: &[String]) -> Option<String> {
-    text.map(|text| {
-        ids.iter()
-            .enumerate()
-            .fold(text, |text, (n, id)| text.replace(id, &format!("<{n}>")))
-    })
-}
-
-/// The direct hook and the producer see one sequence of turns. In deliver mode,
-/// with its cookie fed back, the producer is silent wherever the direct hook is
-/// silent and says the same text otherwise; in shadow mode, which gets no
-/// cookie, it repeats every unchanged block. Only a replaced context and an
-/// agent that returns after a turn with none differ in deliver mode.
+/// One sequence of turns. In deliver mode, with its cookie fed back, the
+/// producer speaks only on a change; in shadow mode, which gets no cookie, it
+/// repeats every unchanged block. The retired context hook never speaks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn context_paths_compared_turn_by_turn() {
-    // Both paths give up on a loaded machine: a slow receipt write makes the
-    // direct hook repeat its block, a slow read makes either report the state
-    // as unavailable. Such a run compares nothing and is started over.
+async fn context_producer_turn_by_turn() {
+    // A loaded machine can make a read miss its budget; such a run is started
+    // over.
     for _ in 0..8 {
-        if compare_context_paths().await {
+        if run_context_turns().await {
             return;
         }
     }
-    panic!("every run had a context read or write over its budget");
+    panic!("every run had a context read over its budget");
 }
 
-/// Runs the turns once; `false` as soon as a path reports that it gave up.
-async fn compare_context_paths() -> bool {
-    // One home per delivering path: each path marks only what it delivered.
-    let (legacy, pulled) = (home().await, home().await);
-    let (legacy, pulled) = (legacy.path(), pulled.path());
-    reminders_on(legacy);
-    reminders_on(pulled);
-    let broker = test_broker::TestBroker::start(legacy).await;
-    let (mut legacy_ids, mut pulled_ids) = (Vec::new(), Vec::new());
+/// Runs the turns once; `false` as soon as the producer reports that it gave up.
+async fn run_context_turns() -> bool {
+    let home = home().await;
+    let home = home.path();
+    reminders_on(home);
+    let mut ids = Vec::new();
     let (mut deliver, mut shadow) = (Bridge::default(), Bridge::default());
     let mut generation = 1;
 
-    // (step, direct hook speaks, deliver producer speaks, shadow producer speaks)
+    // (step, deliver producer speaks, shadow producer speaks)
     let turns = [
-        ("nothing active", false, false, false),
-        ("first agent", true, true, true),
-        ("unchanged", false, false, true),
-        ("second agent", true, true, true),
-        ("unchanged", false, false, true),
-        ("second agent succeeds", true, true, true),
-        ("unchanged", false, false, true),
-        ("first agent ends", false, false, false),
-        ("unchanged", false, false, false),
-        ("first agent runs again", false, true, true),
-        ("unchanged", false, false, true),
-        ("context replaced", false, true, true),
-        ("unchanged", false, false, true),
+        ("nothing active", false, false),
+        ("first agent", true, true),
+        ("unchanged", false, true),
+        ("second agent", true, true),
+        ("unchanged", false, true),
+        ("second agent succeeds", true, true),
+        ("unchanged", false, true),
+        // Only the reminder is left: the delivered cookie silences it, while a
+        // shadow pull, which marks and remembers nothing, repeats it.
+        ("first agent ends", false, true),
+        ("unchanged", false, true),
+        ("first agent runs again", true, true),
+        ("unchanged", false, true),
+        ("context replaced", true, true),
+        ("unchanged", false, true),
     ];
     let mut reminders = 0;
-    for (step, (label, expect_direct, expect_deliver, expect_shadow)) in
-        turns.into_iter().enumerate()
-    {
-        for (home, ids) in [(legacy, &mut legacy_ids), (pulled, &mut pulled_ids)] {
-            match label {
-                "first agent" | "second agent" => {
-                    ids.push(admit_with_reminders(home, Some("claude_uds")));
-                }
-                "second agent succeeds" => set(
-                    home,
-                    &ids[1],
-                    "status='succeeded',started_at=unixepoch()-7200,finished_at=unixepoch()-3600,task='Tier: B; done'",
-                ),
-                "first agent ends" => set(home, &ids[0], "status='failed',finished_at=unixepoch()"),
-                // A resumed lineage keeps its public id and status.
-                "first agent runs again" => {
-                    set(home, &ids[0], "status='running',finished_at=NULL");
-                }
-                _ => {}
+    for (step, (label, expect_deliver, expect_shadow)) in turns.into_iter().enumerate() {
+        match label {
+            "first agent" | "second agent" => {
+                ids.push(admit_with_reminders(home, Some("claude_uds")));
             }
+            "second agent succeeds" => set(
+                home,
+                &ids[1],
+                "status='succeeded',started_at=unixepoch()-7200,finished_at=unixepoch()-3600,task='Tier: B; done'",
+            ),
+            "first agent ends" => set(home, &ids[0], "status='failed',finished_at=unixepoch()"),
+            // A resumed lineage keeps its public id and status.
+            "first agent runs again" => set(home, &ids[0], "status='running',finished_at=NULL"),
+            _ => {}
         }
         if label == "context replaced" {
             generation += 1;
         }
-        // Shadow runs first, as in the live comparison where nothing it reads
-        // has been changed by itself.
-        let observed = shadow.prompt(legacy, PullMode::Shadow, generation).await;
-        let old = anonymous(direct(legacy).await, &legacy_ids);
-        let new = anonymous(
-            deliver.prompt(pulled, PullMode::Deliver, generation).await,
-            &pulled_ids,
-        );
-        let gave_up = [&old, &new, &observed]
+        silent(&hook(home, "context", "claude_uds", prompt()).await);
+        let observed = shadow.prompt(home, PullMode::Shadow, generation).await;
+        let new = deliver.prompt(home, PullMode::Deliver, generation).await;
+        if [&new, &observed]
             .into_iter()
             .flatten()
-            .any(|text| text.starts_with("Active-agent state unavailable"));
-        if gave_up || warnings(legacy).contains("hook_context_unavailable") {
-            broker.stop().await;
+            .any(|text| text.starts_with("Active-agent state unavailable"))
+        {
             return false;
         }
         assert_eq!(
-            (old.is_some(), new.is_some(), observed.is_some()),
-            (expect_direct, expect_deliver, expect_shadow),
-            "step {step} {label}: {old:?} / {new:?} / {observed:?}"
+            (new.is_some(), observed.is_some()),
+            (expect_deliver, expect_shadow),
+            "step {step} {label}: {new:?} / {observed:?}"
         );
-        if old.is_some() {
-            assert_eq!(new, old, "step {step} {label}");
-        }
         reminders += new.is_some_and(|text| text.contains("Unrated: ")) as usize;
     }
     assert_eq!(
@@ -205,17 +167,7 @@ async fn compare_context_paths() -> bool {
         "the delivered cookie alone stops the reminder"
     );
     assert!(shadow.cookie.is_none());
-    broker.stop().await;
     true
-}
-
-/// The home's log text so far; empty before the first record.
-fn warnings(home: &Path) -> String {
-    std::fs::read_dir(home.join("logs"))
-        .into_iter()
-        .flatten()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect()
 }
 
 /// How the two PostToolUse hooks of one tool call are scheduled.

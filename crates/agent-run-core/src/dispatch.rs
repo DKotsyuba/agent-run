@@ -526,14 +526,8 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
                     None,
                 )?)?);
             }
-            let context =
-                crate::hooks::context::build_for_hook(&service.home, &normalized.reference, None)
-                    .await?;
-            Ok(if context.injected && !context.text.trim().is_empty() {
-                json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":context.text}})
-            } else {
-                json!({})
-            })
+            // The retired `hook context` of an older client gets no text.
+            Ok(json!({}))
         }
         "_hook_bind" => {
             let hook: HookRequest = args(raw)?;
@@ -546,11 +540,9 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
                 service
                     .remember_service_restart_caller(restart_id, reference)
                     .await?;
-                return Ok(
-                    json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":crate::hooks::bind::RESTART_RECORDED}}),
-                );
+                return Ok(json!({}));
             }
-            let (bound, failures) = match crate::hooks::bind::run_batch_hook(
+            let failures = match crate::hooks::bind::run_batch_hook(
                 &service.home,
                 &hook.payload,
                 &hook.transport,
@@ -558,24 +550,26 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
             )
             .await?
             {
-                Some(batch) => (batch.bound, batch.failures),
-                None => (
-                    vec![
-                        crate::hooks::bind::run_hook_with_service(
-                            &service.home,
-                            &hook.payload,
-                            &hook.transport,
-                            None,
-                            Some(service),
-                            false,
-                        )
-                        .await?,
-                    ],
-                    vec![],
-                ),
+                Some(batch) => batch.failures,
+                None => {
+                    crate::hooks::bind::run_hook_with_service(
+                        &service.home,
+                        &hook.payload,
+                        &hook.transport,
+                        None,
+                        Some(service),
+                        false,
+                    )
+                    .await?;
+                    vec![]
+                }
             };
-            let messages = bind_messages(&service.home, &bound);
-            Ok(crate::hooks::bind::hook_output(&messages, &failures))
+            // No chat text: only failures travel back, for the client's log.
+            Ok(if failures.is_empty() {
+                json!({})
+            } else {
+                json!({"bindingErrors":failures})
+            })
         }
         agent_run_domain::pool_chat::CATALOG_METHOD => service.pool_chat_catalog(args(raw)?).await,
         agent_run_domain::worker::CATALOG_METHOD => register_catalog(service, args(raw)?).await,
