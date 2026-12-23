@@ -3,7 +3,9 @@
 //! The real `bridge-native-daemon` and `bridge-hook`, the real broker pass, the
 //! real writer and the real harness loops run together. Only the harnesses are
 //! synthetic: `tests/fixtures/active_host.py` plays Claude Code, Codex and
-//! OpenCode, reports its turns through the real hook and calls no model.
+//! OpenCode, reports its turns through the real hook and calls no model. A
+//! research-only or managed launch has no hook: there the supervisor's own
+//! registration tells Bridge about the session.
 //!
 //! The test is ignored because it needs Bridge binaries. Set
 //! `AGENT_RUN_JOINT_BRIDGE` to the directory that holds `bridge-native-daemon`
@@ -25,7 +27,7 @@ use crate::{
 };
 use active_host::{HOSTS, Host, plan};
 use agent_run_adapters::{EngineResult, provider::ProviderLaunchPlan};
-use agent_run_domain::HarnessId;
+use agent_run_domain::{HarnessId, domain::Constraint};
 use agent_run_store::{Store, worker_input};
 use bridge_daemon::{Daemon, private};
 use std::{fs, future::Future, os::unix::fs::MetadataExt, path::PathBuf};
@@ -53,6 +55,26 @@ fn daemon() -> Daemon {
     Daemon::start(binaries, sockets, &kinds, Some("python"))
 }
 
+/// Launch class under test.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Launch {
+    /// An explicit-finish run with the operator's hooks.
+    Ordinary,
+    /// The same without an explicit finish: it ends with its turn.
+    Legacy,
+    /// A research-only role, whose home has no Bridge hook.
+    Research,
+    /// A managed attempt with its own owner socket for Pool messages.
+    Managed,
+}
+
+impl Launch {
+    /// Whether the supervisor registers the session.
+    fn supervised(self) -> bool {
+        matches!(self, Self::Research | Self::Managed)
+    }
+}
+
 /// One admitted worker of a Bridge launch with its synthetic host.
 struct Worker {
     /// Harness under test.
@@ -73,17 +95,17 @@ struct Worker {
 
 impl Worker {
     /// Admits a run, starts its host and prepares what the supervisor prepares.
-    async fn start(daemon: &Daemon, host: Host) -> Self {
-        Self::start_mode(daemon, host, true).await
-    }
-
-    /// Like [`Self::start`]; without `explicit_finish` the run ends with its turn.
-    async fn start_mode(daemon: &Daemon, host: Host, explicit_finish: bool) -> Self {
+    async fn start(daemon: &Daemon, host: Host, launch: Launch) -> Self {
+        let explicit_finish = launch != Launch::Legacy;
+        let (network, constraints) = match launch {
+            Launch::Research => (true, "['research_tools_only']"),
+            _ => (false, "[]"),
+        };
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
         agent_run_store::fixture::initialize(&root).unwrap();
         fs::create_dir_all(root.join("profiles")).unwrap();
-        fs::write(root.join("profiles/code.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nCode.\n").unwrap();
+        fs::write(root.join("profiles/code.md"), format!("+++\nrevision='1'\nwrite=false\nnetwork={network}\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints={constraints}\n+++\nCode.\n")).unwrap();
         let (harness, name, store_key, store_name) = match host {
             Host::Claude => (
                 HarnessId::ClaudeCode,
@@ -129,18 +151,45 @@ impl Worker {
         let environment = &mut plan.launch.environment;
         let channel = daemon.channel().display().to_string();
         environment.insert(native_owner::SETTINGS[0].into(), channel.clone());
-        environment.insert(
-            "BRIDGE_HOOK".into(),
-            daemon.binaries.join("bridge-hook").display().to_string(),
-        );
-        environment.insert("BRIDGE_HOOK_CHANNEL".into(), channel);
+        if !launch.supervised() {
+            environment.insert(
+                "BRIDGE_HOOK".into(),
+                daemon.binaries.join("bridge-hook").display().to_string(),
+            );
+            environment.insert("BRIDGE_HOOK_CHANNEL".into(), channel);
+        }
         let store_value = if host == Host::OpenCode {
             store_directory.join("opencode.db")
         } else {
             store_directory.clone()
         };
         environment.insert(store_key.into(), store_value.display().to_string());
-        let process = Process::spawn(&plan.launch).unwrap();
+        if launch == Launch::Research {
+            research(&mut plan);
+        }
+        let session = crate::native_owner::supervised(
+            &plan.launch.environment,
+            &plan.profile,
+            launch == Launch::Managed,
+            harness,
+            fs::metadata(&root).unwrap().uid(),
+        );
+        assert_eq!(session.is_some(), launch.supervised());
+        let mut process = match launch {
+            Launch::Managed => {
+                Process::spawn_managed(&plan.launch, Some(pool_owner(daemon))).unwrap()
+            }
+            Launch::Research => {
+                for key in native_owner::SETTINGS
+                    .into_iter()
+                    .chain([native_owner::FEATURES])
+                {
+                    plan.launch.environment.remove(key);
+                }
+                Process::spawn(&plan.launch).unwrap()
+            }
+            Launch::Ordinary | Launch::Legacy => Process::spawn(&plan.launch).unwrap(),
+        };
         let leader = process.owner.leader.clone().unwrap();
 
         let (mut store, admitted) = admit(&root, "fixture", family, explicit_finish);
@@ -161,6 +210,11 @@ impl Worker {
         drop(store);
         let writer = Harness::start(&root);
         let persist = writer.supervisor(&root, prep, &id).await;
+        if let Some(session) = session {
+            assert!(session.offered().await, "{}", daemon.log());
+            process.native_owner = Some(session.open(&store_directory, &leader).unwrap());
+            nothing_entered(leader.pid, launch);
+        }
         Self {
             host,
             home,
@@ -264,6 +318,78 @@ impl Worker {
         assert!(proof.confirmed && proof.group_gone);
         self.process.reap().await;
     }
+}
+
+/// Gives the synthetic Codex the controls and worker tools of a research role.
+fn research(plan: &mut ProviderLaunchPlan) {
+    plan.profile.network = true;
+    plan.profile
+        .required_constraints
+        .insert(Constraint::ResearchToolsOnly);
+    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::finish_tools_json(true)
+        .into_iter()
+        .map(|tool| (tool["name"].as_str().unwrap().into(), json!({})))
+        .collect();
+    let mut thread: Value = serde_json::from_str(&plan.launch.environment["MODERN"]).unwrap();
+    thread["runtimeWorkspaceRoots"] = json!([]);
+    let environment = &mut plan.launch.environment;
+    environment.insert("MODERN".into(), thread.to_string());
+    environment.insert(
+        "CATALOG".into(),
+        json!({"data":[{"name":"agent_run_worker","runtimeStatus":"connected","tools":tools}],"nextCursor":null}).to_string(),
+    );
+    environment.insert(
+        "CONFIG".into(),
+        agent_run_adapters::codex::research_settings(false).to_string(),
+    );
+}
+
+/// Pool's owner socket of a managed attempt, pinned to the daemon under test.
+fn pool_owner(daemon: &Daemon) -> agent_run_adapters::native_owner_v2::Config {
+    let route = |id: &str| agent_run_domain::attempt_binding::Route {
+        component_store_id: id.into(),
+        route_id: id.into(),
+        worker_uid: 1000,
+    };
+    let executable = daemon
+        .binaries
+        .join("bridge-native-daemon")
+        .canonicalize()
+        .unwrap();
+    let digest = agent_run_platform::fs::sha256(&fs::read(&executable).unwrap());
+    agent_run_adapters::native_owner_v2::Config {
+        channel: daemon.channel(),
+        directory: daemon.sockets.clone(),
+        transport: agent_run_config::provider_config::ManagedAttemptTransport {
+            run_route: route("run"),
+            pool_route: route("pool"),
+            bridge_route: route("bridge"),
+            producer: "pool".into(),
+            pool_socket: "/opt/pool.sock".into(),
+            bridge_socket: daemon.channel(),
+            bridge_executable: executable,
+            bridge_executable_sha256: digest,
+            bridge_reader_credential_file: "/opt/reader".into(),
+            bridge_reader_credential_sha256: "e".repeat(64),
+        },
+    }
+}
+
+/// Checks that the harness environment names Bridge only by the Pool socket that
+/// a managed attempt had before.
+fn nothing_entered(harness: i32, launch: Launch) {
+    let environment = fs::read(format!("/proc/{harness}/environ")).unwrap();
+    let names: Vec<String> = environment
+        .split(|byte| *byte == 0)
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .filter(|entry| entry.starts_with("BRIDGE_"))
+        .map(|entry| entry.split('=').next().unwrap().to_owned())
+        .collect();
+    let expected: &[&str] = match launch {
+        Launch::Managed => &[agent_run_adapters::native_owner_v2::LOCATOR],
+        _ => &[],
+    };
+    assert_eq!(names, expected);
 }
 
 /// The orchestrator's view and the test's hand on the synthetic host.
@@ -429,6 +555,16 @@ impl Driver {
         taken[0].clone()
     }
 
+    /// Like [`Self::delivered`] for an instruction that waits for idle beside others:
+    /// Bridge may hand over another one first, whose turn then ends here.
+    async fn delivered_when_idle(&self, command: i64, marker: &str) -> Value {
+        let deadline = Instant::now() + STEP;
+        while self.receipt(command)["result"]["accepted"] != true && Instant::now() < deadline {
+            self.go_idle().await;
+        }
+        self.delivered(command, marker).await
+    }
+
     /// Checks that an instruction stays open and reaches nothing.
     async fn held(&self, command: i64, marker: &str) {
         tokio::time::sleep(QUIET).await;
@@ -447,6 +583,36 @@ impl Driver {
         command: i64,
         renamed: Option<&str>,
     ) -> std::result::Result<(), bridge_sdk::ClientError> {
+        let mut input = self.handed(command);
+        if let Some(event_id) = renamed {
+            input.event_id = event_id.into();
+        }
+        let target = input.delivery.target.clone().expect("published");
+        let intent = bridge::input_intent(&input, &target).unwrap();
+        let (config, _) = ProviderConfig::load(&self.home).unwrap();
+        bridge::publish(&config.delivery.bridge.unwrap(), &intent, false).map(drop)
+    }
+
+    /// Publishes a message of the foreign producer `stranger` to the session of
+    /// `command` and returns Bridge's refusal.
+    fn stranger(&self, command: i64) -> String {
+        let (config, _) = ProviderConfig::load(&self.home).unwrap();
+        let mut config = config.delivery.bridge.unwrap();
+        config.token_file = config.token_file.with_file_name("stranger");
+        let mut input = self.handed(command);
+        input.event_id = "stranger-event".into();
+        input.scope = "stranger-scope".into();
+        let mut target = input.delivery.target.clone().expect("published");
+        target.owner = bridge::owner(&config).unwrap();
+        let intent = bridge::input_intent(&input, &target).unwrap();
+        format!(
+            "{:?}",
+            bridge::publish(&config, &intent, false).unwrap_err()
+        )
+    }
+
+    /// The frozen event of `command`.
+    fn handed(&self, command: i64) -> HandedInput {
         let payload: String = self
             .store()
             .conn
@@ -456,21 +622,14 @@ impl Driver {
                 |row| row.get(0),
             )
             .unwrap();
-        let mut input: HandedInput = serde_json::from_str(&payload).unwrap();
-        if let Some(event_id) = renamed {
-            input.event_id = event_id.into();
-        }
-        let target = input.delivery.target.clone().expect("published");
-        let intent = bridge::input_intent(&input, &target).unwrap();
-        let (config, _) = ProviderConfig::load(&self.home).unwrap();
-        bridge::publish(&config.delivery.bridge.unwrap(), &intent, false).map(drop)
+        serde_json::from_str(&payload).unwrap()
     }
 }
 
 /// Instructions during a turn, waiting for idle, to an idle worker and at the
 /// turn boundary, then a repeated publication: the host takes each exactly once.
-async fn live_worker(daemon: &Daemon, host: Host) {
-    let mut worker = Worker::start(daemon, host).await;
+async fn live_worker(daemon: &Daemon, host: Host, launch: Launch) {
+    let mut worker = Worker::start(daemon, host, launch).await;
     let result = worker
         .run(
             daemon.state.path().join("daemon.log"),
@@ -510,7 +669,7 @@ async fn live_worker(daemon: &Daemon, host: Host) {
                 driver.delivered(wait, "MARK-wait").await;
                 driver.go_idle().await;
                 for (command, marker) in jobs {
-                    let row = driver.delivered(command, marker).await;
+                    let row = driver.delivered_when_idle(command, marker).await;
                     // No two instructions share one message.
                     assert_eq!(
                         row["text"].as_str().unwrap().matches("MARK-").count(),
@@ -522,7 +681,7 @@ async fn live_worker(daemon: &Daemon, host: Host) {
                 }
 
                 if let Some((process, watch)) = watched {
-                    driver.delivered(process, watch).await;
+                    driver.delivered_when_idle(process, watch).await;
                     driver.go_idle().await;
                 }
 
@@ -545,6 +704,11 @@ async fn live_worker(daemon: &Daemon, host: Host) {
                     driver.delivered(boundary, "MARK-boundary").await;
                 }
 
+                if launch.supervised() {
+                    // Bridge keeps a foreign event out before it has custody of it.
+                    let refused = driver.stranger(during);
+                    assert!(refused.contains("recipient_restricted"), "{refused}");
+                }
                 driver.publish(during, None).unwrap();
                 tokio::time::sleep(QUIET).await;
                 assert_eq!(
@@ -572,8 +736,8 @@ async fn live_worker(daemon: &Daemon, host: Host) {
 
 /// A supervisor that dies after the native write leaves the instruction as
 /// delivered or unknown, and neither Bridge nor the broker writes it again.
-async fn dead_supervisor(daemon: &Daemon, host: Host) {
-    let mut worker = Worker::start(daemon, host).await;
+async fn dead_supervisor(daemon: &Daemon, host: Host, launch: Launch) {
+    let mut worker = Worker::start(daemon, host, launch).await;
     let mut command = 0;
     let sent = &mut command;
     let taken = &mut Vec::new();
@@ -672,8 +836,8 @@ async fn dead_supervisor(daemon: &Daemon, host: Host) {
 
 /// A `steer` while Bridge is stopped stays pending and unwritten, then the host
 /// takes it once after Bridge returns.
-async fn bridge_down(daemon: &mut Daemon, host: Host) {
-    let mut worker = Worker::start(daemon, host).await;
+async fn bridge_down(daemon: &mut Daemon, host: Host, launch: Launch) {
+    let mut worker = Worker::start(daemon, host, launch).await;
     let log = daemon.state.path().join("daemon.log");
     let result = worker
         .run(log, false, async |driver| {
@@ -693,10 +857,13 @@ async fn bridge_down(daemon: &mut Daemon, host: Host) {
                 driver.evidence()
             );
             daemon.restart();
-            // Until the session registers again, the restarted Bridge may ask
-            // only for a write to an idle worker.
-            driver.go_idle().await;
-            driver.delivered(command, "MARK-down").await;
+            // Until a hook reports the session again, the restarted Bridge may ask
+            // only for a write to an idle worker. A supervisor registers it at once.
+            if !launch.supervised() {
+                driver.go_idle().await;
+            }
+            let row = driver.delivered(command, "MARK-down").await;
+            assert_eq!(row["active"], launch.supervised(), "{}", driver.evidence());
             tokio::time::sleep(QUIET).await;
             assert_eq!(driver.taken("MARK-down").len(), 1, "{}", driver.evidence());
             driver
@@ -725,13 +892,75 @@ fn every_harness_through_a_real_bridge() {
     block_on(async {
         for host in HOSTS {
             eprintln!("joint: {host:?} live worker");
-            live_worker(&daemon(), host).await;
+            live_worker(&daemon(), host, Launch::Ordinary).await;
             eprintln!("joint: {host:?} dead supervisor");
-            dead_supervisor(&daemon(), host).await;
+            dead_supervisor(&daemon(), host, Launch::Ordinary).await;
             eprintln!("joint: {host:?} Bridge stopped");
-            bridge_down(&mut daemon(), host).await;
+            bridge_down(&mut daemon(), host, Launch::Ordinary).await;
         }
     });
+}
+
+/// A worker whose home has no Bridge hook gets every instruction through the
+/// session that its supervisor registers, and nothing of another producer.
+fn supervised_through_a_real_bridge(launch: Launch, host: Host) {
+    block_on(async {
+        eprintln!("joint: {host:?} {launch:?} live worker");
+        live_worker(&daemon(), host, launch).await;
+        eprintln!("joint: {host:?} {launch:?} dead supervisor");
+        dead_supervisor(&daemon(), host, launch).await;
+        eprintln!("joint: {host:?} {launch:?} Bridge stopped");
+        bridge_down(&mut daemon(), host, launch).await;
+    });
+}
+
+/// Research-only Claude Code, whose home has no hook.
+#[test]
+#[ignore = "needs real Agent Bridge binaries in AGENT_RUN_JOINT_BRIDGE"]
+fn research_only_claude_through_a_real_bridge() {
+    supervised_through_a_real_bridge(Launch::Research, Host::Claude);
+}
+
+/// Research-only Codex, whose home has no hook.
+#[test]
+#[ignore = "needs real Agent Bridge binaries in AGENT_RUN_JOINT_BRIDGE"]
+fn research_only_codex_through_a_real_bridge() {
+    supervised_through_a_real_bridge(Launch::Research, Host::Codex);
+}
+
+/// Managed Claude Code, beside its owner socket for Pool messages.
+#[test]
+#[ignore = "needs real Agent Bridge binaries in AGENT_RUN_JOINT_BRIDGE"]
+fn managed_claude_through_a_real_bridge() {
+    supervised_through_a_real_bridge(Launch::Managed, Host::Claude);
+}
+
+/// Managed Codex, beside its owner socket for Pool messages.
+#[test]
+#[ignore = "needs real Agent Bridge binaries in AGENT_RUN_JOINT_BRIDGE"]
+fn managed_codex_through_a_real_bridge() {
+    supervised_through_a_real_bridge(Launch::Managed, Host::Codex);
+}
+
+/// A Bridge without supervised sessions refuses the offer, so the launch keeps the
+/// direct route. `AGENT_RUN_JOINT_OLD_BRIDGE` names the directory of its binaries.
+#[test]
+#[ignore = "needs the binaries of an earlier Agent Bridge in AGENT_RUN_JOINT_OLD_BRIDGE"]
+fn an_earlier_bridge_offers_no_session() {
+    let binaries = std::env::var_os("AGENT_RUN_JOINT_OLD_BRIDGE")
+        .expect("AGENT_RUN_JOINT_OLD_BRIDGE names the directory of the earlier binaries");
+    let sockets = std::env::var_os("AGENT_RUN_JOINT_SOCKETS").map(PathBuf::from);
+    let kinds = InputKind::ALL.map(InputKind::event_kind);
+    let daemon = Daemon::start(binaries.into(), sockets, &kinds, Some("python"));
+    for harness in [HarnessId::Codex, HarnessId::ClaudeCode] {
+        let session = supervised_session::Settings {
+            channel: daemon.channel(),
+            directory: daemon.sockets.join("o"),
+            harness,
+            producer_uid: fs::metadata(daemon.channel()).unwrap().uid(),
+        };
+        assert!(!block_on(session.offered()), "{harness:?}");
+    }
 }
 
 /// A run without an explicit finish gets its two instruction kinds through a real
@@ -743,25 +972,28 @@ fn legacy_completion_through_a_real_bridge() {
         for host in [Host::Claude, Host::Codex] {
             eprintln!("joint: {host:?} legacy completion");
             let daemon = daemon();
-            let mut worker = Worker::start_mode(&daemon, host, false).await;
-            let log = daemon.state.path().join("daemon.log");
+            let mut worker = Worker::start(&daemon, host, Launch::Legacy).await;
             let result = worker
-                .run(log, false, async |driver| {
-                    driver.working().await;
-                    let steer = driver.steer("MARK-steer");
-                    let row = driver.delivered(steer, "MARK-steer").await;
-                    assert_eq!(row["active"], true, "{}", driver.evidence());
-                    let restart =
-                        driver.enqueue(json!({"text":"MARK-restart","input_kind":"restart"}));
-                    let row = driver.delivered(restart, "MARK-restart").await;
-                    assert_eq!(row["active"], true, "{}", driver.evidence());
-                    driver.publish(steer, None).unwrap();
-                    tokio::time::sleep(QUIET).await;
-                    assert_eq!(driver.taken("MARK-steer").len(), 1, "{}", driver.evidence());
-                    for turn in 1..=2 {
-                        fs::write(driver.home.join(format!("end-{turn}")), "").unwrap();
-                    }
-                })
+                .run(
+                    daemon.state.path().join("daemon.log"),
+                    false,
+                    async |driver| {
+                        driver.working().await;
+                        let steer = driver.steer("MARK-steer");
+                        let row = driver.delivered(steer, "MARK-steer").await;
+                        assert_eq!(row["active"], true, "{}", driver.evidence());
+                        let restart =
+                            driver.enqueue(json!({"text":"MARK-restart","input_kind":"restart"}));
+                        let row = driver.delivered(restart, "MARK-restart").await;
+                        assert_eq!(row["active"], true, "{}", driver.evidence());
+                        driver.publish(steer, None).unwrap();
+                        tokio::time::sleep(QUIET).await;
+                        assert_eq!(driver.taken("MARK-steer").len(), 1, "{}", driver.evidence());
+                        for turn in 1..=2 {
+                            fs::write(driver.home.join(format!("end-{turn}")), "").unwrap();
+                        }
+                    },
+                )
                 .await
                 .unwrap()
                 .unwrap_or_else(|error| panic!("{host:?}: {error}"));

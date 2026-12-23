@@ -117,7 +117,8 @@ that accepts Bridge input during an active turn: one whose recorded route is
 `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in the harness
 environment; a launch without them records `direct_no_carrier` and keeps the
 supervisor's own writes. A launch without an explicit finish has these variables
-only on the `bridge` route. See
+only on the `bridge` route. A research-only launch never has them, and a managed
+one only its v2 socket: there the supervisor registers the session itself. See
 [Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 Before this change both harnesses inherited the worker capability in their own

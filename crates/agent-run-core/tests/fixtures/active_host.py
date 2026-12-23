@@ -165,7 +165,7 @@ def codex():
     fixed = {
         "initialize": {},
         "model/list": {"data": [{"id": "fixture"}]},
-        "config/read": {"config": {}},
+        "config/read": {"config": json.loads(os.environ.get("CONFIG", "{}"))},
         "mcpServerStatus/list": json.loads(os.environ["CATALOG"]),
         "turn/interrupt": {},
     }

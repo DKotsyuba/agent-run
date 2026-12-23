@@ -86,7 +86,8 @@ fn alive(snapshot: &Snapshot) -> bool {
 enum Purpose {
     /// The public observation, which reports explicit-finish runs only.
     Observe,
-    /// Agent Run's own instructions, which also reach runs without an explicit finish.
+    /// Agent Run's own instructions, which also reach runs without an explicit
+    /// finish and research-only roles.
     Instruct,
 }
 
@@ -94,27 +95,25 @@ enum Purpose {
 /// Missing historical evidence is unknown; malformed durable evidence is a typed
 /// integrity error. Terminal, cancellation and accepted finish prevent lookup.
 /// A run without an explicit finish has no lifecycle; only [`Purpose::Instruct`]
-/// looks it up.
+/// looks it up, and it alone looks up a research-only role.
 fn capture(
     store: &Store,
     id: &AgentId,
     purpose: Purpose,
 ) -> Result<(Record, std::result::Result<Snapshot, Communication>)> {
     let row = store.get(id)?;
+    let isolated = |constraint: &Constraint| match constraint {
+        Constraint::ResearchToolsOnly => purpose == Purpose::Observe,
+        Constraint::UnixIpcIsolation | Constraint::McpIpcIsolation => true,
+        _ => false,
+    };
     let refusal = if row.status.terminal() || row.finished_at.is_some() {
         Some(unknown(UnknownReason::Terminal))
     } else if row.status == Status::Cancelling || store.cancel_pending(id)? {
         Some(unknown(UnknownReason::Cancelled))
     } else if !row.request.explicit_finish && purpose == Purpose::Observe {
         Some(unsupported(UnsupportedReason::LegacyCompletion))
-    } else if row.request.required_constraints.iter().any(|constraint| {
-        matches!(
-            constraint,
-            Constraint::ResearchToolsOnly
-                | Constraint::UnixIpcIsolation
-                | Constraint::McpIpcIsolation
-        )
-    }) {
+    } else if row.request.required_constraints.iter().any(isolated) {
         Some(unsupported(UnsupportedReason::RestrictedRole))
     } else if row.status != Status::Running {
         Some(unknown(UnknownReason::NotStarted))
@@ -153,14 +152,7 @@ fn capture(
     let role = agent_run_config::role_plan::ResolvedRolePlan::from_payload(
         &frozen.authority.role_payload,
     )?;
-    if role.required_constraints.iter().any(|constraint| {
-        matches!(
-            constraint,
-            Constraint::ResearchToolsOnly
-                | Constraint::UnixIpcIsolation
-                | Constraint::McpIpcIsolation
-        )
-    }) {
+    if role.required_constraints.iter().any(isolated) {
         return Ok((row, Err(unsupported(UnsupportedReason::RestrictedRole))));
     }
     if native.harness != frozen.authority.harness || native.session != row.runtime_session_id {

@@ -8,7 +8,7 @@
 use crate::{
     Result, broker_writer::BROKER_BUDGET, delivery::bridge, persist::Persist, service::Service,
 };
-use agent_run_adapters::{io::Process, native_owner, redact::plain_text};
+use agent_run_adapters::{io::Process, native_owner, redact::plain_text, supervised_session};
 use agent_run_config::{
     config::{BridgeDelivery, WorkerInput},
     provider_config::ProviderConfig,
@@ -75,14 +75,18 @@ pub(crate) fn setting(
 /// Call after [`crate::native_owner::configure`], which leaves the owner socket
 /// settings on launches with an ordinary carrier and returns, as `withheld`, those
 /// of a launch that may have one only on the Bridge route. They return to the
-/// environment only with that route. The first launch records the route; a
-/// relaunch of the same execution keeps it whatever `setting` says.
+/// environment only with that route. A launch with `supervised` settings has no
+/// ordinary carrier and takes the Bridge route when Bridge now offers to register
+/// its session; the caller then opens the owner after the spawn. The first launch
+/// records the route; a relaunch of the same execution keeps it whatever `setting`
+/// says and asks Bridge nothing.
 pub(crate) async fn fix_route(
     store: &mut Persist,
     execution: &AgentId,
     setting: WorkerInput,
     managed: bool,
     withheld: BTreeMap<String, String>,
+    supervised: Option<&supervised_session::Settings>,
     environment: &mut BTreeMap<String, String>,
 ) -> Result<Route> {
     let carrier = !managed
@@ -95,7 +99,10 @@ pub(crate) async fn fix_route(
             let route = match (setting, carrier) {
                 (WorkerInput::Direct, _) => Route::Direct,
                 (WorkerInput::Bridge, true) => Route::Bridge,
-                (WorkerInput::Bridge, false) => Route::DirectNoCarrier,
+                (WorkerInput::Bridge, false) => match supervised {
+                    Some(session) if session.offered().await => Route::Bridge,
+                    _ => Route::DirectNoCarrier,
+                },
             };
             store
                 .event_durable(execution, ROUTE_EVENT, &json!({"route":route.as_str()}))

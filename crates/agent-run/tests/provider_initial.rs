@@ -1572,6 +1572,178 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
     }
 }
 
+/// Serves a scripted Bridge channel in `directory`: it takes or, like an older
+/// Bridge, refuses every session request. Sends each received line and `None` at
+/// the end of a connection that sent one.
+#[cfg(target_os = "linux")]
+fn scripted_bridge(
+    directory: &Path,
+    offers: bool,
+) -> (
+    std::path::PathBuf,
+    std::sync::mpsc::Receiver<Option<serde_json::Value>>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let channel = directory.join("c.sock");
+    let _ = fs::remove_file(&channel);
+    let listener = UnixListener::bind(&channel).unwrap();
+    fs::set_permissions(&channel, fs::Permissions::from_mode(0o600)).unwrap();
+    let (lines, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, lines) = (stream.unwrap(), lines.clone());
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                let mut spoke = false;
+                for line in reader.lines().map_while(Result::ok) {
+                    let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    spoke = true;
+                    let report = line["op"] == "session_turn";
+                    let _ = lines.send(Some(line));
+                    if !report {
+                        let answer: &[u8] = if offers {
+                            b"{\"result\":\"ok\"}\n"
+                        } else {
+                            b"{\"result\":\"refused\",\"class\":\"not_evidence\",\"detail\":\"malformed channel request\"}\n"
+                        };
+                        let _ = stream.write_all(answer);
+                    }
+                }
+                if spoke {
+                    let _ = lines.send(None);
+                }
+            });
+        }
+    });
+    (channel, received)
+}
+
+/// The supervisor of a research-only worker registers the session with a Bridge
+/// that offers it and gives the harness nothing; a steer then waits for Bridge. An
+/// older Bridge refuses the offer, and the supervisor writes the steer itself.
+///
+/// `AGENT_RUN_JOINT_SOCKETS` may name a private directory for the sockets when the
+/// temporary directory is too long for them.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_supervisor_registers_a_research_only_session() {
+    use std::os::unix::fs::MetadataExt;
+    for (offers, route) in [(true, "bridge"), (false, "direct_no_carrier")] {
+        let (_temp, home) = home();
+        let short = tempfile::Builder::new().prefix("b").tempdir().unwrap();
+        let sockets = std::env::var_os("AGENT_RUN_JOINT_SOCKETS")
+            .map_or_else(|| short.path().to_owned(), Into::into)
+            .canonicalize()
+            .unwrap();
+        agent_run::fs::private_dir(&sockets).unwrap();
+        let (channel, received) = scripted_bridge(&sockets, offers);
+        fs::write(
+            home.join("profiles/review.md"),
+            "+++\nrevision = \"1\"\nwrite = false\nnetwork = true\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = [\"research_tools_only\"]\n+++\nResearch.\n",
+        )
+        .unwrap();
+        let absent = home.join("absent.sock");
+        let config = fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .replace(
+                "[harnesses.claude-code]\n",
+                "[harnesses.claude-code]\nenvironment = \"owner\"\n",
+            );
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "{config}[environments.owner.variables]\nBRIDGE_NATIVE_OWNER_CHANNEL={channel:?}\nBRIDGE_NATIVE_OWNER_DIRECTORY={sockets:?}\n\
+                 [memory_brief]\nenabled=false\n[delivery.bridge]\nregistration_socket={absent:?}\ncore_socket={absent:?}\ntoken_file={absent:?}\nobservation_token_file={observer:?}\nhost_id='local'\nclaude_store='parent'\nworker_input='bridge'\n",
+                observer = home.join("observer.token"),
+            ),
+        )
+        .unwrap();
+        let _cleanup = ServiceProcesses(home.clone());
+        let service = fixture_service(home.clone()).await;
+        let mut request = request(&home);
+        request.explicit_finish = true;
+        request.task = "fixture:hang".into();
+        let admitted = service
+            .admit_provider_trusted(request, candidates(committed(&home)))
+            .await
+            .unwrap();
+        let id: AgentId = serde_json::from_value(admitted["agent_id"].clone()).unwrap();
+        let mut child = supervisor(&home, &id).await;
+        let next = || {
+            tokio::task::block_in_place(|| received.recv_timeout(Duration::from_secs(20))).unwrap()
+        };
+        let uid = fs::metadata(&home).unwrap().uid();
+        assert_eq!(
+            next().unwrap(),
+            serde_json::json!({"op":"session_offer","v":1,"harness":"ClaudeCode","producer_uid":uid,"producers":["agent-run"]})
+        );
+        assert_eq!(next(), None);
+        let store = store_of(&home);
+        // Waits for one value of the running execution.
+        let read = async |sql: &str| {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let value: Option<String> = store
+                        .conn
+                        .query_row(sql, [id.as_str()], |row| row.get(0))
+                        .optional()
+                        .unwrap()
+                        .flatten();
+                    if let Some(value) = value {
+                        break value;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{route}: no result for {sql}"))
+        };
+        assert_eq!(
+            read("SELECT json_extract(data_json,'$.route') FROM events WHERE agent_id=? AND kind='worker_input_route'").await,
+            route
+        );
+        let pid = read(
+            "SELECT CAST(process_group_id AS TEXT) FROM agents WHERE id=? AND status='running'",
+        )
+        .await;
+        let entered: Vec<String> = fs::read(format!("/proc/{pid}/environ"))
+            .unwrap()
+            .split(|byte| *byte == 0)
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .filter(|entry| entry.starts_with("BRIDGE_"))
+            .collect();
+        assert_eq!(entered, [""; 0]);
+        store_of(&home)
+            .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
+            .unwrap();
+        if offers {
+            let line = next().unwrap();
+            assert_eq!(line["op"], "session_register");
+            assert_eq!(line["native_pid"].to_string(), pid);
+            assert_eq!(line["producers"], serde_json::json!(["agent-run"]));
+            assert_eq!(line["turn"], "running");
+            assert!(Path::new(line["owner_socket"].as_str().unwrap()).exists());
+            let text = read("SELECT json_extract(payload_json,'$.bridge.text') FROM commands WHERE agent_id=? AND kind='steer'").await;
+            assert_eq!(text, "go on");
+        } else {
+            read("SELECT result_json FROM commands WHERE agent_id=? AND kind='steer' AND state='completed'").await;
+        }
+        store_of(&home)
+            .enqueue(&id, "cancel", &serde_json::json!({}))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        if offers {
+            assert_eq!(next(), None, "the registration ends with the worker");
+        }
+        // Only the scripted channel is left.
+        assert_eq!(fs::read_dir(&sockets).unwrap().count(), 1);
+    }
+}
+
 /// Opens a separate fixture connection to `home`.
 fn store_of(home: &Path) -> agent_run_store::Store<'static> {
     agent_run_store::fixture::open(home).unwrap()

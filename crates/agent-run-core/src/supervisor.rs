@@ -2287,6 +2287,17 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                 | crate::config::Adapter::Claude
                 | crate::config::Adapter::OpenCode
         );
+        // Bridge names a producer by its account, which is the owner of this home
+        // because the broker that publishes runs as that user.
+        let supervised = std::fs::metadata(home).ok().and_then(|home| {
+            crate::native_owner::supervised(
+                &planned.launch.environment,
+                &planned.profile,
+                managed_selection.is_some(),
+                identity.authority.harness,
+                std::os::unix::fs::MetadataExt::uid(&home),
+            )
+        });
         let withheld = crate::native_owner::configure(
             &mut planned.launch.environment,
             &row,
@@ -2300,12 +2311,13 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &identity.provider_config,
             identity.system_route.is_some(),
         )?;
-        crate::worker_input::fix_route(
+        let input_route = crate::worker_input::fix_route(
             store,
             id,
             input_setting,
             managed_selection.is_some(),
             withheld,
+            supervised.as_ref(),
             &mut planned.launch.environment,
         )
         .await?;
@@ -2548,6 +2560,27 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             };
             #[cfg(not(target_os = "linux"))]
             let incarnation = None;
+            // Bound only now, so that nothing about it enters the worker. Without
+            // the socket the instructions of this route wait and say so.
+            if input_route == agent_run_store::worker_input::Route::Bridge
+                && let Some(session) = supervised
+            {
+                let opened = history_root(identity.authority.harness, &planned.launch.environment)
+                    .ok_or_else(|| invalid("the harness has no session store"))
+                    .and_then(|root| session.open(&root, &leader));
+                match opened {
+                    Ok(owner) => process.native_owner = Some(owner),
+                    Err(error) => {
+                        process
+                            .observing(store.event(
+                                id,
+                                "worker_input_session_v1",
+                                &json!({"state":"unavailable","error":error.to_string()}),
+                            ))
+                            .await?;
+                    }
+                }
+            }
             process
                 .observing(async {
                     fixture_hold(home, "provider-process").await;

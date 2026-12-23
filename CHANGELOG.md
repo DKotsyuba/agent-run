@@ -4,13 +4,15 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- With `delivery.bridge.worker_input = "bridge"`, new research-only and managed launches of Codex and Claude Code receive Agent Run's instructions through Agent Bridge when Bridge offers supervised sessions. The supervisor binds an owner socket after the spawn and registers the session itself, so nothing enters the worker, and Bridge accepts only Agent Run's own events for it. The owner-v2 socket of a managed attempt is unchanged. With an earlier Bridge these launches record `direct_no_carrier` as before. See [Supervised sessions](docs/architecture.md#supervised-sessions).
+
 ## 0.42.0
 
 - `hook bridge-pull` no longer answers `too_large` with nothing when a batch's binding confirmations or failures exceed the producer's byte limit: it keeps whole lines and counts the rest.
 - Document the hook configuration that moves Run's chat context and binding feedback to Agent Bridge, what still happens while Bridge is stopped, and where the producer differs from the direct context hook.
 - On the `bridge` route an instruction that was never published while Agent Bridge is down now waits as `bridge_unavailable`. It was reported as `waiting_for_session`, which points at a broken harness hook or plugin.
 - Add `inject = { timeout_ms, pull_generation }` to `[delivery.bridge.opencode_plugin]`: new OpenCode launches render the Bridge plugin's `inject` option, so Agent Bridge can add queued messages and Pull producer items, such as agent-lsp diagnostics, to completed tool results. Absent by default, which renders the same homes and keeps snapshot digests. Set it only with the `bridge-hook` of Bridge 0.12.1 or later; an earlier hook holds every completed tool call for the whole timeout.
-- With `delivery.bridge.worker_input = "bridge"`, new runs without an explicit finish receive `steer` and restart warnings through Agent Bridge instead of recording `direct_no_carrier`. Their owner socket takes only Agent Run's own instructions, `agent_integration` still reports `legacy_completion`, and the default `direct` setting gives them no socket. Such a run ends with its turn, so configure the `bridge-hook` for `UserPromptSubmit` too: Bridge delivers into a turn only after a prompt or tool hook reported it. Executions that recorded a route keep it. Research-only roles, managed attempts and harness environments without native owner settings stay direct; [Launches without a carrier](docs/architecture.md#launches-without-a-carrier) says what each still needs.
+- With `delivery.bridge.worker_input = "bridge"`, new runs without an explicit finish receive `steer` and restart warnings through Agent Bridge instead of recording `direct_no_carrier`. Their owner socket takes only Agent Run's own instructions, `agent_integration` still reports `legacy_completion`, and the default `direct` setting gives them no socket. Such a run ends with its turn, so configure the `bridge-hook` for `UserPromptSubmit` too: Bridge delivers into a turn only after a prompt or tool hook reported it. Executions that recorded a route keep it. Harness environments without native owner settings stay direct.
 
 ## 0.41.2
 

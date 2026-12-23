@@ -43,7 +43,8 @@ fn spawn(binaries: &Path, state: &Path) -> Child {
 }
 
 /// One running daemon with a producer and an observer grant for the native
-/// stores `local/<harness>/joint`.
+/// stores `local/<harness>/joint`, and the grant of a foreign producer
+/// `stranger` with the same rights as the producer.
 pub struct Daemon {
     /// The daemon process, killed on drop.
     child: Child,
@@ -99,6 +100,10 @@ impl Daemon {
             &state.path().join("observer"),
             "synthetic-observer-token-0123456789",
         );
+        secret(
+            &state.path().join("stranger"),
+            "synthetic-stranger-token-0123456789",
+        );
         let scopes = r#"["local/claude-code/joint","local/codex/joint","local/opencode/joint"]"#;
         let markers = marker.map_or_else(String::new, |marker| {
             format!("executable_markers=['{marker}']\n")
@@ -115,6 +120,8 @@ impl Daemon {
         let config = format!(
             "database='{database}'\nsocket='{core}'\n[limits]\nmax_admitted_events=1000\n\
              [[grant]]\ntoken='synthetic-producer-token-0123456789'\npublisher='agent-run'\nrecipients=['*']\nkinds={kinds:?}\nmodes=['message','inject']\npolicies=['keep_all']\n\
+             [grant.producer_v1]\ndirect_address=true\ndelivery_scopes=true\nnative_scopes={scopes}\n\
+             [[grant]]\ntoken='synthetic-stranger-token-0123456789'\npublisher='stranger'\nrecipients=['*']\nkinds={kinds:?}\nmodes=['message','inject']\npolicies=['keep_all']\n\
              [grant.producer_v1]\ndirect_address=true\ndelivery_scopes=true\nnative_scopes={scopes}\n\
              [[grant]]\ntoken='synthetic-observer-token-0123456789'\npublisher='agent-run-observer'\nrecipients=['*']\nkinds={kinds:?}\nmodes=['message']\npolicies=['keep_all']\n\
              [grant.producer_v1]\nhost_observations=true\nnative_scopes={scopes}\n\
