@@ -12,11 +12,20 @@ use agent_run_domain::{
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+/// Writes `config.toml` with what admitting a run needs from Bridge.
+fn write_bridged(root: &Path, config: String) {
+    fs::write(
+        root.join("config.toml"),
+        common::bridged_config::bridged(&config),
+    )
+    .unwrap();
+}
+
 /// Writes the v2 config with `recommendation` on the codex provider and a
 /// distinctive account label so privacy assertions cannot match ordinary prose.
 fn write_config(root: &Path, recommendation: &str) {
-    fs::write(
-        root.join("config.toml"),
+    write_bridged(
+        root,
         format!(
             r#"schema_version = 2
 [harnesses.codex]
@@ -57,8 +66,7 @@ account = "acct-glm"
 "#,
             root = root.display()
         ),
-    )
-    .unwrap();
+    );
 }
 
 /// A disposable v2 home with two roles, two accounts, and a historical local
@@ -624,8 +632,8 @@ fn ranking_home() -> tempfile::TempDir {
     let root = temp.path();
     fs::write(root.join("profiles/research.md"),
         "+++\nrevision = \"n1\"\nwrite = false\nnetwork = true\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = []\n+++\nResearch.\n").unwrap();
-    fs::write(
-        root.join("config.toml"),
+    write_bridged(
+        root,
         format!(
             r#"schema_version = 2
 [harnesses.codex]
@@ -660,8 +668,7 @@ account = "acct-b"
 "#,
             root = root.display()
         ),
-    )
-    .unwrap();
+    );
     let mut store = agent_run_store::fixture::open(root).unwrap();
     for (id, reference) in [
         ("acct-a", "keychain:fake-a:ref"),
@@ -838,14 +845,13 @@ async fn historical_quota_sources_do_not_drive_admission() {
     for second in [None, Some(50.0)] {
         let temp = ranking_home();
         let root = temp.path();
-        fs::write(
-            root.join("config.toml"),
+        write_bridged(
+            root,
             format!(
                 "schema_version = 2\n[harnesses.codex]\nbinary = \"/usr/bin/true\"\nhome = \"{r}/codex\"\n[harnesses.claude-code]\nbinary = \"/usr/bin/true\"\nhome = \"{r}/claude\"\n[providers.g]\nharness = \"claude-code\"\nconnection = {{ kind = \"custom\", endpoint = \"https://g.example.com/api\", protocol = \"messages\" }}\nauth_family = \"anthropic\"\nlimits_source = \"none\"\n[[providers.g.models]]\nid = \"m-a\"\n[[providers.g.models]]\nid = \"m-b\"\n[[providers.g.bindings]]\nlabel = \"main\"\naccount = \"acct-a\"\n",
                 r = root.display()
             ),
-        )
-        .unwrap();
+        );
         let now = agent_run_core::domain::now();
         let store = agent_run_store::fixture::open(root).unwrap();
         store
@@ -891,10 +897,10 @@ async fn historical_quota_sources_do_not_drive_admission() {
     }
 }
 
-/// The UserPromptSubmit context carries no provider capacity block: with no
-/// active agents nothing is injected, even when the writer is missing.
+/// The pull context carries no provider capacity block: with no active agents
+/// there is nothing to deliver.
 #[tokio::test]
-async fn hook_context_carries_no_provider_capacity_block() {
+async fn pull_context_carries_no_provider_capacity_block() {
     use agent_run_core::hooks::context;
     for transport in ["codex_queue", "claude_uds"] {
         let home = home();
@@ -903,17 +909,9 @@ async fn hook_context_carries_no_provider_capacity_block() {
             external_session_id: "provider-context".into(),
             external_turn_id: None,
         };
-        let fallback = context::build_for_hook(home.path(), &reference, None)
-            .await
-            .unwrap();
-        assert!(!fallback.injected, "{}", fallback.text);
-        assert!(fallback.text.is_empty());
-        let writer = common::writer::Harness::start(home.path());
-        let _socket = writer.serve_unix(home.path());
-        let first = context::build_for_hook(home.path(), &reference, None)
-            .await
-            .unwrap();
-        assert!(!first.injected);
-        assert!(!first.text.contains("capacity"), "{}", first.text);
+        let none = std::collections::BTreeSet::new();
+        let read = context::read_for_pull(home.path(), &reference, &none, None).unwrap();
+        assert_eq!(read.active, None);
+        assert_eq!(read.reminder, None);
     }
 }

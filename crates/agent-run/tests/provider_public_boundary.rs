@@ -241,14 +241,13 @@ impl Broker {
         )
         .unwrap();
         let fixture = env!("CARGO_BIN_EXE_agent-run-fixture");
-        std::fs::write(
-            home.join("config.toml"),
-            format!(
+        crate::bridged_config::write_bridged(
+            &home,
+            &format!(
                 "schema_version = 2\n[core]\nmax_active_agents = {active_limit}\n[harnesses.codex]\nbinary = \"{fixture}\"\nhome = \"{h}/codex\"\n[harnesses.claude-code]\nbinary = \"{fixture}\"\nhome = \"{h}/claude\"\n[providers.glm-user]\nharness = \"claude-code\"\nconnection = {{ kind = \"custom\", endpoint = \"https://gateway.example/api\", protocol = \"messages\" }}\nauth_family = \"anthropic\"\nlimits_source = \"none\"\n[[providers.glm-user.models]]\nid = \"fixture\"\nnative_model = \"fixture\"\n[[providers.glm-user.bindings]]\nlabel = \"work\"\naccount = \"acct-work\"\n",
                 h = home.display()
             ),
-        )
-        .unwrap();
+        );
         let registered = cli(
             &home,
             &[

@@ -119,8 +119,8 @@ impl Dir {
     pub fn clone_directory(&self, path: &Path, source: &Dir, source_path: &Path) -> Result<bool> {
         #[cfg(target_os = "macos")]
         {
-            let (source_parent, source_name) = source.parent(source_path, false)?;
-            let (parent, name) = self.parent(path, true)?;
+            let (source_parent, source_name) = source.parent(source_path, None)?;
+            let (parent, name) = self.parent(path, Some(super::Flush::Durable))?;
             // SAFETY: both parents are live directory descriptors and both
             // names NUL-terminated; the flags refuse every symlink and never
             // copy foreign ownership.
@@ -232,7 +232,7 @@ impl Dir {
         {
             return Ok(false);
         }
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = self.parent(path, Some(super::Flush::Durable))?;
         let temporary = CString::new(format!(".agent-run-{}.tmp", uuid::Uuid::new_v4().simple()))
             .expect("ASCII UUID");
         // SAFETY: source is an opened regular file; parent and temp basename

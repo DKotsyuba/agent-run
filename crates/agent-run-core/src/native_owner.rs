@@ -217,7 +217,7 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// Transcript rows of the instruction, as the direct route journals them: the
+    /// Transcript rows of the instruction, for the
     /// redacted text without Bridge's frame, and nothing for a process result.
     pub fn fragments(
         &self,

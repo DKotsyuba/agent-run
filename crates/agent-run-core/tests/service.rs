@@ -1290,7 +1290,7 @@ async fn cold_home_resume_waits_and_times_out_with_typed_refusal() {
     let mut launch = identity(&home, &request);
     launch["runtime_home"] = json!(runtime);
     launch["snapshot_sha256"] = json!(digest);
-    let id = admit(&home, request, launch);
+    let id = admit(&home, request.clone(), launch.clone());
     let mut store = home.store();
     store.runtime_session(&id, "fixture-session").unwrap();
     store
@@ -1318,6 +1318,32 @@ async fn cold_home_resume_waits_and_times_out_with_typed_refusal() {
             .unwrap()
     );
     let service = Service::new(home.path.clone()).with_writer(broker);
+    // The parent is a provider run on a configuration with Bridge.
+    let legacy = std::fs::read_to_string(home.path.join("config.toml")).unwrap();
+    let current = common::provider_config_text(&home.path, false);
+    std::fs::write(home.path.join("config.toml"), current).unwrap();
+    let stored_request: String = home
+        .store()
+        .conn
+        .query_row("SELECT request_json FROM agents", [], |row| row.get(0))
+        .unwrap();
+    let mut provider = request;
+    provider.explicit_finish = true;
+    common::freeze_provider_row(&home.store(), &id, &provider);
+    home.store()
+        .conn
+        .execute(
+            "UPDATE agents SET identity_json=json_set(identity_json,'$.runtime_home',?2) WHERE id=?1",
+            [id.as_str(), runtime.to_str().unwrap()],
+        )
+        .unwrap();
+    home.store()
+        .conn
+        .execute(
+            "INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active,cleanup_proof_json) VALUES(?, ?,1,'failed','{}',100,1,'{\"never_spawned\":true}')",
+            (id.as_str(), id.as_str()),
+        )
+        .unwrap();
     let started = tokio::time::Instant::now();
     let blocked = service
         .resume(&id, "continue".into(), None, None, None)
@@ -1350,5 +1376,31 @@ async fn cold_home_resume_waits_and_times_out_with_typed_refusal() {
         assert!(lane.local(fence, Duration::from_secs(3)).await.unwrap());
     };
     let (result, ()) = tokio::join!(resume, release);
-    assert_eq!(result.unwrap()["created"], true);
+    // Past the fence, the resume goes on to its next proof.
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("continuation_unavailable"), "{error}");
+
+    // A schema-1 run has no Bridge route, so it is not continued at all.
+    std::fs::write(home.path.join("config.toml"), legacy).unwrap();
+    home.store()
+        .conn
+        .execute(
+            "UPDATE agents SET request_json=?2,identity_json=?3 WHERE id=?1",
+            [id.as_str(), &stored_request, &launch.to_string()],
+        )
+        .unwrap();
+    let error = service
+        .resume(&id, "continue".into(), None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Unsupported(message) if message.starts_with("bridge_required:")),
+        "{error}"
+    );
+    let agents: i64 = home
+        .store()
+        .conn
+        .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(agents, 1, "neither refusal admitted anything");
 }

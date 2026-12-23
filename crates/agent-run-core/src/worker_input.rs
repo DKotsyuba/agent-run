@@ -14,6 +14,7 @@ use agent_run_config::{
     provider_config::ProviderConfig,
 };
 use agent_run_domain::{
+    Error, HarnessId,
     bridge::BridgeOwner,
     domain::{AgentId, now},
 };
@@ -37,13 +38,127 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// What a launch without a recorded route may use for instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setting {
+    /// Bridge delivers them.
+    Bridge,
+    /// The configuration does not set Bridge up to deliver them.
+    Unconfigured,
+    /// The launch identity was frozen with a Run-delivered memory brief, which
+    /// only input that Run writes carries, so Bridge cannot deliver it.
+    FrozenBrief,
+}
+
+/// Whether the frozen settings ask Run to add a memory brief to this worker's
+/// input, which only a lineage frozen before Bridge took over can have. OpenCode
+/// workers receive no brief.
+pub(crate) fn frozen_brief(frozen: &ProviderConfig, harness: HarnessId) -> bool {
+    harness != HarnessId::OpenCode && frozen.memory_brief.run_delivers()
+}
+
+/// Why `execution`, or a continuation of it, gets no worker when its frozen
+/// settings keep the brief on Run.
+pub(crate) fn frozen_brief_refusal(execution: &AgentId) -> Error {
+    Error::Unsupported(format!(
+        "bridge_required: agent {execution} was launched with a memory brief that Run writes itself ([memory_brief] delivery = \"run\"), which Agent Bridge cannot deliver to a continuation; start a new run whose task references agent {execution} (its answer, transcript and workdir stay readable)"
+    ))
+}
+
+/// Whether `harness` is configured to tell Bridge the sessions of its workers:
+/// a `bridge-hook`, or the Bridge lifecycle plugin of OpenCode.
+pub(crate) fn registers_session(config: &ProviderConfig, harness: HarnessId) -> bool {
+    match harness {
+        HarnessId::OpenCode => config
+            .delivery
+            .bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.opencode_plugin.is_some()),
+        _ => config.harnesses.get(&harness).is_some_and(|harness| {
+            harness
+                .hooks
+                .iter()
+                .flat_map(|hook| &hook.command)
+                .any(|part| {
+                    Path::new(part)
+                        .file_name()
+                        .is_some_and(|name| name == "bridge-hook")
+                })
+        }),
+    }
+}
+
+/// Whether the harness environment names both native owner settings.
+pub(crate) fn owner_configured(config: &ProviderConfig, harness: HarnessId) -> bool {
+    let variables = config
+        .harnesses
+        .get(&harness)
+        .and_then(|harness| harness.environment.as_ref())
+        .and_then(|name| config.environments.get(name))
+        .map(|environment| &environment.variables);
+    native_owner::SETTINGS
+        .iter()
+        .all(|key| variables.is_some_and(|variables| variables.contains_key(*key)))
+}
+
+/// Why a new run is refused without a Bridge deployment.
+const UNCONFIGURED_REFUSAL: &str = "bridge_required: every run receives instructions (steer, restart warnings), and only Agent Bridge delivers them: configure [delivery.bridge] with observation_token_file";
+
+/// Why an execution that an earlier release put on a direct route gets no worker.
+fn direct_route_refusal(execution: &AgentId) -> Error {
+    Error::Unsupported(format!(
+        "bridge_required: agent {execution} was launched by an earlier release that wrote its instructions itself, which Run no longer does; continue it with resume or start a new run that references it (its answer and transcript stay readable)"
+    ))
+}
+
+/// Refuses a new execution whose instructions Bridge could not deliver, before
+/// anything is admitted.
+///
+/// `current` is the configuration in force and `launch` the one the worker runs
+/// with, which a continuation froze earlier. A `supervised` launch, research-only
+/// or managed, needs no hooks: its supervisor registers the session and asks
+/// Bridge for that before the spawn (see [`fix_route`]).
+///
+/// # Errors
+/// [`Error::Unsupported`] that names the missing Bridge requirement.
+pub(crate) fn require_bridge(
+    current: &ProviderConfig,
+    launch: &ProviderConfig,
+    harness: HarnessId,
+    supervised: bool,
+) -> Result<()> {
+    if current
+        .delivery
+        .bridge
+        .as_ref()
+        .is_none_or(|bridge| bridge.worker_input != WorkerInput::Bridge)
+    {
+        return Err(Error::Unsupported(UNCONFIGURED_REFUSAL.into()));
+    }
+    let name = harness.as_str();
+    if !owner_configured(launch, harness) {
+        return Err(Error::Unsupported(format!(
+            "bridge_required: Agent Bridge cannot reach workers of harness {name}: set {} in its environment",
+            native_owner::SETTINGS.join(" and ")
+        )));
+    }
+    if !supervised && !registers_session(launch, harness) {
+        let missing = match harness {
+            HarnessId::OpenCode => "delivery.bridge.opencode_plugin",
+            _ => "a bridge-hook hook",
+        };
+        return Err(Error::Unsupported(format!(
+            "bridge_required: Agent Bridge would not learn the sessions of harness {name} workers: configure {missing}"
+        )));
+    }
+    Ok(())
+}
+
 /// Reads the input setting for a launch of `execution` from the current
 /// configuration.
 ///
 /// A system route, whose configuration is not in `home`, and an unreadable
-/// current configuration use the setting recorded at admission. A worker whose
-/// `frozen` settings let Run add the memory brief stays on the direct route: Run
-/// adds the brief after a compaction to the next instruction it writes itself.
+/// current configuration use the setting recorded at admission.
 ///
 /// # Errors
 /// The recorded setting cannot be read.
@@ -52,21 +167,26 @@ pub(crate) fn setting(
     execution: &AgentId,
     home: &Path,
     frozen: &ProviderConfig,
+    harness: HarnessId,
     system_route: bool,
-) -> Result<WorkerInput> {
-    if frozen.memory_brief.run_delivers() {
-        return Ok(WorkerInput::Direct);
+) -> Result<Setting> {
+    if frozen_brief(frozen, harness) {
+        return Ok(Setting::FrozenBrief);
     }
     let current = (!system_route)
         .then(|| ProviderConfig::load(home).ok())
         .flatten();
-    Ok(match current {
+    let bridge = match current {
         Some((config, _)) => config
             .delivery
             .bridge
-            .map_or(WorkerInput::Direct, |bridge| bridge.worker_input),
-        None if bridge_setting(conn, execution)? => WorkerInput::Bridge,
-        None => WorkerInput::Direct,
+            .is_some_and(|bridge| bridge.worker_input == WorkerInput::Bridge),
+        None => bridge_setting(conn, execution)?,
+    };
+    Ok(if bridge {
+        Setting::Bridge
+    } else {
+        Setting::Unconfigured
     })
 }
 
@@ -80,10 +200,15 @@ pub(crate) fn setting(
 /// its session; the caller then opens the owner after the spawn. The first launch
 /// records the route; a relaunch of the same execution keeps it whatever `setting`
 /// says and asks Bridge nothing.
+///
+/// # Errors
+/// A first launch whose instructions Bridge cannot deliver is refused, so that
+/// none is ever dropped. So is a relaunch of an execution that an earlier release
+/// recorded on a direct route.
 pub(crate) async fn fix_route(
     store: &mut Persist,
     execution: &AgentId,
-    setting: WorkerInput,
+    setting: Setting,
     managed: bool,
     withheld: BTreeMap<String, String>,
     supervised: Option<&supervised_session::Settings>,
@@ -94,14 +219,30 @@ pub(crate) async fn fix_route(
             .iter()
             .all(|key| environment.contains_key(*key) || withheld.contains_key(*key));
     let route = match route(&store.conn, execution)? {
-        Some(route) => route,
+        Some(Route::Bridge) => Route::Bridge,
+        Some(Route::Direct | Route::DirectNoCarrier) => {
+            return Err(direct_route_refusal(execution));
+        }
         None => {
-            let route = match (setting, carrier) {
-                (WorkerInput::Direct, _) => Route::Direct,
-                (WorkerInput::Bridge, true) => Route::Bridge,
-                (WorkerInput::Bridge, false) => match supervised {
+            let route = match setting {
+                Setting::FrozenBrief => return Err(frozen_brief_refusal(execution)),
+                Setting::Unconfigured => {
+                    return Err(Error::Unsupported(UNCONFIGURED_REFUSAL.into()));
+                }
+                Setting::Bridge if carrier => Route::Bridge,
+                Setting::Bridge => match supervised {
                     Some(session) if session.offered().await => Route::Bridge,
-                    _ => Route::DirectNoCarrier,
+                    Some(_) => {
+                        return Err(Error::Unsupported(
+                            "bridge_required: Agent Bridge did not offer to register this research-only or managed session: it must run, support supervised sessions and accept this account's producer".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(Error::Unsupported(format!(
+                            "bridge_required: this launch has no session Agent Bridge can address: set {} in the harness environment",
+                            native_owner::SETTINGS.join(" and ")
+                        )));
+                    }
                 },
             };
             store
@@ -110,7 +251,7 @@ pub(crate) async fn fix_route(
             route
         }
     };
-    if route == Route::Bridge && carrier {
+    if carrier {
         environment.extend(withheld);
         environment.insert(
             native_owner::FEATURES.into(),
@@ -120,14 +261,12 @@ pub(crate) async fn fix_route(
     Ok(route)
 }
 
-/// Whether Bridge delivers every instruction of this execution.
-pub(crate) fn bridged(store: &Persist, execution: &AgentId) -> Result<bool> {
-    Ok(route(&store.conn, execution)? == Some(Route::Bridge))
-}
-
 /// Hands one claimed instruction with its final text to Bridge delivery.
 ///
-/// From here only Bridge delivers it, through the owner socket or a hook. The
+/// This is the only way an instruction leaves a supervisor. Without the Bridge
+/// route the command ends as refused (`bridge_required`): Run writes none to a
+/// worker itself. Otherwise only Bridge delivers it from here, through the owner
+/// socket or a hook. The
 /// kind and expiry come from the command's `payload`. A text made by a service
 /// loses its control characters, which Bridge does not carry. An orchestrator's
 /// text is never changed; if Bridge cannot carry it, the command ends as refused.
@@ -139,6 +278,16 @@ pub(crate) async fn hand_over(
     payload: &Value,
     text: &str,
 ) -> Result<()> {
+    if route(&store.conn, execution)? != Some(Route::Bridge) {
+        process
+            .observing(store.complete_command(
+                execution,
+                command,
+                &json!({"accepted":false,"reason":"bridge_required"}),
+            ))
+            .await?;
+        return Ok(());
+    }
     let (kind, expires_at_ms) = subject(payload)?;
     let plain;
     let text = if kind == InputKind::Steer {

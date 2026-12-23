@@ -13,6 +13,8 @@ mod bridge_diagnostics_live;
 mod bridge_fixture;
 #[path = "../bridge_input_live.rs"]
 mod bridge_input_live;
+#[path = "../../../agent-run-core/tests/common/bridged_config.rs"]
+mod bridged_config;
 #[path = "../broker_client.rs"]
 mod broker_client;
 #[path = "../capacity_cli.rs"]

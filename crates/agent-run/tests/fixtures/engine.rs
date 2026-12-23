@@ -382,7 +382,7 @@ fn main() {
         });
         std::fs::write("launch-facts.json", observed.to_string()).unwrap();
     }
-    let mut result_input = input
+    let result_input = input
         .as_ref()
         .and_then(|input| input.get("uuid"))
         .cloned()
@@ -442,46 +442,30 @@ fn main() {
             "session_id":session,"user_message_uuid":id,
             "result":"","num_turns":0,"duration_ms":0}));
     }
-    if let Some(mut replay) = input
-        && task != "fixture:legacy-after-steer"
-    {
+    if let Some(mut replay) = input {
         replay["isReplay"] = json!(true);
         replay["session_id"] = json!(session);
         emit(replay);
     }
     if task == "fixture:restart-worker" {
-        let mut replay = control_input_with_timeout(Duration::from_secs(20));
-        let warning = replay.to_string();
+        // The test stands for Agent Bridge: it leaves the warning Run handed
+        // over in a file named after this session.
+        let delivered = format!("restart-warning-{session}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let warning = loop {
+            if let Ok(warning) = std::fs::read_to_string(&delivered) {
+                break warning;
+            }
+            assert!(std::time::Instant::now() < deadline, "no restart warning");
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert!(warning.contains("Agent Run is preparing to restart"));
         let begin = warning
             .find("[agent-run-restart-finish:")
             .expect("restart marker");
         let end = warning[begin..].find(']').expect("restart marker end") + begin + 1;
         let summary = format!("{}\nfixture callback answer", &warning[begin..end]);
-        replay["isReplay"] = json!(true);
-        replay["session_id"] = json!(session);
-        emit(replay);
         worker_finish(&args, &session, &summary);
-    }
-    if task == "fixture:legacy-after-steer" {
-        let _ = control_input();
-        result_input = Value::Null;
-    }
-    if task == "fixture:steer-grouped"
-        || task == "fixture:context-grouped"
-        || task == "fixture:steer-two-results"
-        || task == "fixture:empty-task-then-context"
-    {
-        let mut replay = control_input();
-        if task == "fixture:steer-two-results" || task == "fixture:empty-task-then-context" {
-            emit(json!({"type":"result","subtype":"success","is_error":false,
-                "session_id":session,"user_message_uuid":result_input,
-                "result":"","num_turns":0,"duration_ms":0}));
-        }
-        result_input = replay.get("uuid").cloned().unwrap_or(Value::Null);
-        replay["isReplay"] = json!(true);
-        replay["session_id"] = json!(session);
-        emit(replay);
     }
     if task == "fixture:empty-then-result" || task == "fixture:ambiguous-then-error" {
         // Synthetic evidence only: this does not establish a production frame sequence.
@@ -539,21 +523,7 @@ fn main() {
             .expect("fixture stdout");
         return;
     }
-    if task == "fixture:command-flood" {
-        // Reading one control frame lets the test observe the page boundary
-        // without synchronizing on a wall-clock sleep.
-        let marker_session = session.clone();
-        std::thread::spawn(move || {
-            let stdin = io::stdin();
-            let mut line = String::new();
-            let _ = stdin.lock().read_line(&mut line);
-            emit(
-                json!({"type":"assistant","session_id":marker_session,"message":{"content":[{"type":"text","text":"fixture poll marker\n"}]}}),
-            );
-        });
-    }
-    if task == "fixture:hang" || task == "fixture:command-flood" || task == "fixture:ignore-sigterm"
-    {
+    if task == "fixture:hang" || task == "fixture:ignore-sigterm" {
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }

@@ -113,10 +113,9 @@ Run as the worker, or confuse Run and Bridge peer and ancestry tests.
 `BRIDGE_NATIVE_OWNER_FEATURES` comes only from Agent Run. It drops any inherited
 value and sets `active_v1` beside `BRIDGE_NATIVE_OWNER_SOCKET` only for a launch
 that accepts Bridge input during an active turn: one whose recorded route is
-`bridge`. Selecting `delivery.bridge.worker_input = "bridge"` needs
+`bridge`. A new run needs `[delivery.bridge]` with `observation_token_file`,
 `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in the harness
-environment; a launch without them records `direct_no_carrier` and keeps the
-supervisor's own writes. A launch without an explicit finish has these variables
+environment; admission refuses a launch without them. A launch without an explicit finish has these variables
 only on the `bridge` route. A research-only launch never has them, and a managed
 one only its v2 socket: there the supervisor registers the session itself. See
 [Instructions through Bridge](architecture.md#instructions-through-bridge).
@@ -212,11 +211,7 @@ worker-MCP role, preserving the same rule as the compatibility path.
 
 The OpenCode Bridge plugin keeps its own list of accepted OpenCode versions,
 separate from Run's; Bridge 0.12.1 accepts 2.3.0 and 2.6.6 for injected input,
-and both passed Run's live Bridge-input check. Without
-`delivery.bridge.worker_input = "bridge"` the plugin reports lifecycle only and
-incoming Bridge messages
-use the supervisor's existing owner route and native queue admission, with one
-original deadline and no second input scheduler. Standalone OpenCode root return
+and both passed Run's live Bridge-input check. Standalone OpenCode root return
 delivery is not qualified by this managed-worker path.
 
 ### Context after a tool result

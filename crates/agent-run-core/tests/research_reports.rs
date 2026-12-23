@@ -43,7 +43,7 @@ impl Fixture {
             "[]"
         };
         fs::write(home.join("profiles/role.md"), format!("+++\nrevision=\"1\"\nwrite=false\nnetwork={research}\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints={constraints}\n+++\nResearch with sources.\n")).unwrap();
-        fs::write(home.join("config.toml"), format!("schema_version=2\n[harnesses.codex]\nbinary=\"/usr/bin/true\"\nhome=\"{}/codex\"\n[harnesses.claude-code]\nbinary=\"/usr/bin/true\"\nhome=\"/tmp\"\n[providers.claude]\nharness=\"claude-code\"\nconnection={{kind=\"native\"}}\nauth_family=\"anthropic\"\nlimits_source=\"none\"\n[[providers.claude.models]]\nid=\"fixture\"\n[[providers.claude.bindings]]\nlabel=\"work\"\naccount=\"acct\"\n", home.display())).unwrap();
+        fs::write(home.join("config.toml"), common::bridged_config::bridged(&format!("schema_version=2\n[harnesses.codex]\nbinary=\"/usr/bin/true\"\nhome=\"{}/codex\"\n[harnesses.claude-code]\nbinary=\"/usr/bin/true\"\nhome=\"/tmp\"\n[providers.claude]\nharness=\"claude-code\"\nconnection={{kind=\"native\"}}\nauth_family=\"anthropic\"\nlimits_source=\"none\"\n[[providers.claude.models]]\nid=\"fixture\"\n[[providers.claude.bindings]]\nlabel=\"work\"\naccount=\"acct\"\n", home.display()))).unwrap();
         store
             .register_account(&AccountRecord {
                 account_id: "acct".parse().unwrap(),

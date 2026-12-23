@@ -12,7 +12,7 @@ use agent_run_config::{
     config::{self, Config, Hook, Runtime},
     policy,
     profiles::Profile,
-    provider_config::{BriefDelivery, MemoryBrief, ProviderConfig},
+    provider_config::{MemoryBrief, ProviderConfig},
     role_plan::{ResolvedRolePlan, role_from_authority},
 };
 use agent_run_domain::{
@@ -230,8 +230,8 @@ fn configured_pull_hook(
 ///
 /// A Codex research home has no other route into its session, but on macOS
 /// Bridge can queue messages into any registered Codex thread. The hook, which
-/// registers the session, is therefore left out there: a shadow generation is
-/// not rendered, and Bridge delivery is refused because nobody would deliver.
+/// registers the session, cannot be used there, so such a launch is refused while
+/// a generation is configured.
 pub fn pull_hook(
     config: &ProviderConfig,
     harness: HarnessId,
@@ -240,17 +240,17 @@ pub fn pull_hook(
     let hook = configured_pull_hook(config, harness)?.map(|(_, hook)| hook);
     let queueable = harness == HarnessId::Codex && !cfg!(target_os = "linux");
     if queueable && role.research_tools_only() {
-        return without_pull_hook(hook, config.memory_brief.delivery);
+        return without_pull_hook(hook);
     }
     Ok(hook)
 }
 
-/// Leaves a configured `hook` out of a launch that must not register with
-/// Bridge; refused when Bridge is the one to deliver the brief.
-fn without_pull_hook(hook: Option<Hook>, delivery: BriefDelivery) -> Result<Option<Hook>> {
-    if hook.is_some() && delivery == BriefDelivery::Bridge {
+/// A launch that must not register with Bridge cannot carry the hook, so it is
+/// refused while a Pull generation asks Bridge to deliver the brief.
+fn without_pull_hook(hook: Option<Hook>) -> Result<Option<Hook>> {
+    if hook.is_some() {
         return Err(invalid(
-            "[memory_brief] delivery = \"bridge\" cannot serve Codex research roles on this platform: registering the session would let Bridge queue messages into it",
+            "[memory_brief] pull_generation cannot serve Codex research roles on this platform: registering the session would let Bridge queue messages into it",
         ));
     }
     Ok(None)
@@ -1311,26 +1311,16 @@ fn claude_args(
 mod tests {
     use super::*;
 
-    /// Where a launch must not register with Bridge, a shadow generation is
-    /// left out and Bridge delivery is refused instead of dropping the brief.
+    /// Where a launch must not register with Bridge, a configured hook is
+    /// refused instead of dropping the brief silently.
     #[test]
     fn a_launch_without_the_pull_hook_never_loses_its_brief_silently() {
-        let hook = || {
-            Some(Hook {
-                event: "SessionStart".into(),
-                command: vec!["/opt/bridge-hook".into()],
-                matcher: None,
-            })
+        let hook = Hook {
+            event: "SessionStart".into(),
+            command: vec!["/opt/bridge-hook".into()],
+            matcher: None,
         };
-        for (hook, delivery, accepted) in [
-            (None, BriefDelivery::Run, true),
-            (hook(), BriefDelivery::Run, true),
-            (None, BriefDelivery::Bridge, true),
-            (hook(), BriefDelivery::Bridge, false),
-        ] {
-            let result = without_pull_hook(hook, delivery);
-            assert_eq!(result.is_ok(), accepted);
-            assert!(result.is_err() || result.unwrap().is_none());
-        }
+        assert!(without_pull_hook(None).unwrap().is_none());
+        assert!(without_pull_hook(Some(hook)).is_err());
     }
 }

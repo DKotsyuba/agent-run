@@ -731,6 +731,13 @@ fn interrupted_plugin_installs_roll_forward_through_recovery() {
         .expect("plan")
         .expect("layout");
         let fault = |observed: StorageFault| -> agent_run_domain::Result<()> {
+            if observed == StorageFault::AfterLink {
+                assert_eq!(
+                    fs::probe::unflushed(&sealed.home),
+                    Vec::<PathBuf>::new(),
+                    "the moved parent and its link are durable before the commit"
+                );
+            }
             if observed == point {
                 Err(agent_run_domain::Error::Validation(
                     "simulated crash".into(),
@@ -739,6 +746,7 @@ fn interrupted_plugin_installs_roll_forward_through_recovery() {
                 Ok(())
             }
         };
+        fs::probe::reset();
         runtime_storage::install_with_fault(&mut store, &app.home, &layout, None, Some(&fault))
             .expect_err("simulated crash aborts the install");
         runtime_storage::recover(&mut store, &app.home, &sealed.home)

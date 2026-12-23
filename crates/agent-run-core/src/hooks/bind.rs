@@ -41,7 +41,7 @@ impl BindResult {
         agent_run_domain::agent_label(&self.name, &self.profile, self.agent_id.as_str())
     }
 
-    /// Returns the exact safe confirmation injected into the post-tool host turn.
+    /// Returns the exact safe confirmation the Bridge pull producer delivers.
     pub fn message(&self) -> String {
         format!(
             "agent-run: agent {} is bound; its completion will be delivered to this chat.",
@@ -475,21 +475,6 @@ pub(crate) async fn run_batch_hook_mode(
         }
     }
     Ok(Some(BatchBindResult { bound, failures }))
-}
-
-/// Builds the host output and carries per-job diagnostics separately across the broker seam.
-pub fn hook_output(messages: &[String], failures: &[String]) -> Value {
-    let mut output = json!({});
-    if !messages.is_empty() {
-        output["hookSpecificOutput"] = json!({
-            "hookEventName":"PostToolUse", "additionalContext":messages.join("\n"),
-        });
-    }
-    if !failures.is_empty() {
-        output["bindingErrors"] = json!(failures);
-        output["boundCount"] = json!(messages.len());
-    }
-    output
 }
 
 /// Parses the positive bounded counter carried only by machine binding receipts.

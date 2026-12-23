@@ -187,7 +187,11 @@ locks), idempotent imports of every mapped tree, per-root
 move-into-backup + exact whole-tree link, shared-bridge verification of the
 unchanged original index, compare-and-swap `commit`, then deletion of only
 backups proven to still hold the replaced assets by manifest digest and
-strict inspection. An existing committed row for the same layout verifies
+strict inspection. On Linux the moves and links are written without a flush
+each; one barrier over every directory they changed runs before `commit`. A
+power loss before it may undo any of them, which leaves a prepared row over a
+state that recovery rolls forward. The deletions are one batch too, made durable
+by the flush that removes the emptied backup directory. An existing committed row for the same layout verifies
 idempotently; an existing prepared row for the same layout is finished by
 roll-forward recovery; any other row is a conflict. Replaced originals are
 staged inside the runtime home at
@@ -197,7 +201,7 @@ retention pin covers the recovery material itself; the token is validated as
 bytes, native-history files, credential links and authority digests are
 never rewritten. `install_with_fault` is the test-only seam that simulates a
 crash at `BeforeRename`, `AfterRename` (the window where the home root name
-does not exist), `AfterLink` (before the registry commit) or `AfterCommit`
+does not exist), `AfterLink` (links durable, before the registry commit) or `AfterCommit`
 (before cleanup).
 
 `verify(store, app_home, runtime_home, expected)` chooses the verifier from

@@ -233,9 +233,9 @@ fn login_resolves_provider_harness_and_bound_account() {
         assert!(ok, "{registered}");
     }
     let quoted = |name: &str| toml::Value::String(home.join(name).display().to_string());
-    fs::write(
-        home.join("config.toml"),
-        format!(
+    crate::bridged_config::write_bridged(
+        &home,
+        &format!(
             "schema_version=2\n[harnesses.codex]\nbinary={}\nhome={}\n[harnesses.claude-code]\nbinary={}\nhome={}\n\
              [providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n\
              [[providers.codex.models]]\nid='gpt-6-luna'\n\
@@ -249,8 +249,7 @@ fn login_resolves_provider_harness_and_bound_account() {
             quoted("fake-claude"),
             quoted("claude"),
         ),
-    )
-    .unwrap();
+    );
 
     let (ok, named) = run(&home, &["auth", "personal2", "codex"]);
     assert!(ok, "{named}");
@@ -290,7 +289,12 @@ fn login_resolves_provider_harness_and_bound_account() {
         .filter(|finding| finding["severity"] == "error")
         .map(|finding| finding["code"].as_str().unwrap())
         .collect();
-    assert_eq!(errors, ["canonical_role_required"], "{readiness}");
+    // No Bridge runs in this fixture, which doctor reports as well.
+    assert_eq!(
+        errors,
+        ["worker_input_bridge_unavailable", "canonical_role_required"],
+        "{readiness}"
+    );
     for (name, file) in [
         ("harness:codex", "fake-codex"),
         ("harness:claude-code", "fake-claude"),

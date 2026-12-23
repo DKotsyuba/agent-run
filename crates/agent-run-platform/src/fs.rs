@@ -1,9 +1,12 @@
 //! Descriptor-anchored local storage. No symlinks are followed inside an owned tree.
+mod batch;
 mod cloning;
 pub mod observation;
 mod temp_authority;
 
 use agent_run_domain::{Error, Result, error::invalid};
+#[cfg(feature = "test-fixtures")]
+pub use batch::probe;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString, OsString},
@@ -96,7 +99,10 @@ pub fn tolerate_unsupported_sync(outcome: std::io::Result<()>) -> Result<()> {
 /// std's `File::sync_all`: `fcntl(F_FULLFSYNC)` on Apple hosts (fsync(2)
 /// plus a drain of the whole device write queue), `fsync(2)` elsewhere.
 fn sync_directory(directory: &File) -> Result<()> {
-    tolerate_unsupported_sync(directory.sync_all())
+    tolerate_unsupported_sync(directory.sync_all())?;
+    #[cfg(feature = "test-fixtures")]
+    probe::flushed(directory);
+    Ok(())
 }
 
 /// How far one namespace mutation flushes its parent directory.
@@ -119,7 +125,8 @@ pub enum Flush {
     /// Not flushed: either disposable content a crash may lose or leave
     /// partial, which its owner's recovery must discard or re-prove, or a
     /// batch whose caller pushes the changed directory and crosses a
-    /// [`Dir::sync`] barrier before anything depends on it.
+    /// [`Dir::sync`] barrier, or ends in [`Dir::barrier_tree`] or
+    /// [`Dir::barrier_directories`], before anything depends on it.
     Skipped,
 }
 
@@ -137,14 +144,21 @@ pub fn push(file: &File) -> Result<()> {
     } else {
         Ok(())
     };
-    tolerate_unsupported_sync(outcome)
+    tolerate_unsupported_sync(outcome)?;
+    #[cfg(feature = "test-fixtures")]
+    probe::flushed(file);
+    Ok(())
 }
 
 /// Flushes one open directory descriptor to the requested [`Flush`] level.
 fn flush(file: &File, level: Flush) -> Result<()> {
     match level {
         Flush::Durable => sync_directory(file),
-        Flush::Skipped => Ok(()),
+        Flush::Skipped => {
+            #[cfg(feature = "test-fixtures")]
+            probe::changed(file);
+            Ok(())
+        }
     }
 }
 pub fn relative(path: &Path) -> Result<Vec<CString>> {
@@ -638,7 +652,7 @@ impl Dir {
     /// the resulting /proc/self/fd path even if the original name is replaced.
     #[cfg(target_os = "linux")]
     pub fn pin_socket(&self, name: &Path) -> Result<File> {
-        let (parent, name) = self.parent(name, false)?;
+        let (parent, name) = self.parent(name, None)?;
         // SAFETY: parent/name live for the call; O_PATH never opens the endpoint.
         let fd = unsafe {
             libc::openat(
@@ -745,7 +759,7 @@ impl Dir {
     /// means the entry's identity is unknown and callers must fail closed.
     pub fn entry(&self, path: Option<&Path>) -> Result<Entry> {
         let (parent, name) = match path {
-            Some(path) => self.parent(path, false)?,
+            Some(path) => self.parent(path, None)?,
             None => {
                 // SAFETY: stat is a plain C output buffer; fstat initializes it before use.
                 let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
@@ -799,10 +813,18 @@ impl Dir {
     pub fn discard(&self, path: &Path) -> Result<()> {
         self.unlink(path, 0, Flush::Skipped)
     }
+    /// [`Dir::remove`] flushing the parent directory to `level`.
+    pub fn remove_flushed(&self, path: &Path, level: Flush) -> Result<()> {
+        self.unlink(path, 0, level)
+    }
+    /// [`Dir::remove_directory`] flushing the parent directory to `level`.
+    pub fn remove_directory_flushed(&self, path: &Path, level: Flush) -> Result<()> {
+        self.unlink(path, libc::AT_REMOVEDIR, level)
+    }
     /// Unlinks one final component through its no-follow parent with
     /// `flags`, flushing the parent directory to `level`.
     fn unlink(&self, path: &Path, flags: libc::c_int, level: Flush) -> Result<()> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         // SAFETY: parent is a live directory descriptor and name is NUL-terminated.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -851,7 +873,7 @@ impl Dir {
     }
     /// Classify a final path entry without following it or any parent link.
     pub fn entry_type(&self, path: &Path) -> Result<EntryType> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         // SAFETY: the descriptor/name are live and fstatat does not retain them.
         let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
         // SAFETY: query the final entry itself rather than following a link.
@@ -908,7 +930,7 @@ impl Dir {
         expected: &Entry,
         device: u64,
     ) -> Result<Self> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         let refused = || invalid("worker temp retention directory identity changed");
         let matches = |actual: &Entry| {
             actual.kind == EntryType::Directory
@@ -995,7 +1017,7 @@ impl Dir {
     /// through the no-follow parent descriptor), so a symlink at `path` is
     /// never dereferenced and nothing outside this directory changes.
     pub fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         // SAFETY: parent is a live directory descriptor and name is NUL-terminated.
         if unsafe {
             libc::fchmodat(
@@ -1012,7 +1034,7 @@ impl Dir {
     }
     /// Read a final symbolic-link target without following it or its parents.
     pub fn read_link(&self, path: &Path) -> Result<Option<PathBuf>> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         let mut buffer = vec![0_u8; 4096];
         // SAFETY: the descriptor/name/buffer remain valid for this call.
         let count = unsafe {
@@ -1040,14 +1062,18 @@ impl Dir {
     }
     /// Open a real child directory through no-follow descriptors.
     fn open_directory(&self, path: &Path) -> Result<File> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         Ok(Self::directory_at(parent.as_raw_fd(), &name, libc::O_RDONLY)?.0)
     }
-    fn parent(&self, path: &Path, create: bool) -> Result<(File, CString)> {
+    /// Resolves `path`'s parent directory through no-follow descriptors and
+    /// returns it with the final component. With `create` every missing
+    /// ancestor is created and the directory it was added to is flushed to
+    /// that level; without it a missing ancestor is an error.
+    fn parent(&self, path: &Path, create: Option<Flush>) -> Result<(File, CString)> {
         let parts = relative(path)?;
         let mut fd = self.0.try_clone()?;
         for name in &parts[..parts.len() - 1] {
-            if create {
+            if let Some(level) = create {
                 // SAFETY: directory descriptor and NUL-terminated name remain live.
                 let r = unsafe { libc::mkdirat(fd.as_raw_fd(), name.as_ptr(), 0o700) };
                 if r < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
@@ -1057,8 +1083,9 @@ impl Dir {
                     // Python synchronizes every directory it creates before it
                     // descends (`_open_managed_parent`, adapters/home.py:163-168),
                     // so a crash cannot lose the directory entry that a
-                    // published file lives in.
-                    sync_directory(&fd)?;
+                    // published file lives in. A batch defers that to its
+                    // own barrier.
+                    flush(&fd, level)?;
                 }
             }
             // SAFETY: openat only observes its valid arguments; returned fd is uniquely owned.
@@ -1095,7 +1122,7 @@ impl Dir {
     /// like [`Dir::directory`], flushing its parent directory to `level`.
     /// Missing ancestors are created and synced like [`Dir::write`].
     pub fn make_directory(&self, path: &Path, level: Flush) -> Result<()> {
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = self.parent(path, Some(Flush::Durable))?;
         // SAFETY: parent and name are live, mkdirat does not retain pointers.
         let n = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
         if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
@@ -1145,7 +1172,7 @@ impl Dir {
     /// Refuses links and never changes an existing entry's permissions.
     /// Returns whether this call's `mkdirat` created the directory.
     pub fn scratch_directory(&self, path: &Path) -> Result<bool> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         // SAFETY: the pinned directory and C name stay live for mkdirat.
         let status = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o770) };
         if status < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
@@ -1197,7 +1224,7 @@ impl Dir {
     }
 
     pub fn open_file(&self, path: &Path) -> Result<File> {
-        let (parent, name) = self.parent(path, false)?;
+        let (parent, name) = self.parent(path, None)?;
         // O_NONBLOCK prevents a substituted FIFO from hanging before the type check.
         // SAFETY: live descriptor and NUL-terminated path.
         let n = unsafe {
@@ -1259,6 +1286,13 @@ impl Dir {
     pub fn write(&self, path: &Path, data: &[u8], mode: u32) -> Result<()> {
         self.write_seamed(path, data, mode, None)
     }
+    /// [`Dir::write`] flushing the file and its changed directories to
+    /// `level`. With [`Flush::Skipped`] the rename is still atomic for live
+    /// readers, but until the caller's [`Dir::barrier_tree`] a power loss may
+    /// leave `path` absent, empty or partial.
+    pub fn write_flushed(&self, path: &Path, data: &[u8], mode: u32, level: Flush) -> Result<()> {
+        self.write_with(path, data, mode, level, None)
+    }
     /// Same durable temp-then-rename write as [`Dir::write`], with an optional
     /// fault hook fired at the three crash points a real publish can be
     /// interrupted at. `fault` is always `None` on every production call
@@ -1277,6 +1311,18 @@ impl Dir {
         mode: u32,
         fault: Option<&dyn Fn(FaultPoint) -> Result<()>>,
     ) -> Result<()> {
+        self.write_with(path, data, mode, Flush::Durable, fault)
+    }
+    /// The one temp-then-rename writer behind [`Dir::write_seamed`] and
+    /// [`Dir::write_flushed`].
+    fn write_with(
+        &self,
+        path: &Path,
+        data: &[u8],
+        mode: u32,
+        level: Flush,
+        fault: Option<&dyn Fn(FaultPoint) -> Result<()>>,
+    ) -> Result<()> {
         let fault_fired = std::cell::Cell::new(false);
         let fire = |point: FaultPoint| -> Result<()> {
             match fault {
@@ -1290,7 +1336,7 @@ impl Dir {
                 None => Ok(()),
             }
         };
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = self.parent(path, Some(level))?;
         let temporary = CString::new(format!(".agent-run-{}.tmp", uuid::Uuid::new_v4().simple()))
             .expect("ASCII UUID");
         // SAFETY: arguments live across call. O_EXCL ensures we own this new inode.
@@ -1312,7 +1358,10 @@ impl Dir {
             // The real name is still untouched here: a crash leaves it absent
             // or at its previous content, never a partial write of `data`.
             fire(FaultPoint::MidWrite)?;
-            file.sync_all()?;
+            match level {
+                Flush::Durable => file.sync_all()?,
+                Flush::Skipped => flush(&file, level)?,
+            }
             fire(FaultPoint::BeforeRename)?;
             // SAFETY: both names are descriptor-relative; rename replaces, never follows, a link.
             if unsafe {
@@ -1329,8 +1378,7 @@ impl Dir {
             // The rename already committed: `path` now holds the full new
             // bytes even if the parent-directory sync below never runs.
             fire(FaultPoint::AfterRename)?;
-            sync_directory(&parent)?;
-            Ok(())
+            flush(&parent, level)
         })();
         if result.is_err() && !fault_fired.get() {
             // SAFETY: removing only the fresh temporary name created by this invocation.
@@ -1338,17 +1386,23 @@ impl Dir {
         }
         result
     }
+    /// Creates one symbolic link at `path` holding exactly `target`, creating
+    /// missing ancestors, and syncs its parent directory. An existing entry
+    /// at `path` is an error and stays untouched.
     pub fn symlink(&self, target: &Path, path: &Path) -> Result<()> {
+        self.symlink_flushed(target, path, Flush::Durable)
+    }
+    /// [`Dir::symlink`] flushing every changed directory to `level`.
+    pub fn symlink_flushed(&self, target: &Path, path: &Path, level: Flush) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let target = CString::new(target.as_os_str().as_bytes())
             .map_err(|_| invalid("invalid auth target"))?;
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = self.parent(path, Some(level))?;
         // SAFETY: NUL-terminated paths and a valid directory fd. Never overwrites an existing path.
         if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        sync_directory(&parent)?;
-        Ok(())
+        flush(&parent, level)
     }
     /// Links one verified regular source file under a new name in this directory.
     ///
@@ -1379,7 +1433,7 @@ impl Dir {
         source_path: &Path,
         level: Flush,
     ) -> Result<bool> {
-        let (source_parent, source_name) = source.parent(source_path, false)?;
+        let (source_parent, source_name) = source.parent(source_path, None)?;
         // SAFETY: stat is a plain C output buffer; fstatat initializes it before use.
         let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
         // SAFETY: descriptor/name are live and fstatat retains neither.
@@ -1398,7 +1452,7 @@ impl Dir {
             return Err(invalid("hardlink source must be a regular file"));
         }
         let observed = (status.st_dev as u64, status.st_ino as u64);
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = self.parent(path, Some(Flush::Durable))?;
         // SAFETY: both descriptors and NUL-terminated names are live for this
         // call; flags 0 never dereference a symlink at the source name.
         if unsafe {
@@ -1469,8 +1523,8 @@ impl Dir {
         to: &Path,
         level: Flush,
     ) -> Result<bool> {
-        let (from_parent, from_name) = self.parent(from, false)?;
-        let (to_parent, to_name) = self.parent(to, true)?;
+        let (from_parent, from_name) = self.parent(from, None)?;
+        let (to_parent, to_name) = self.parent(to, Some(Flush::Durable))?;
         match exclusive_rename(&from_parent, &from_name, &to_parent, &to_name)? {
             ExclusiveRename::Moved => {}
             ExclusiveRename::DestinationExists => return Ok(false),
@@ -1495,8 +1549,8 @@ impl Dir {
     /// Missing parent directories of `to` are created like [`Dir::write`],
     /// and both affected parent directories are synchronized after the move.
     pub fn rename_entry_replace(&self, from: &Path, to: &Path) -> Result<()> {
-        let (from_parent, from_name) = self.parent(from, false)?;
-        let (to_parent, to_name) = self.parent(to, true)?;
+        let (from_parent, from_name) = self.parent(from, None)?;
+        let (to_parent, to_name) = self.parent(to, Some(Flush::Durable))?;
         // SAFETY: live descriptors and NUL-terminated names; renameat
         // replaces the destination entry and never follows a link at either
         // name.
@@ -1529,7 +1583,7 @@ impl Dir {
     /// atomically renames it into place. A failure to create the name (for
     /// example an existing entry) propagates without touching anything.
     pub fn create_exclusive(&self, path: &Path, mode: u32) -> Result<File> {
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = self.parent(path, Some(Flush::Durable))?;
         // SAFETY: parent descriptor and NUL-terminated name remain live for
         // this call; O_EXCL guarantees the new inode has no other name.
         let raw = unsafe {

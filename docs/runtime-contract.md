@@ -49,7 +49,7 @@ not change the run's completion verdict. Each clone owns its inode, so ordinary
 reference-aware retention can remove either run without invalidating the
 other; there is no shared cache directory to retain or garbage-collect.
 Reconstructible cache replacements use atomic rename without forcing a disk
-flush for each file; sealed snapshots keep their existing durability barriers.
+flush for each file; a sealed snapshot is durable before its digest is recorded.
 APFS clones reduce physical blocks for unchanged files, while per-directory
 logical sizes can still count each clone. The `runtime_cache_reuse` event
 reports examined files and cloned logical bytes, not physical savings.

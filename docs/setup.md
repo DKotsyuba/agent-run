@@ -99,6 +99,12 @@ and omit the optional Quota socket if you do not use Agent Quota. If Quota is
 unavailable, Run treats capacity as unknown and the provider may still refuse
 a launch.
 
+A job also needs Agent Bridge, which alone delivers instructions to a running
+worker: without `[delivery.bridge] observation_token_file` and the settings it
+requires, `start` refuses with `bridge_required`. See
+[Instructions through Bridge](architecture.md#instructions-through-bridge) and
+check the result with `agent-run doctor`.
+
 For the CLI walkthrough, save this role as `profiles/my-review.md` under the
 Run home. See [canonical roles](runtime-contract.md#canonical-roles) for the
 catalog contract.

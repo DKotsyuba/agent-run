@@ -256,6 +256,8 @@ async fn resume_after_a_continuation_failed_before_its_first_turn() {
     let home = common::Home::new();
     let writer = common::writer::Harness::start(&home.path);
     let root = parent(&home, home.request(), "sess-1");
+    // The provider rows below need a current configuration with Bridge.
+    let current = common::provider_config_text(&home.path, false);
     let (failed, _) = child(&home, &root, "continue");
     freeze(&home, &failed, "continue");
     home.store()
@@ -312,6 +314,7 @@ async fn resume_after_a_continuation_failed_before_its_first_turn() {
         bare
     );
     drop(store);
+    std::fs::write(home.path.join("config.toml"), current).unwrap();
     let service = Service::new(home.path.clone()).with_writer(writer.broker());
     let error = service
         .resume(&again, "continue again".into(), None, None, None)

@@ -53,6 +53,6 @@ Local integrations can also use the Unix-socket JSON-RPC API.
 
 - [Installation and service setup](docs/setup.md) and [CLI walkthrough](docs/cli.md)
 - [Socket API and MCP](docs/api.md) and [worker reporting](docs/worker-mcp.md)
-- [Bridge pull hook and quiet binding](docs/api.md#bridge-pull-hook-and-quiet-binding)
+- [Bridge pull hook and binding](docs/api.md#bridge-pull-hook-and-binding)
 - [Architecture and lifecycle](docs/architecture.md)
 - [Documentation map](docs/index.md) and [contributor guide](AGENTS.md)

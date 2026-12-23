@@ -14,7 +14,7 @@ use crate::{
     state::Store,
     verify,
 };
-use agent_run_config::{provider_config::BriefDelivery, role_plan::ResolvedRolePlan};
+use agent_run_config::role_plan::ResolvedRolePlan;
 use agent_run_domain::catalog::{AccountId, HarnessId};
 use agent_run_store::{ops, writer::StoreReader};
 use rusqlite::OptionalExtension;
@@ -2074,9 +2074,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         // behind a frozen path can change.
         let pull_hook =
             adapters::provider::pull_hook(&config, identity.authority.harness, &planned.role)?;
-        if config.memory_brief.delivery == BriefDelivery::Bridge
-            && let Some(hook) = &pull_hook
-        {
+        if let Some(hook) = &pull_hook {
             let id = identity.authority.harness;
             let hook = std::path::PathBuf::from(&hook.command[0]);
             tokio::task::spawn_blocking(move || {
@@ -2332,6 +2330,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             id,
             home,
             &identity.provider_config,
+            identity.authority.harness,
             identity.system_route.is_some(),
         )?;
         let input_route = crate::worker_input::fix_route(
@@ -2518,18 +2517,14 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             store.provider_spawn_failed(id, &attempt_id).await?;
             return Err(error);
         }
-        // The initial memory brief is fetched before the engine exists, so its
-        // bounded child is reaped before the engine's spawn boundary.
+        // OpenCode workers receive no brief.
         let memory_brief = if identity.authority.harness == HarnessId::OpenCode {
             adapters::memory_brief::State::default()
         } else {
             let mut config = (*identity.provider_config.memory_brief).clone();
             // Events name the generation only when this launch carries it.
             config.pull_generation = config.pull_generation.filter(|_| pull_hook.is_some());
-            let workdir = row.request.workdir.clone();
-            tokio::task::spawn_blocking(move || crate::memory_brief::prepare(&config, &workdir))
-                .await
-                .unwrap_or_default()
+            adapters::memory_brief::State::new(Some(&config))
         };
         let mut process =
             match planned.launch_process(kind, &runtime_home, harness, config_owner_uid) {

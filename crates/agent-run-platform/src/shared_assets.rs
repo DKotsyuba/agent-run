@@ -604,8 +604,6 @@ fn import_shared_tree_with_contention(
     };
     let store = Dir::open(&root)?;
     require_owner(store.entry(None)?.uid, "root")?;
-    store.directory(&blobs_scope(scope))?;
-    store.directory(&trees_scope(scope))?;
     let destination = tree_rel(&reference);
     match store.entry_type(&destination) {
         Ok(EntryType::Directory) => {
@@ -620,6 +618,11 @@ fn import_shared_tree_with_contention(
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    // Every publisher flushes both scope directories here, before anything
+    // can be published below them. A tree that already exists therefore
+    // proves they are durable, and reusing it above needs no flush.
+    store.directory(&blobs_scope(scope))?;
+    store.directory(&trees_scope(scope))?;
     let staging = trees_scope(scope).join(format!(
         "{TEMP_PREFIX}{}{TEMP_SUFFIX}",
         uuid::Uuid::new_v4().simple()

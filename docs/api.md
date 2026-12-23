@@ -108,14 +108,16 @@ resumes the same sessions and reports each outcome. An unconfirmed continuation
 is reported as unknown after 60 seconds. Cancelled or previously finished
 agents are not resumed.
 
-Workers launched with `delivery.bridge.worker_input = "bridge"` get the restart
+Workers on the Bridge route, which every new run is, get the restart
 marker through Agent Bridge. If such a worker runs and Bridge does not answer,
 the command refuses to begin. Start Bridge first, or add `--force` to restart
 anyway: those workers are then interrupted after the intervals above without
 having been told, and resume afterwards. A worker whose earlier instructions
 Bridge still has to drop is resumed only once Bridge answers; the restart retries
 within its resume window and otherwise reports the refusal, and a later `resume`
-can continue it.
+can continue it. A worker that can no longer be continued, because its lineage
+was launched with a Run-delivered memory brief or is a schema-1 run, stays
+stopped: let such runs finish before the restart.
 
 The existing Bridge delivery policy handles restart notices. Before stopping
 workers, the broker allows up to 10 seconds for queued warnings to be attempted;
@@ -650,7 +652,10 @@ checked again; other oversized replies keep the existing error. No text is
 silently truncated and no wire limit is increased.
 
 See [continuations](continuations.md) for native-context `resume`, inherited
-authority, idempotency and history availability.
+authority, idempotency and history availability. `start`, `start_batch` and
+`resume` refuse with `bridge_required` when Agent Bridge could not deliver the
+worker's instructions; see
+[Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 `start.required_constraints` is an optional array of unique policy constraint
 names from tool discovery. Omission means no additional requirement. A named
@@ -720,7 +725,7 @@ needs a destination, and keep it identical on retries.
 A Codex host can dispatch the existing binding hook from its nested MCP
 executor after an authorized Agent Run admission. The host can pipe a
 normalized JSON payload to `agent-run hook bind --transport codex_queue` with
-`transport` set to `codex_queue`, the same host-owned chat ID used for direct
+`transport` set to `codex_queue`, the same host-owned chat ID used by its
 hooks as `external_session_id`, and the exact `agent_id` and `sequence` from
 the matched MCP `structuredContent`. For a batch, select admitted jobs by
 their receipt indices. Correlate any bind to the original admission and its
@@ -761,10 +766,11 @@ keep running, and a closed output pipe terminates the process.
 `steer` queues one command and returns its receipt:
 `{command_id, agent_id, kind, state, route}`, plus `result` once the command is
 completed. An instruction Agent Bridge has not taken yet is `pending`; `waiting`
-then says why: `waiting_for_session` or `bridge_unavailable`. `route` is `direct` when the supervisor writes to the harness,
-`direct_no_carrier` when it does so because the launch has no session Bridge can
-address, `bridge` when Agent Bridge delivers, and null until the launch has
-fixed it. The optional `request_id` makes the call safe to repeat: the same id
+then says why: `waiting_for_session` or `bridge_unavailable`. `route` is
+`bridge` when Agent Bridge delivers, which every new run does, and null until the
+launch has fixed it. Executions of earlier releases report `direct` or
+`direct_no_carrier`, which receive no instruction any more. The optional
+`request_id` makes the call safe to repeat: the same id
 and text return the first command's current receipt, also after the worker ended
 or was resumed, and the same id with other text returns `RequestConflict`. This
 is also how a caller reads the outcome. Without `request_id` every call adds an
@@ -786,8 +792,8 @@ taken). On the `bridge` route `reason` also names an instruction that was not
 delivered (`expired`, `finish_accepted`, `cancelled`, `agent_terminal`,
 `refused`) and two unknown outcomes: `write_interrupted`, when the supervisor
 died during the write, and `bridge_outcome_unknown`. `write_interrupted` is also
-shown for a direct instruction whose supervisor died without a result. An
-unknown instruction is never sent again. On the `bridge` route Agent Bridge may
+shown for an instruction of a `direct` execution whose supervisor died without a
+result. An unknown instruction is never sent again. On the `bridge` route Agent Bridge may
 still hand the original over until it confirms that it closed the ended
 execution's delivery scope; until then the execution is not continued, and
 `resume` refuses with `continuation_unavailable`. Interleaved engine notifications are never dropped to make room for
@@ -877,14 +883,16 @@ plus:
 A pending `wait` does not block other requests: run it on its own
 connection and keep issuing calls on another.
 
-### Bridge pull hook and quiet binding
+### Bridge pull hook and binding
 
 `agent-run hook bridge-pull [--transport codex_queue|claude_uds]` is an opt-in
 Bridge Pull v1 producer for root Codex and Claude Code sessions. It is not
 enabled by default, and Run neither probes older brokers nor assumes a host
 supports it. The command reads exactly one request line from stdin and writes
 exactly one reply line to stdout; Bridge alone delivers any returned items, and
-Run only answers. It never falls back to the legacy hook commands or routes.
+Run only answers. It never falls back to another route. Agent Run prints no
+text into a chat itself, so this is the only way its context and binding
+confirmations reach one.
 
 The default transport is `codex_queue`; `claude_uds` is the only other value.
 `--transport opencode` and `--quiet` are refused at argument parsing. A request
@@ -908,21 +916,16 @@ Context answers carry a bounded, opaque, session-bound cookie that Bridge stores
 in its last-delivered state. Run uses it only to resend changed active context
 and avoid repeating unrated reminders; a cookie for another session is ignored.
 
-The producer's cookie takes the place of the direct hook's stored receipt, and
-with it fed back both speak on the same turns with the same text, except that the
-producer also sends the active block again:
+With its cookie fed back, the producer speaks when the active block changes,
+and also sends it again:
 
 - in a new context generation (compaction, a new `SessionStart`, a restarted
   Bridge), where the earlier block may be gone from the model's context;
 - when an agent is active again, unchanged, after a prompt with nothing active
-  (a resumed lineage keeps its id and status). The direct hook stays silent
-  there, because it keeps the last block it showed.
+  (a resumed lineage keeps its id and status).
 
 A `shadow` request carries no cookie, so a shadow producer repeats the block on
-every prompt while anything is active. A comparison with the direct hook then
-shows text "only in shadow" for each unchanged turn; that is not what `deliver`
-does. The first `deliver` prompt after the switch also sends the block once, even
-if the direct hook had already shown it.
+every prompt while anything is active.
 
 A binding answer above the request's `max_bytes` (a large batch with long names
 or many failures) keeps whole lines and ends each item with a count of the lines
@@ -940,40 +943,39 @@ written, 1 when no valid reply could be written (the stderr diagnostic carries
 no payload), 124 when the request deadline is missed, and 2 for CLI usage or
 local precondition errors.
 
-`agent-run hook bind --quiet` is accepted only on `hook bind` and applies to
-both standalone and operator-socket calls; it is refused on `hook context` and
-`hook bridge-pull`. It performs the same bindings as the default hook,
-including independent per-job batch bindings and their successes or failures,
-but prints `{}` on stdout instead of the PostToolUse `hookSpecificOutput`
-context (also for a restart wait). A failure never reaches the host session
-either: the hook still prints `{}`, leaves stderr empty and exits 0, and each
-failed binding is one `hook_bind_failed` warning in the Run log. An operator
-call and an invocation that cannot be parsed have no log; they write that
-record to stderr, still with exit 0. The same happens when the log drops the
-record (`AGENT_RUN_LOG_LEVEL=ERROR`, an unusable or full log file, a busy
-lock), so a failure always leaves one trace. `--quiet` belongs beside a
-deliver-mode `hook bridge-pull`: the session learns about failures from
-it, whose `run.bind_error` item carries every failed binding
-and a restart wait that was not recorded. Without `--quiet`, and on the existing
-`hook context` and `hook bind` commands, payload handling, output, exit behavior
-and OpenCode transport support are unchanged.
+`agent-run hook bind` binds the run to the chat, including independent per-job
+batch bindings, and records a blocked start's restart wait. It always prints
+`{}` and exits 0, in standalone and operator-socket calls alike, and no failure
+reaches the host session: each failed binding is one `hook_bind_failed` warning
+in the Run log. An operator call and an invocation that cannot be parsed have no
+log; they write that record to stderr, still with exit 0. The same happens when
+the log drops the record (`AGENT_RUN_LOG_LEVEL=ERROR`, an unusable or full log
+file, a busy lock), so a failure always leaves one trace. `--quiet` is accepted
+on `hook bind` only, for installed hook configurations, and changes nothing.
+The session learns about failures from a deliver-mode `hook bridge-pull`, whose
+`run.bind_error` item carries every failed binding and a restart wait that was
+not recorded.
 
-#### Switching a chat from the direct hooks to Bridge
+`agent-run hook context` is retired. Whatever its arguments, payload or home, it
+prints `{}`, exits 0 and reads or writes no state, so a hook file written for an
+earlier release cannot block a prompt.
 
-After the switch, `bridge-hook` delivers every text Run adds to a chat, and the
-one Run hook left in the harness binds without text. Keep that quiet hook: it
-binds while Bridge is stopped, and it is the only one that binds an agent started
-by a harness subagent, because the binding producer serves root sessions only.
-Running it beside the producer, in either order or at once, leaves one binding
-and one confirmation.
+#### Hook configuration
 
-Remove `agent-run hook context` and the `agent-run hook bind` without `--quiet`.
-Give the quiet hook and the producers the global options the direct hooks had
-(`--home`, or `--broker-socket` and `--broker-uid`). Below, `/ABS/bin` and
-`/ABS/c.sock` stand for the installed binaries and the Bridge channel socket, and
-`2` for a generation listed in Bridge's `deliver_generations`.
+`bridge-hook` delivers every text Run adds to a chat, and the one Run hook left
+in the harness binds without text. Keep that binding hook: it binds while Bridge
+is stopped, and it is the only one that binds an agent started by a harness
+subagent, because the binding producer serves root sessions only. Running it
+beside the producer, in either order or at once, leaves one binding and one
+confirmation.
 
-A binding write may wait up to 30 seconds for the Run writer, so the quiet hook's
+Remove any `agent-run hook context` entry. Give the binding hook and the
+producers the same global options (`--home`, or `--broker-socket` and
+`--broker-uid`). Below, `/ABS/bin` and `/ABS/c.sock` stand for the installed
+binaries and the Bridge channel socket, and `2` for a generation listed in
+Bridge's `deliver_generations`.
+
+A binding write may wait up to 30 seconds for the Run writer, so the binding hook's
 timeout is above that.
 
 Claude Code, `settings.json`. The `bridge-hook` entries are the ones Bridge
@@ -1001,7 +1003,7 @@ the Run tools:
 ```
 
 Codex, `$CODEX_HOME/hooks.json` (by default `~/.codex/hooks.json`). Codex skips a
-new or changed hook until you trust it with `/hooks`; until the quiet hook is
+new or changed hook until you trust it with `/hooks`; until the binding hook is
 trusted, only Bridge binds:
 
 ```json
@@ -1059,7 +1061,7 @@ it shows.
 
 With Bridge stopped:
 
-- The quiet hook still binds, and records a blocked start's restart wait, through
+- The binding hook still binds, and records a blocked start's restart wait, through
   the Run broker. It prints `{}`.
 - Run adds nothing to the chat: no context, confirmation or binding failure.
   `bridge-hook` itself still exits 0; the harness may show Bridge's own warning.
@@ -1071,10 +1073,10 @@ With Bridge stopped:
   failed is only in the Run log (`hook_bind_failed`). The context returns with
   the first prompt after Bridge is back.
 
-With the Run broker stopped instead, the quiet hook logs the failure and the
+With the Run broker stopped instead, the binding hook logs the failure and the
 producer reports it to the chat as `run.bind_error`.
 
-For exact-payload qualification of `hook context`, set
+For exact-payload qualification of the hooks, set
 `AGENT_RUN_CONTEXT_TEST_BINARY` to the sealed candidate's `bin/agent-run`, then
 run the `context_hook_process` integration test with the project's approved
 temporary directories. These tests launch no model and use disposable homes.

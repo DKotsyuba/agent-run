@@ -32,7 +32,11 @@ uuid.workspace = true
 
 [features]
 # Exposes deterministic test seams (never enabled in production builds).
-test-fixtures = ["agent-run-store/test-fixtures", "agent-run-adapters/test-fixtures"]
+test-fixtures = [
+  "agent-run-store/test-fixtures",
+  "agent-run-adapters/test-fixtures",
+  "agent-run-platform/test-fixtures",
+]
 
 [dev-dependencies]
 # Fenced raw store access for test fixtures; never part of a production build.

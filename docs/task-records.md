@@ -576,10 +576,11 @@ model response, which is one API call, and never a user turn.
 | `opencode` | the assistant message id of the tool part. **[FIXTURE]** If one assistant message spans several model steps (`step-start` and `step-finish` parts), use `<messageID>#<step index>`. |
 | `codex` | null in v1. The turn id is a user turn and item ids are per item. **[FIXTURE]** Look for a per-response id. |
 
-### 8.5 UserPromptSubmit reminder
+### 8.5 Unrated reminder
 
-At most one line is added to the orchestrator session's UserPromptSubmit
-context. The context keeps its changed-only rule.
+At most one line is added to the orchestrator session's context: the Bridge
+pull answer on `UserPromptSubmit`, or the explicit `context` command. Agent Run
+prints nothing into the chat itself. The context keeps its changed-only rule.
 
 ```text
 Unrated: ag-20261203-000000-aaaaaaaaaa (glm-5.4, C), ag-20261203-000001-bbbbbbbbbb (claude-sonnet-5-5, -) — agent-run rate <id> accept|reject
@@ -594,8 +595,9 @@ Unrated: ag-20261203-000000-aaaaaaaaaa (glm-5.4, C), ag-20261203-000001-bbbbbbbb
   - `finished_at` lies in [now − 48 h, now − 10 min];
   - `rate_reminded_at` is null.
 - At most 3 entries are shown, oldest `finished_at` first, with ties broken by
-  `agent_id`. Run sets `rate_reminded_at` on each named execution when it
-  emits the line, so each execution is named at most once.
+  `agent_id`. The `context` command sets `rate_reminded_at` on each execution it
+  names; the Bridge pull writes no mark and remembers the named executions in
+  the cookie Bridge stores.
 - The line is at most 512 bytes. Trailing entries are dropped until it fits,
   but at least one entry is kept. With no candidates there is no line.
 

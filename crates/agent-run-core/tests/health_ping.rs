@@ -1,9 +1,14 @@
 //! Real writer, native stream and process cleanup; no provider or model is invoked.
+//! The executions take the Bridge route, so instructions are handed to Bridge and
+//! never written to the engine; `active_input.rs` covers their delivery.
 use crate::common;
 use agent_run_adapters::{LaunchPlan, io::Process};
 use agent_run_core::{domain::Status, service::Service, stream};
 use agent_run_domain::{health::PingPolicy, storage::WriteAuthority};
-use agent_run_store::ops::HealthTick;
+use agent_run_store::{
+    ops::HealthTick,
+    worker_input::{self, open_inputs},
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -54,17 +59,27 @@ async fn guarded<F: std::future::Future>(future: F) -> std::thread::Result<F::Ou
     .await
 }
 
-/// Control pings do not write native input;
-/// One opted-in health message reaches
-/// the same process/session, a private reply traverses the real worker dispatcher,
-/// its pong cannot rearm inference, and ordinary cancellation/cleanup still work.
+/// Text of the instruction containing `marker` that the loop handed to Bridge.
+fn handed(store: &agent_run_store::Store<'_>, marker: &str) -> Option<String> {
+    open_inputs(&store.conn)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, row)| row.unwrap().input)
+        .map(|input| input.text)
+        .find(|text| text.contains(marker))
+}
+
+/// Control pings and retired rows write no native input. One opted-in health
+/// message is handed to Bridge, a private reply traverses the real worker
+/// dispatcher, its pong cannot rearm inference, and ordinary
+/// cancellation/cleanup still work.
 #[tokio::test]
 async fn stream_service_ping_then_one_correlated_model_turn() {
     run_native_fixture(false, None, false, false).await;
 }
 
-/// The original Codex idle case uses a new correlated turn on its existing
-/// app-server thread; a service ping never starts that native turn.
+/// The same on an idle Codex app-server thread: neither a service ping nor the
+/// health message starts a native turn.
 #[tokio::test]
 async fn codex_service_ping_then_one_correlated_model_turn() {
     run_native_fixture(true, None, false, false).await;
@@ -91,6 +106,9 @@ async fn run_native_fixture(
         .admit(&req, &home.config, &json!({}), None)
         .unwrap();
     let mut store = home.store();
+    store
+        .event(&id, worker_input::ROUTE_EVENT, &json!({"route":"bridge"}))
+        .unwrap();
     store.conn.execute("INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active) VALUES('attempt',?,1,'running','{}',100,1)",[id.as_str()]).unwrap();
     store
         .conn
@@ -125,13 +143,6 @@ async fn run_native_fixture(
     let ping_id = agent_run_core::fs::sha256(b"attempt:0");
     let script = format!(
         r#"read initial
-printf '%s\n' '{TURN}'
-read wake
-printf '%s\n' "$wake" > wake.pending
-mv wake.pending wake.json
-printf '%s\n' '{{"type":"assistant","session_id":"s","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"health-call","name":"mcp__agent_run_worker__health_reply","input":{{"ping_id":"{ping_id}","state":"working"}}}}]}}}}'
-while test ! -f health-receipt; do sleep 0.01; done
-printf '%s\n' '{{"type":"user","session_id":"s","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"health-call","content":"accepted"}}]}}}}'
 printf '%s\n' '{TURN}'
 read unexpected
 printf '%s\n' "$unexpected" > unexpected.json
@@ -200,21 +211,9 @@ printf '%s\n' "$unexpected" > unexpected.json
                 std::fs::write(home.path.join("release-completion"), "release").unwrap();
             }
             if background {
-                observed(|| home.path.join("wake.json").exists()).await;
-                let wake = std::fs::read_to_string(home.path.join("wake.json")).unwrap();
-                assert!(
-                    wake.contains("agent-run/native-job-completed"),
-                    "unexpected synthetic wake: {wake}"
-                );
-                assert!(wake.contains("BACKGROUND_PASS"));
-                std::fs::write(home.path.join("health-receipt"), "release").unwrap();
-                observed(|| {
-                    store
-                        .worker_lifecycle_view(&id)
-                        .unwrap()
-                        .is_some_and(|v| v["phase"] == "idle" && v["turn_count"] == 2)
-                })
-                .await;
+                observed(|| handed(&store, "agent-run/native-job-completed").is_some()).await;
+                let wake = handed(&store, "agent-run/native-job-completed").unwrap();
+                assert!(wake.contains("BACKGROUND_PASS"), "{wake}");
             } else {
                 observed(|| {
                     store
@@ -235,7 +234,7 @@ printf '%s\n' "$unexpected" > unexpected.json
                     .unwrap()
                 );
                 observed(||store.conn.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE agent_id=? AND kind='ping' AND state='completed')",[id.as_str()],|r|r.get::<_,bool>(0)).unwrap()).await;
-                assert!(!home.path.join("wake.json").exists());
+                assert_eq!(handed(&store, "agent-run/native-job-completed"), None);
             }
             assert_eq!(
                 store
@@ -292,8 +291,8 @@ printf '%s\n' "$unexpected" > unexpected.json
                 json!({"accepted":false,"reason":reason})
             );
             assert!(
-                !home.path.join("wake.json").exists(),
-                "retired steer wrote native input"
+                open_inputs(&store.conn).unwrap().is_empty(),
+                "retired steer was handed to Bridge"
             );
         }
         // Fixture clock only: represent a five-minute-old idle boundary after
@@ -317,8 +316,8 @@ printf '%s\n' "$unexpected" > unexpected.json
         assert_eq!(receipt["native_alive"], true);
         assert_eq!(receipt["phase"], "idle");
         assert!(
-            !home.path.join("wake.json").exists(),
-            "service ping must not write model stdin"
+            open_inputs(&store.conn).unwrap().is_empty(),
+            "service ping is not an instruction"
         );
         assert!(
             lane.local(
@@ -328,29 +327,16 @@ printf '%s\n' "$unexpected" > unexpected.json
             .await
             .unwrap()
         );
-        observed(|| home.path.join("wake.json").exists()).await;
-        let wake = std::fs::read_to_string(home.path.join("wake.json")).unwrap();
-        assert!(wake.contains(&ping_id));
+        observed(|| handed(&store, &ping_id).is_some()).await;
         let response=agent_run_core::dispatch::call(&service,agent_run_domain::worker::TOOL_METHOD,json!({"run_id":id,"attempt_id":"attempt","token":TOKEN,"tool":"health_reply","input":{"ping_id":ping_id,"state":"working"}})).await.unwrap();
         assert_eq!(response["accepted"], true);
-        std::fs::write(home.path.join("health-receipt"), "accepted").unwrap();
-        observed(|| {
-            store
-                .worker_lifecycle_view(&id)
-                .unwrap()
-                .is_some_and(|v| v["phase"] == "idle" && v["turn_count"] == 2)
-        })
-        .await;
-        let _ = lane
-            .local(
+        assert!(
+            lane.local(
                 health_op(&store, &id, agent_run_core::domain::now() + 121.0),
-                Duration::from_secs(5),
+                Duration::from_secs(5)
             )
             .await
-            .unwrap();
-        assert_eq!(
-            store.health_view(&id).unwrap().unwrap()["reason"],
-            "idle_without_wait_source_after_ping"
+            .unwrap()
         );
         assert_eq!(store.conn.query_row("SELECT COUNT(*) FROM commands WHERE agent_id=? AND json_extract(payload_json,'$.health_ping') IS NOT NULL",[id.as_str()],|r|r.get::<_,i64>(0)).unwrap(),1);
         service.cancel(&id).await.unwrap();
@@ -399,7 +385,7 @@ printf '%s\n' "$unexpected" > unexpected.json
             std::fs::read_to_string(home.path.join("turns.txt"))
                 .unwrap()
                 .trim(),
-            if background == Some(false) { "1" } else { "2" }
+            "1"
         );
     }
     // The reply callback has worker authority, not a broker/operator capability.
@@ -407,8 +393,8 @@ printf '%s\n' "$unexpected" > unexpected.json
 }
 
 /// A shell-hosted app-server echoes the real frozen grant and private catalog.
-/// Environment data is printed as data, never evaluated as shell source. Two
-/// turn/start calls are observable; health replies are driven by the real writer.
+/// Environment data is printed as data, never evaluated as shell source. Its
+/// turn/start calls are counted in `turns.txt`.
 /// `background` optionally emits one started/duplicated terminal command before
 /// idle. Both command forms have a PTY id; only the asynchronous result
 /// returns a pending session_id in its complete model-facing native history.
@@ -417,8 +403,7 @@ printf '%s\n' "$unexpected" > unexpected.json
 /// waits for the driver's release file after the first real idle boundary.
 /// `fulfilled` adds a matched foreground command and groups both returns in
 /// standard Promise result wrappers. Returns shell source and environment data;
-/// the shell never evaluates env data. Wake receipts are renamed into place only
-/// after their complete write, so an existence observer never reads an empty file.
+/// the shell never evaluates env data.
 fn codex_fixture(
     grant: &agent_run_core::codex::Grant,
     background: Option<bool>,
@@ -487,7 +472,6 @@ mkdir -p "$(dirname "$HISTORY")"
 printf '%s\n' '{"type":"session_meta","payload":{"id":"thread"}}' > "$HISTORY"
 fi
 printf '%s\n' "$turns" > turns.txt
-if test "$turns" -gt 1; then printf '%s\n' "$line" > wake.pending; mv wake.pending wake.json; fi
 printf '{"id":%s,"result":{"turn":{"id":"turn-%s"}}}\n' "$id" "$turns"
 if test "$turns" -eq 1 && test -n "$JOB_STARTED"; then
 printf '%s\n' "$JOB_STARTED"
@@ -497,7 +481,6 @@ if test -n "$FG_COMPLETED"; then printf '%s\n' "$FG_COMPLETED" "$FG_COMPLETED"; 
 printf '%s\n' "$RETURNED" >> "$HISTORY"
 printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}' >> "$HISTORY"
 fi
-if test "$turns" -gt 1; then while test ! -f health-receipt; do sleep 0.01; done; fi
 printf '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn-%s","status":"completed","items":[]}}}\n' "$turns"
 if test "$turns" -eq 1 && test -n "$JOB_STARTED" && test "$COMPLETE_LATE" = yes; then
 while test ! -f release-completion; do sleep 0.01; done
@@ -512,8 +495,8 @@ done"#;
 
 /// An asynchronous command can finish before its originating inference turn
 /// yields. Its actual pending return proves the model needs a completion wake;
-/// a duplicate item still journals/enqueues once, while synchronous calls do not
-/// create a redundant turn. All paths retain exact process cleanup.
+/// a duplicate item still journals/enqueues once, while synchronous calls queue
+/// none. All paths retain exact process cleanup.
 #[tokio::test]
 async fn codex_background_completion_before_idle_wakes_once() {
     run_native_fixture(true, Some(true), false, false).await;

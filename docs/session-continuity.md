@@ -9,7 +9,10 @@ Historical schema-1 rows do not silently resume through a schema-2 provider.
 
 ## Historical schema-1 continuation conditions
 
-These are the durable, checkable conditions of the legacy resume path
+A schema-1 run is no longer continued: it has no Agent Bridge route, so `resume`
+on a schema-1 home refuses with `bridge_required` after checking the conditions
+below. A replay of an already admitted continuation still returns it. These were
+the durable, checkable conditions of the legacy resume path
 (`agent-run-core` `service::resume` and `stream::plan`):
 
 1. **Terminal parent with a recorded native session.** Resume requires a

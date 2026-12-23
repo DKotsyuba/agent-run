@@ -942,8 +942,8 @@ fn managed_codex_through_a_real_bridge() {
     supervised_through_a_real_bridge(Launch::Managed, Host::Codex);
 }
 
-/// A Bridge without supervised sessions refuses the offer, so the launch keeps the
-/// direct route. `AGENT_RUN_JOINT_OLD_BRIDGE` names the directory of its binaries.
+/// A Bridge without supervised sessions refuses the offer, so such a launch is
+/// refused. `AGENT_RUN_JOINT_OLD_BRIDGE` names the directory of its binaries.
 #[test]
 #[ignore = "needs the binaries of an earlier Agent Bridge in AGENT_RUN_JOINT_OLD_BRIDGE"]
 fn an_earlier_bridge_offers_no_session() {

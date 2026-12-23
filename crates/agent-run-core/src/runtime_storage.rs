@@ -30,7 +30,7 @@ use agent_run_platform::{
     snapshot_tree::{self, RUNTIME_SNAPSHOT_INDEX, SNAPSHOT_MANIFEST},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -50,8 +50,9 @@ pub enum StorageFault {
     /// After that move and before the whole-tree link is created — the window
     /// where the home root name does not exist yet.
     AfterRename,
-    /// After every root is linked and the original index verified through the
-    /// bridge, before the registry row is committed.
+    /// After every root is linked, the original index verified through the
+    /// bridge and the moves and links made durable, before the registry row is
+    /// committed.
     AfterLink,
     /// After the registry commit, before the proven backups are removed.
     AfterCommit,
@@ -706,6 +707,12 @@ pub async fn install_with_fault_on<B: LayoutBackend>(
 /// forward, bridge verification, commit, and proven backup cleanup. The
 /// registry row is the only authority — every path and reference is derived
 /// from its validated layout and operation token.
+///
+/// The renames and links in the home are one batch: each import is durable
+/// before its root moves, and one barrier makes every move and link durable
+/// before the commit. A power loss before that barrier may undo any of them,
+/// which leaves the same states as a crash between two roots; the prepared
+/// row rolls those forward and `verify` refuses them meanwhile.
 async fn switch_home<B: LayoutBackend>(
     store: &mut B,
     app_home: &Path,
@@ -725,8 +732,15 @@ async fn switch_home<B: LayoutBackend>(
     fs::private_dir(&root)?;
     let home_path = Path::new(&layout.runtime_home).to_path_buf();
     let home = fs::Dir::open(&home_path)?;
+    let level = home.batch_flush();
     let base = backup_base(&record.operation_token)?;
-    home.directory(Path::new(&base))?;
+    home.make_directory(Path::new(&base), level)?;
+    let set_aside = |root: &str| -> Result<()> {
+        let backup = Path::new(&base).join(root);
+        home.make_parents(&backup, level)?;
+        home.rename_entry_no_replace_flushed(Path::new(root), &backup, level)
+            .map(drop)
+    };
     for (root_key, reference) in &refs {
         let target = shared_assets::shared_tree_root(&root, reference)?;
         if let Some((parent, version)) = plugin_views::plugin_mount(root_key) {
@@ -751,12 +765,9 @@ async fn switch_home<B: LayoutBackend>(
                     )?;
                     plugin_views::materialize(&root, reference, &version)?;
                     fire(StorageFault::BeforeRename)?;
-                    home.rename_entry_no_replace(
-                        Path::new(&parent),
-                        &Path::new(&base).join(&parent),
-                    )?;
+                    set_aside(&parent)?;
                     fire(StorageFault::AfterRename)?;
-                    home.symlink(&view, Path::new(&parent))?;
+                    home.symlink_flushed(&view, Path::new(&parent), level)?;
                 }
                 Ok(fs::EntryType::Symlink) => {
                     if home.read_link(Path::new(&parent))? != Some(view) {
@@ -786,7 +797,7 @@ async fn switch_home<B: LayoutBackend>(
                         &backup.join(&version),
                     )?;
                     plugin_views::materialize(&root, reference, &version)?;
-                    home.symlink(&view, Path::new(&parent))?;
+                    home.symlink_flushed(&view, Path::new(&parent), level)?;
                 }
                 Err(error) => return Err(error),
                 Ok(kind) => {
@@ -806,12 +817,9 @@ async fn switch_home<B: LayoutBackend>(
                     Path::new(root_key),
                 )?;
                 fire(StorageFault::BeforeRename)?;
-                home.rename_entry_no_replace(
-                    Path::new(root_key),
-                    &Path::new(&base).join(root_key),
-                )?;
+                set_aside(root_key)?;
                 fire(StorageFault::AfterRename)?;
-                home.symlink(&target, Path::new(root_key))?;
+                home.symlink_flushed(&target, Path::new(root_key), level)?;
             }
             Ok(fs::EntryType::Symlink) => {
                 if home.read_link(Path::new(root_key))? != Some(target) {
@@ -833,7 +841,7 @@ async fn switch_home<B: LayoutBackend>(
                     }
                 }
                 shared_assets::import_shared_tree(&root, &reference.scope, &home_path, &backup)?;
-                home.symlink(&target, Path::new(root_key))?;
+                home.symlink_flushed(&target, Path::new(root_key), level)?;
             }
             Err(error) => return Err(error),
             Ok(kind) => {
@@ -853,6 +861,7 @@ async fn switch_home<B: LayoutBackend>(
     if !inspection.verified {
         return Err(invalid("converted runtime home failed shared verification"));
     }
+    home.barrier_directories(&switched_directories(&home, &refs, &base)?, level)?;
     fire(StorageFault::AfterLink)?;
     store
         .commit(
@@ -863,6 +872,43 @@ async fn switch_home<B: LayoutBackend>(
         .await?;
     fire(StorageFault::AfterCommit)?;
     discard_backups(&home_path, &refs, &record.operation_token)
+}
+
+/// Returns every directory below the home whose entries a switch of `refs`
+/// changes: the one holding each link, and each one on the way to its backup.
+///
+/// It names them for roots an interrupted switch already moved too, so the
+/// recovery that commits them also makes them durable. A backup directory
+/// that no longer exists has nothing to flush and is left out.
+fn switched_directories(
+    home: &fs::Dir,
+    refs: &BTreeMap<String, SharedTreeRef>,
+    base: &str,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut changed = BTreeSet::new();
+    for root_key in refs.keys() {
+        let moved = plugin_views::plugin_mount(root_key)
+            .map_or_else(|| root_key.clone(), |(parent, _)| parent);
+        changed.extend(Path::new(&moved).parent().map(Path::to_path_buf));
+        changed.extend(
+            Path::new(base)
+                .join(&moved)
+                .ancestors()
+                .skip(1)
+                .map(Path::to_path_buf),
+        );
+    }
+    // The barrier flushes the home itself.
+    changed.remove(Path::new(""));
+    let mut directories = BTreeSet::new();
+    for path in changed {
+        match home.entry_type(&path) {
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => drop(directories.insert(path)),
+        }
+    }
+    Ok(directories)
 }
 
 /// Verifies one runtime home against its original index digest, choosing the
@@ -991,6 +1037,11 @@ pub fn recover_eviction(
 /// inspects the managed tree at that inner path while removal deletes the
 /// staged parent itself. Every other root stages and proves the same
 /// single directory, exactly as before.
+///
+/// Everything removed is durably gone when the call returns, on success and on
+/// failure. Entries below the backup are removed as one batch: the flush that
+/// removes the emptied backup directory itself detaches them all, and a backup
+/// that has to stay gets a barrier instead.
 fn discard_backups(
     home_path: &Path,
     refs: &BTreeMap<String, SharedTreeRef>,
@@ -1005,15 +1056,36 @@ fn discard_backups(
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => {}
     }
+    let level = home.batch_flush();
+    let discarded = discard_proven_roots(&home, home_path, refs, &base, level);
+    if discarded.is_ok() && home.list(Some(Path::new(&base)))?.is_empty() {
+        return home.remove_directory(Path::new(&base));
+    }
+    let flushed = home
+        .subdir(Path::new(&base))
+        .and_then(|backup| backup.barrier_removals(level));
+    // Why a backup could not be proven matters more than a failed flush.
+    discarded.and(flushed)
+}
+
+/// Removes every proven root backup below `base` at flush `level`, stopping at
+/// the first that cannot be proven; the caller makes the removals durable.
+fn discard_proven_roots(
+    home: &fs::Dir,
+    home_path: &Path,
+    refs: &BTreeMap<String, SharedTreeRef>,
+    base: &str,
+    level: fs::Flush,
+) -> Result<()> {
     for (root_key, reference) in refs {
         let (staged, tree) = match plugin_views::plugin_mount(root_key) {
             Some((parent, version)) => {
-                let staged = Path::new(&base).join(&parent);
+                let staged = Path::new(base).join(&parent);
                 let tree = staged.join(&version);
                 (staged, tree)
             }
             None => {
-                let staged = Path::new(&base).join(root_key);
+                let staged = Path::new(base).join(root_key);
                 let tree = staged.clone();
                 (staged, tree)
             }
@@ -1040,26 +1112,28 @@ fn discard_backups(
                 "backup for {root_key} cannot be proven to hold the replaced assets; left in place"
             )));
         }
-        remove_owned_tree(&home.subdir(&staged)?)?;
-        home.remove_directory(&staged)?;
-        prune_empty_backup_parents(&home, &staged, Path::new(&base))?;
-    }
-    if home.list(Some(Path::new(&base)))?.is_empty() {
-        home.remove_directory(Path::new(&base))?;
+        remove_owned_tree(&home.subdir(&staged)?, level)?;
+        home.remove_directory_flushed(&staged, level)?;
+        prune_empty_backup_parents(home, &staged, Path::new(base), level)?;
     }
     Ok(())
 }
 
 /// Removes now-empty backup intermediates between one removed root backup and
-/// the backup base itself.
-fn prune_empty_backup_parents(home: &fs::Dir, removed: &Path, base: &Path) -> Result<()> {
+/// the backup base itself, flushing each removal to `level`.
+fn prune_empty_backup_parents(
+    home: &fs::Dir,
+    removed: &Path,
+    base: &Path,
+    level: fs::Flush,
+) -> Result<()> {
     let mut parent = removed.parent().map(Path::to_path_buf);
     while let Some(current) = parent {
         if current == Path::new("") || current == base {
             break;
         }
         if home.list(Some(&current))?.is_empty() {
-            home.remove_directory(&current)?;
+            home.remove_directory_flushed(&current, level)?;
         } else {
             break;
         }
@@ -1070,17 +1144,18 @@ fn prune_empty_backup_parents(home: &fs::Dir, removed: &Path, base: &Path) -> Re
 
 /// Empties one owned directory through no-follow descriptors only, restoring
 /// owner write permission on each visited directory through its live
-/// descriptor. The directory itself is left in place for the caller.
-fn remove_owned_tree(directory: &fs::Dir) -> Result<()> {
+/// descriptor and flushing each removal to `level`. The directory itself is
+/// left in place for the caller.
+fn remove_owned_tree(directory: &fs::Dir, level: fs::Flush) -> Result<()> {
     directory.permit_owner_write()?;
     for name in directory.list(None)? {
         let relative = PathBuf::from(&name);
         match directory.entry_type(&relative)? {
             fs::EntryType::Directory => {
-                remove_owned_tree(&directory.subdir(&relative)?)?;
-                directory.remove_directory(&relative)?;
+                remove_owned_tree(&directory.subdir(&relative)?, level)?;
+                directory.remove_directory_flushed(&relative, level)?;
             }
-            fs::EntryType::File => directory.remove(&relative)?,
+            fs::EntryType::File => directory.remove_flushed(&relative, level)?,
             kind => {
                 return Err(invalid(format!(
                     "backup holds an unexpected entry: {kind:?}"

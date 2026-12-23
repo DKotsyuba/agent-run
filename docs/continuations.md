@@ -86,6 +86,13 @@ still find its committed child through the durable legacy pool binding.
   Claude and GLM runs created with the former `--no-session-persistence`
   setting may have no recoverable native history. A schema-1 run cannot be
   resumed under schema 2; its history stays readable.
+- A continuation is a new execution and receives its instructions through Agent
+  Bridge, whatever route its parent used; it is refused with `bridge_required`
+  when Bridge could not deliver them. Two kinds of lineage cannot be continued
+  at all: one launched with a Run-delivered memory brief, and a schema-1 run on
+  a schema-1 home. Their answer, transcript and workdir stay readable; start a
+  new run that references the previous agent id. See
+  [Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 Native compaction still applies: continuity preserves the history the runtime
 retains, not an unlimited verbatim memory. Old runs without a sufficient

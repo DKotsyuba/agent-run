@@ -324,6 +324,7 @@ fn write_config(home: &Path, socket: Option<&Path>, cap: usize) {
         toml::Value::String(home.join("codex").to_string_lossy().into_owned()),
         toml::Value::String(home.join("claude").to_string_lossy().into_owned())
     );
+    let text = common::bridged_config::bridged(&text);
     std::fs::write(home.join("config.toml"), text).unwrap();
 }
 

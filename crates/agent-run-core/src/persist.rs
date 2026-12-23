@@ -1382,15 +1382,8 @@ impl Persist {
     /// The claim is one operation; its payload is read from the read-only
     /// handle, so a replayed claim never resends anything.
     pub async fn claim_command(&mut self, id: &AgentId) -> Result<Option<(i64, String, Value)>> {
-        self.claim_command_for_turn(id, true).await
-    }
-
-    /// [`Self::claim_command`] holding native-completion wakes back until idle.
-    pub async fn claim_command_for_turn(
-        &mut self,
-        id: &AgentId,
-        allow_native_wake: bool,
-    ) -> Result<Option<(i64, String, Value)>> {
+        // Bridge does the waiting for an idle worker, so no wake is held back.
+        let allow_native_wake = true;
         self.own(id)?;
         if !self.recoveries.is_empty() {
             self.drain_recoveries().await?;

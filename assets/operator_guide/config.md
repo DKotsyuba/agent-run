@@ -16,18 +16,12 @@ service and transport operation timeouts remain separate.
 identical consecutive provider server errors reported by Claude Code instead
 of waiting out its retry loop; 0 disables, at most 100.
 
-`[memory_brief]` (`enabled = true`, `budget_bytes = 1800`,
-`binary = "/usr/local/bin/agent-memory"`, `timeout_ms = 2000`) appends the
-`agent-memory brief` output to a worker's initial input at start and resume,
-and to its next steering or wake turn after a native compaction. A failed,
-slow or empty brief is skipped and never fails the run; each decision is a
-content-free `memory_brief_v1` event. Legacy path; for Bridge delivery see
-`docs/memory-brief.md`.
-
-`[delivery.bridge] worker_input = "bridge"` hands `steer` to Agent Bridge
-(default `"direct"`). See `docs/architecture.md`; remove the key before a
-rollback. Change Bridge socket/token-file paths only when no instruction is
-held, else they wait until the paths return.
+A new run needs `[delivery.bridge]` with `observation_token_file`, both
+`BRIDGE_NATIVE_OWNER_*` settings and a `bridge-hook` (OpenCode: Bridge plugin);
+else it refuses `bridge_required`. Delete `worker_input = "direct"` and
+`[memory_brief] delivery = "run"`: they no longer load. Workers get the memory
+brief only with `[memory_brief] pull_generation`. Change Bridge paths only when
+no instruction is held. See `docs/architecture.md`.
 
 ```toml
 schema_version = 2

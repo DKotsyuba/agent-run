@@ -154,8 +154,13 @@ fn prepare_state() {
     fs::create_dir(state.join("agents")).unwrap();
     fs::create_dir(state.join("profiles")).unwrap();
     fs::write(state.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview safely.\n").unwrap();
-    fs::write(state.join("config.toml"), format!(
-        "schema_version=2\n[harnesses.codex]\nbinary='{engine}'\nhome='{0}/codex'\n[harnesses.claude-code]\nbinary='{engine}'\nhome='{0}/claude'\n[providers.{provider}]\nharness='{harness}'\nconnection={connection}\nauth_family='{family}'\nlimits_source='none'\n{ordering}[[providers.{provider}.models]]\nid='{model}'\n{model_params}[[providers.{provider}.bindings]]\nlabel='fixture'\naccount='fixture-account'\n", private.display())).unwrap();
+    crate::bridged_config::write_bridged(
+        &state,
+        &format!(
+            "schema_version=2\n[harnesses.codex]\nbinary='{engine}'\nhome='{0}/codex'\n[harnesses.claude-code]\nbinary='{engine}'\nhome='{0}/claude'\n[providers.{provider}]\nharness='{harness}'\nconnection={connection}\nauth_family='{family}'\nlimits_source='none'\n{ordering}[[providers.{provider}.models]]\nid='{model}'\n{model_params}[[providers.{provider}.bindings]]\nlabel='fixture'\naccount='fixture-account'\n",
+            private.display()
+        ),
+    );
     agent_run_store::fixture::open(&state)
         .unwrap()
         .register_account(&AccountRecord {

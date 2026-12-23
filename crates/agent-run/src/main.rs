@@ -2,15 +2,13 @@ use clap::{Parser, error::ErrorKind};
 
 /// Parses the CLI, preserving global errors while doctor uses 0/2/3 for
 /// passed checks, failed checks and invocation/report failures respectively.
-/// Optional local context hook failures log safe diagnostics and emit an empty
-/// JSON response with exit 0; so does `hook bind --quiet`, in operator mode
-/// too. Other operator calls and ordinary commands remain strict.
+/// The retired `hook context` always emits an empty JSON response with exit 0,
+/// and `hook bind` does so after logging a failure, both in operator mode too.
+/// Other commands remain strict.
 #[tokio::main]
 async fn main() {
     let arguments: Vec<_> = std::env::args_os().collect();
     let doctor = agent_run::cli::doctor_invocation(&arguments);
-    // Operator options must be strict even when parsing fails before a Cli
-    // exists; the local advisory hook must not mask an unsupported remote hook.
     let operator_option = arguments.iter().skip(1).any(|argument| {
         argument.to_str().is_some_and(|value| {
             matches!(value, "--broker-socket" | "--broker-uid")
@@ -18,8 +16,8 @@ async fn main() {
                 || value.starts_with("--broker-uid=")
         })
     });
-    let advisory_context = !operator_option && agent_run::cli::context_hook_invocation(&arguments);
-    let quiet_bind = agent_run::cli::quiet_bind_invocation(&arguments);
+    let retired_context = agent_run::cli::context_hook_invocation(&arguments);
+    let bind_hook = agent_run::cli::bind_hook_invocation(&arguments);
     let cli = match agent_run::cli::Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error)
@@ -31,15 +29,11 @@ async fn main() {
             let _ = error.print();
             std::process::exit(0);
         }
-        Err(_) if advisory_context => {
-            agent_run::cli::log_context_failure(
-                None,
-                &agent_run_domain::error::invalid("invalid context hook invocation"),
-            );
+        Err(_) if retired_context => {
             println!("{{}}");
             std::process::exit(0);
         }
-        Err(_) if quiet_bind => {
+        Err(_) if bind_hook => {
             agent_run_core::hooks::bind::log_failure(&agent_run_domain::error::invalid(
                 "invalid bind hook invocation",
             ));
@@ -54,7 +48,7 @@ async fn main() {
             std::process::exit(if doctor { 3 } else { 2 });
         }
     };
-    let home = if advisory_context || (quiet_bind && !operator_option) {
+    let home = if bind_hook && !operator_option {
         agent_run_platform::fs::home(cli.home.clone()).ok()
     } else {
         None
@@ -64,13 +58,8 @@ async fn main() {
     }
     let code = match agent_run::cli::run(cli).await {
         Ok(code) => code,
-        Err(error) if advisory_context => {
-            use std::io::Write;
-            agent_run::cli::log_context_failure(home.as_deref(), &error);
-            let _ = writeln!(std::io::stdout(), "{{}}");
-            0
-        }
-        Err(error) if quiet_bind => {
+        Err(_) if retired_context => 0,
+        Err(error) if bind_hook => {
             use std::io::Write;
             agent_run_core::hooks::bind::log_failure(&error);
             let _ = writeln!(std::io::stdout(), "{{}}");

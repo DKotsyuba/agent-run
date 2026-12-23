@@ -16,6 +16,10 @@ sha2.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+[features]
+# Exposes deterministic test seams (never enabled in production builds).
+test-fixtures = []
+
 [dev-dependencies]
 tempfile.workspace = true
 
