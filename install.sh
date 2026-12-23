@@ -81,6 +81,7 @@ signal_owned() {
 }
 # child_terminated PID recognizes a zombie or observed absence. A live process
 # with unavailable identity is still live, so callers refuse unconfirmed cleanup.
+# Callers also ask again after a refused KILL: the child may exit just before it.
 child_terminated() {
     child_state=$(LC_ALL=C ps -p "$1" -o stat= 2>/dev/null || :)
     case "$child_state" in *Z*) return 0 ;; "") ! kill -0 "$1" 2>/dev/null ;; *) return 1 ;; esac
@@ -95,7 +96,7 @@ stop_owned() {
             sleep 0.1
         done
         if ! child_terminated "$1"; then
-            signal_owned "$1" "$2" KILL || return 1
+            signal_owned "$1" "$2" KILL || child_terminated "$1" || return 1
         fi
     elif ! child_terminated "$1"; then
         return 1
@@ -128,9 +129,11 @@ bounded() {
         timer_cleanup() {
             trap - TERM INT HUP
             if [ -n "$sleep_pid" ]; then
+                # The trap may run before the capture below; the unreaped child keeps its PID.
+                [ -n "$sleep_identity" ] || sleep_identity=$(exec_identity "$sleep_pid" || :)
                 signal_owned "$sleep_pid" "$sleep_identity" TERM || :
                 if ! child_terminated "$sleep_pid"; then
-                    signal_owned "$sleep_pid" "$sleep_identity" KILL || { : > "$temporary/cleanup-unconfirmed"; exit 1; }
+                    signal_owned "$sleep_pid" "$sleep_identity" KILL || child_terminated "$sleep_pid" || { : > "$temporary/cleanup-unconfirmed"; exit 1; }
                 fi
                 wait "$sleep_pid" 2>/dev/null || :
             fi
@@ -140,14 +143,14 @@ bounded() {
         sleep 180 & sleep_pid=$!
         sleep_identity=$(exec_identity "$sleep_pid" || :)
         wait "$sleep_pid"
-        sleep_pid=
+        sleep_pid= sleep_identity=
         if signal_owned "$tool_pid" "$tool_identity" TERM; then
             sleep 1 & sleep_pid=$!
             sleep_identity=$(exec_identity "$sleep_pid" || :)
             wait "$sleep_pid"
             sleep_pid=
             if ! child_terminated "$tool_pid"; then
-                signal_owned "$tool_pid" "$tool_identity" KILL || signal_owned "$$" "$parent_identity" USR1
+                signal_owned "$tool_pid" "$tool_identity" KILL || child_terminated "$tool_pid" || signal_owned "$$" "$parent_identity" USR1
             fi
         elif ! child_terminated "$tool_pid"; then
             signal_owned "$$" "$parent_identity" USR1
