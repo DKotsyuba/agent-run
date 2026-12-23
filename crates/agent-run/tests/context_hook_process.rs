@@ -1825,3 +1825,6 @@ async fn real_run_bind_via_pull() {
     assert_eq!(deliveries, 0, "running binding must not create a delivery");
     broker.stop().await;
 }
+
+#[path = "pull_beside_direct.rs"]
+mod beside;

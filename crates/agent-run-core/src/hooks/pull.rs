@@ -442,34 +442,71 @@ pub fn context_answer(
     }
 }
 
+/// `lines` LF-joined within `room` bytes: all of them, or as many whole leading
+/// lines as fit followed by a count of the others. `None` when not even the
+/// count fits.
+fn fit(lines: &[String], room: usize, what: &str) -> Option<String> {
+    let all = lines.join("\n");
+    if all.len() <= room {
+        return Some(all);
+    }
+    (0..lines.len()).rev().find_map(|kept| {
+        let note = format!(
+            "agent-run: {} more {what} not shown here; check list_agents.",
+            lines.len() - kept
+        );
+        let mut text = lines[..kept].join("\n");
+        if kept > 0 {
+            text.push('\n');
+        }
+        text.push_str(&note);
+        (text.len() <= room).then_some(text)
+    })
+}
+
 /// Builds the binding answer; the stored context cookie is always kept.
 ///
 /// Confirmations and failures become one LF-joined item each. A failure to
 /// reach the binding path is itself reported loudly, never as a confirmation.
+/// Above the request's `max_bytes`, whole lines are left out and counted, the
+/// confirmations before the failures, so that a large batch is never silent;
+/// `unavailable` only when not even the counts fit.
 pub fn bind_answer(request: &PullRequestV1, outcome: Result<BindOutcome>) -> PullAnswer {
     let outcome = outcome.unwrap_or_else(|error| BindOutcome {
         messages: vec![],
         failures: vec![loud_failure(&error)],
     });
+    if outcome.messages.is_empty() && outcome.failures.is_empty() {
+        return PullAnswer::empty("no_binding");
+    }
+    let max = request.max_bytes as usize;
+    // A failure is the only notice of a lost completion: it gets the room
+    // first, less what the confirmations need to stay mentioned at all.
+    let reserve = fit(&outcome.messages, max, "confirmation(s)").map_or(0, |all| all.len().min(96));
+    let (mut failed, mut confirmed) = (None, None);
+    if !outcome.failures.is_empty() {
+        let room = max.saturating_sub(reserve);
+        let Some(text) = fit(&outcome.failures, room, "binding failure(s)") else {
+            return PullAnswer::unavailable("too_large");
+        };
+        failed = Some(text);
+    }
+    if !outcome.messages.is_empty() {
+        let room = max - failed.as_ref().map_or(0, String::len);
+        let Some(text) = fit(&outcome.messages, room, "confirmation(s)") else {
+            return PullAnswer::unavailable("too_large");
+        };
+        confirmed = Some(text);
+    }
     let mut items = Vec::new();
-    for (kind, lines) in [
-        (BIND_KIND, &outcome.messages),
-        (BIND_ERROR_KIND, &outcome.failures),
-    ] {
-        if lines.is_empty() {
+    for (kind, text) in [(BIND_KIND, confirmed), (BIND_ERROR_KIND, failed)] {
+        let Some(text) = text else {
             continue;
-        }
-        match PullItem::new(kind, lines.join("\n")) {
+        };
+        match PullItem::new(kind, text) {
             Ok(item) => items.push(item),
             Err(_) => return PullAnswer::unavailable("invalid_item"),
         }
-    }
-    if items.is_empty() {
-        return PullAnswer::empty("no_binding");
-    }
-    let bytes: usize = items.iter().map(|item| item.text.as_str().len()).sum();
-    if bytes > request.max_bytes as usize {
-        return PullAnswer::unavailable("too_large");
     }
     let code = if outcome.failures.is_empty() {
         "bound"
@@ -953,6 +990,62 @@ mod tests {
         assert_eq!(answer.items[0].kind, BIND_ERROR_KIND);
         assert!(answer.items[0].text.as_str().contains("NOT recorded"));
         assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+    }
+
+    /// A batch whose lines exceed the producer's byte limit still answers:
+    /// whole lines, a count of the rest, and every kind present.
+    #[test]
+    fn oversized_binding_answers_count_what_they_leave_out() {
+        let mut request = request("PostToolUse", "root", json!({"session_id":"chat-1"}), None);
+        request.max_bytes = 4096;
+        let line = |what: &str, n: usize| format!("agent-run: {what} {n:02} {}", "x".repeat(200));
+        let lines = |what, count| (0..count).map(|n| line(what, n)).collect::<Vec<_>>();
+        for (bound, errors) in [(40, 0), (0, 20), (12, 20), (2, 30)] {
+            let answer = bind_answer(
+                &request,
+                Ok(BindOutcome {
+                    messages: lines("bound", bound),
+                    failures: lines("failed", errors),
+                }),
+            );
+            assert_eq!(answer.status, PullStatus::Ok, "{bound}/{errors}");
+            assert_eq!(answer.counters["bound"], bound as u64);
+            assert_eq!(answer.counters["errors"], errors as u64);
+            let bytes: usize = answer.items.iter().map(|i| i.text.as_str().len()).sum();
+            assert!(bytes <= 4096, "{bound}/{errors}: {bytes}");
+            assert_eq!(
+                answer.items.len(),
+                usize::from(bound > 0) + usize::from(errors > 0)
+            );
+            for item in &answer.items {
+                let (what, total) = if item.kind == BIND_KIND {
+                    ("bound", bound)
+                } else {
+                    ("failed", errors)
+                };
+                let text = item.text.as_str();
+                let whole = (0..total)
+                    .filter(|n| text.lines().any(|shown| shown == line(what, *n)))
+                    .count();
+                if whole < total {
+                    let note = format!("agent-run: {} more ", total - whole);
+                    assert!(text.lines().last().unwrap().starts_with(&note), "{text}");
+                }
+                assert_eq!(text.lines().count(), whole + usize::from(whole < total));
+            }
+        }
+        request.max_bytes = 8;
+        let answer = bind_answer(
+            &request,
+            Ok(BindOutcome {
+                messages: lines("bound", 1),
+                failures: vec![],
+            }),
+        );
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Unavailable, "too_large")
+        );
     }
 
     /// Reads one execution's bound orchestrator session, if any.

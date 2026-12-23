@@ -4,6 +4,9 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- `hook bridge-pull` no longer answers `too_large` with nothing when a batch's binding confirmations or failures exceed the producer's byte limit: it keeps whole lines and counts the rest.
+- Document the hook configuration that moves Run's chat context and binding feedback to Agent Bridge, what still happens while Bridge is stopped, and where the producer differs from the direct context hook.
+
 ## 0.41.2
 
 - On the `bridge` route a Claude Code worker counts as idle only after it has read every instruction written during its last turn. Claude runs such an instruction as the next turn at once; Run called the worker idle in between, wrote a wait result into the running turn and could end the execution when its confirmation came too late. Without a confirmation the worker counts as idle after 5 seconds. The default `direct` route is unchanged.
