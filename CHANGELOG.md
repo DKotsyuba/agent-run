@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- A fresh start no longer waits for a disk flush after every file of its new home. On Linux the home is written first and flushed once, concurrently, before its identity is sealed; moving its skills into the shared store works the same way before the layout is committed. With 90 skills on a disk where one flush takes about 9 ms, both steps together take about 1 second instead of about 30. What survives a crash or power loss is unchanged, and so are the files on disk. The first start after a skill changes still publishes that skill to the shared store with a flush per object. macOS is unchanged.
+
 ## 0.44.0
 
 - OpenCode launches with many skills start again: OpenCode 2.6.6 lists its skills in the background, after the managed agent, so Run now waits up to 30 seconds for every selected skill. It compared the first, incomplete list and ended the launch as `runtime_contract_rejected` ("OpenCode selected skill differs from its frozen asset"). A duplicate or foreign skill is still refused.

@@ -6,8 +6,7 @@
 //! runtime index, and inspection reports drift without repairing it.
 
 use crate::{
-    fs::{self, Dir, EntryType},
-    publish::{self, Entry},
+    fs::{self, Dir, EntryType, Flush},
     shared_assets,
 };
 use agent_run_domain::{Error, Result, canonical, error::invalid};
@@ -337,7 +336,8 @@ pub(crate) fn entry_map(entries: &[Value]) -> Result<BTreeMap<String, Value>> {
     Ok(mapped)
 }
 
-fn register_snapshot(home: &Path, root: &Path) -> Result<()> {
+/// Adds `root` to the home's draft index, flushing it to `level`.
+fn register_snapshot(home: &Path, root: &Path, level: Flush) -> Result<()> {
     let directory = Dir::open(home)?;
     let mut roots = match directory.optional(Path::new(RUNTIME_SNAPSHOT_INDEX), MAX_METADATA)? {
         None => Vec::new(),
@@ -361,15 +361,32 @@ fn register_snapshot(home: &Path, root: &Path) -> Result<()> {
     roots.sort();
     roots.dedup();
     let bytes = canonical(&json!({"snapshot_index_version": 1, "roots": roots}));
-    directory.write(Path::new(RUNTIME_SNAPSHOT_INDEX), &bytes, 0o600)
+    directory.write_flushed(Path::new(RUNTIME_SNAPSHOT_INDEX), &bytes, 0o600, level)
 }
 
-/// Publish a complete source tree and its Python-v1 manifest last.
+/// Publish a complete source tree and its Python-v1 manifest last, durable
+/// when the call returns.
 pub fn snapshot_managed_tree(
     home: &Path,
     relative_root: &Path,
     source: &Path,
     selected: Option<&[String]>,
+) -> Result<TreeSnapshot> {
+    snapshot_managed_tree_flushed(home, relative_root, source, selected, Flush::Durable)
+}
+
+/// [`snapshot_managed_tree`] flushing every object to `level`.
+///
+/// The published bytes and the write order are the same at both levels. With
+/// [`Flush::Skipped`] nothing is durable, in any order, until the caller's
+/// [`Dir::barrier_tree`] on the home returns; the tree must not be recorded
+/// as authoritative before that.
+pub fn snapshot_managed_tree_flushed(
+    home: &Path,
+    relative_root: &Path,
+    source: &Path,
+    selected: Option<&[String]>,
+    level: Flush,
 ) -> Result<TreeSnapshot> {
     relative(relative_root, "snapshot destination")?;
     fs::private_dir(home)?;
@@ -406,38 +423,46 @@ pub fn snapshot_managed_tree(
         }
         Ok(_) => return Err(invalid("snapshot destination must be a real directory")),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            home_dir.directory(relative_root)?
+            home_dir.make_parents(relative_root, level)?;
+            home_dir.make_directory(relative_root, level)?
         }
         Err(error) => return Err(error),
     }
     for entry in &entries {
         if entry["type"] == "directory" {
-            home_dir
-                .directory(&relative_root.join(entry["path"].as_str().expect("paths validated")))?;
+            // Sorted entries name every parent before its children.
+            home_dir.make_directory(
+                &relative_root.join(entry["path"].as_str().expect("paths validated")),
+                level,
+            )?;
         }
     }
     let map = entry_map(&entries)?;
     let source_dir = Dir::open(source)?;
     for (path, payload) in &files {
         let mode = map[path]["mode"].as_u64().expect("file mode") as u32;
-        home_dir.write_snapshot_file(
-            &relative_root.join(path),
-            &source_dir,
-            Path::new(path),
-            payload,
-            mode,
-        )?;
+        let destination = relative_root.join(path);
+        match level {
+            Flush::Durable => {
+                home_dir.write_snapshot_file(
+                    &destination,
+                    &source_dir,
+                    Path::new(path),
+                    payload,
+                    mode,
+                )?;
+            }
+            Flush::Skipped => home_dir.write_flushed(&destination, payload, mode, level)?,
+        }
     }
     let document = manifest(&entries);
-    publish::publish_group(
-        &home_dir,
-        &[Entry::new(
-            &relative_root.join(SNAPSHOT_MANIFEST),
-            &document,
-            0o600,
-        )],
+    home_dir.write_flushed(
+        &relative_root.join(SNAPSHOT_MANIFEST),
+        &document,
+        0o600,
+        level,
     )?;
-    register_snapshot(home, relative_root)?;
+    register_snapshot(home, relative_root, level)?;
     Ok(TreeSnapshot {
         sha256: fs::sha256(&document),
         manifest_path: relative_root.join(SNAPSHOT_MANIFEST),
@@ -544,12 +569,34 @@ pub fn inspect_managed_snapshot(home: &Path, relative_root: &Path) -> Result<Sna
     })
 }
 
-/// Finalize the Python-v1 runtime index and return its exact SHA-256.
+/// Finalize the Python-v1 runtime index and return its exact SHA-256; the
+/// index is durable when the call returns.
 pub fn finalize_runtime_snapshots(
     home: &Path,
     materialize_revision: &str,
     managed_files: &[String],
     managed_links: &[(String, String)],
+) -> Result<String> {
+    finalize_runtime_snapshots_flushed(
+        home,
+        materialize_revision,
+        managed_files,
+        managed_links,
+        Flush::Durable,
+    )
+}
+
+/// [`finalize_runtime_snapshots`] flushing the index to `level`.
+///
+/// With [`Flush::Skipped`] the returned digest must not be recorded as a
+/// home's authority until the caller's [`Dir::barrier_tree`] on the home
+/// returned.
+pub fn finalize_runtime_snapshots_flushed(
+    home: &Path,
+    materialize_revision: &str,
+    managed_files: &[String],
+    managed_links: &[(String, String)],
+    level: Flush,
 ) -> Result<String> {
     if materialize_revision.trim().is_empty() {
         return Err(invalid("materialize revision must be nonblank"));
@@ -623,7 +670,7 @@ pub fn finalize_runtime_snapshots(
     if bytes.len() > MAX_METADATA {
         return Err(invalid("runtime snapshot index exceeds the metadata bound"));
     }
-    directory.write(Path::new(RUNTIME_SNAPSHOT_INDEX), &bytes, 0o600)?;
+    directory.write_flushed(Path::new(RUNTIME_SNAPSHOT_INDEX), &bytes, 0o600, level)?;
     Ok(fs::sha256(&bytes))
 }
 

@@ -4,7 +4,17 @@ Adapter-managed skill trees are copied into a generated runtime home before a
 child starts. A snapshot accepts only real directories and regular files; source
 symlinks, devices, sockets, and pipes are rejected. Its canonical manifest lists
 every portable relative path and type, plus each file's byte count and SHA-256.
-The manifest is published after all content with the same durable file writer.
+The manifest is published after all content.
+
+On Linux a fresh home is written without a flush per object. Before the runtime
+index digest is returned to the supervisor, one barrier (`Dir::barrier_tree`)
+flushes every file and directory of the home concurrently, so the supervisor
+cannot seal an identity over a home that a power loss may still take apart. A
+start interrupted earlier leaves a home with no recorded digest: resume refuses
+it, a new start uses its own home, and retention removes it later. The barrier
+does not use `syncfs(2)`, which would also wait for data other processes wrote
+to the same filesystem. Other hosts, and other callers of
+`snapshot_managed_tree()`, keep a durable flush per object.
 
 `inspect_managed_snapshot()` is read-only recovery evidence. It reports:
 

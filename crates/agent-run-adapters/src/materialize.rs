@@ -6,7 +6,7 @@ use agent_run_config::{
 };
 use agent_run_domain::{Error, Result, domain::StartRequest, error::invalid};
 use agent_run_platform::{
-    fs::{self, Dir},
+    fs::{self, Dir, Flush},
     snapshot_tree,
 };
 use serde_json::{Value, json};
@@ -85,9 +85,17 @@ pub struct Snapshot {
     pub plugin_roots: BTreeMap<String, PathBuf>,
 }
 /// Builds one Python-v1 managed runtime home before its manifest/index freeze.
+///
+/// Files, JSON and trees are one batch at the level [`Dir::batch_flush`]
+/// selects: on Linux they are written unflushed and only
+/// [`Publisher::finish`] makes them durable. A home whose publisher was
+/// dropped, failed or crashed before that may hold any part of them and has no
+/// digest to be sealed under.
 pub struct Publisher {
     pub root: PathBuf,
     dir: Dir,
+    /// Level of every batched mutation, chosen once before the first of them.
+    flush: Flush,
     pub snapshot: Snapshot,
     total: usize,
     files: BTreeMap<String, String>,
@@ -96,21 +104,26 @@ pub struct Publisher {
 impl Publisher {
     pub fn new(root: &Path) -> Result<Self> {
         fs::private_dir(root)?;
+        let dir = Dir::open(root)?;
         Ok(Self {
             root: root.into(),
-            dir: Dir::open(root)?,
+            flush: dir.batch_flush(),
+            dir,
             snapshot: Snapshot::default(),
             total: 0,
             files: BTreeMap::new(),
             links: BTreeMap::new(),
         })
     }
+    /// Writes one managed file and records it for the runtime index; durable
+    /// only once [`Publisher::finish`] returns.
     pub fn file(&mut self, path: &str, bytes: &[u8], mode: u32) -> Result<()> {
         self.total += bytes.len();
         if self.total > 256 * 1024 * 1024 {
             return Err(invalid("generated assets exceed 256 MiB"));
         }
-        self.dir.write(Path::new(path), bytes, mode)?;
+        self.dir
+            .write_flushed(Path::new(path), bytes, mode, self.flush)?;
         self.files.insert(path.into(), fs::sha256(bytes));
         Ok(())
     }
@@ -119,6 +132,9 @@ impl Publisher {
         data.push(b'\n');
         self.file(path, &data, 0o600)
     }
+    /// Replaces the credential link at `path` with one to `target`'s real
+    /// file. Durable on return, because an existing home is relinked without
+    /// [`Publisher::finish`].
     pub fn link(&mut self, path: &str, target: &Path) -> Result<()> {
         let real = target
             .canonicalize()
@@ -143,27 +159,41 @@ impl Publisher {
     ///
     /// The returned [`snapshot_tree::TreeSnapshot::content_revision`] describes
     /// the published copy, not a later re-read of `source`, so callers can
-    /// compare it with an admitted provenance revision without a gap.
+    /// compare it with an admitted provenance revision without a gap. The copy
+    /// is durable only once [`Publisher::finish`] returns.
     pub fn tree(
         &mut self,
         source: &Path,
         prefix: &str,
         selected: Option<&[String]>,
     ) -> Result<snapshot_tree::TreeSnapshot> {
-        snapshot_tree::snapshot_managed_tree(&self.root, Path::new(prefix), source, selected)
+        snapshot_tree::snapshot_managed_tree_flushed(
+            &self.root,
+            Path::new(prefix),
+            source,
+            selected,
+            self.flush,
+        )
     }
-    /// Bind adapter-owned files and links into the Python-v1 runtime index.
+    /// Bind adapter-owned files and links into the Python-v1 runtime index and
+    /// make the whole home durable.
+    ///
+    /// The digest a caller seals the home under is returned only after the
+    /// barrier that persists the index and everything it describes, so an
+    /// identity can never name a home that a power loss may still take apart.
     pub fn finish(self) -> Result<(Snapshot, String)> {
         let revision = agent_run_domain::canonical::sha256_hex(
             &json!({"files": self.files, "links": self.links}),
             true,
         );
-        let digest = snapshot_tree::finalize_runtime_snapshots(
+        let digest = snapshot_tree::finalize_runtime_snapshots_flushed(
             &self.root,
             &revision,
             &self.files.into_keys().collect::<Vec<_>>(),
             &self.links.into_iter().collect::<Vec<_>>(),
+            self.flush,
         )?;
+        self.dir.barrier_tree(self.flush)?;
         Ok((self.snapshot, digest))
     }
 }

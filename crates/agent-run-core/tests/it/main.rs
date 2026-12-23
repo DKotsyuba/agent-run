@@ -41,6 +41,8 @@ mod delivery_empty;
 mod dispatch;
 #[path = "../explicit_finish.rs"]
 mod explicit_finish;
+#[path = "../fresh_home.rs"]
+mod fresh_home;
 #[path = "../generic_batch.rs"]
 mod generic_batch;
 #[path = "../golden_homes.rs"]
