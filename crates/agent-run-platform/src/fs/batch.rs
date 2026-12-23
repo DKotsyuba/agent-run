@@ -72,6 +72,21 @@ impl Dir {
         self.push_objects(&objects)
     }
 
+    /// Ends a batch that used `level` and only removed entries: returns only
+    /// after every directory at and below this directory is durable. Files
+    /// are not opened, so one that this process cannot read does not matter.
+    ///
+    /// Otherwise the same contract as [`Dir::barrier_tree`].
+    pub fn barrier_removals(&self, level: Flush) -> Result<()> {
+        if level == Flush::Durable {
+            return Ok(());
+        }
+        let mut objects = Vec::new();
+        self.collect_objects(Path::new(""), &mut objects)?;
+        objects.retain(|(_, kind)| *kind == EntryType::Directory);
+        self.push_objects(&objects)
+    }
+
     /// Creates the missing ancestors of `path` (never `path` itself),
     /// flushing each changed directory to `level`.
     ///
@@ -112,10 +127,15 @@ impl Dir {
                     break;
                 };
                 let outcome = match kind {
-                    EntryType::Directory => self.open_directory(path),
-                    _ => self.open_file(path),
-                }
-                .and_then(|file| push(&file).map(|()| file));
+                    EntryType::Directory => self
+                        .open_directory(path)
+                        .and_then(|file| push(&file).map(|()| file)),
+                    // Unlike a directory, a file whose content cannot be
+                    // flushed is never accepted.
+                    _ => self
+                        .open_file(path)
+                        .and_then(|file| Ok(file.sync_all().map(|()| file)?)),
+                };
                 match outcome {
                     // Only tests keep the handles, to identify what was flushed.
                     Ok(file) if cfg!(feature = "test-fixtures") => pushed.push(file),

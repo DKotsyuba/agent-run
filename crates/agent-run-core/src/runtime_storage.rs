@@ -1061,8 +1061,11 @@ fn discard_backups(
     if discarded.is_ok() && home.list(Some(Path::new(&base)))?.is_empty() {
         return home.remove_directory(Path::new(&base));
     }
-    home.subdir(Path::new(&base))?.barrier_tree(level)?;
-    discarded
+    let flushed = home
+        .subdir(Path::new(&base))
+        .and_then(|backup| backup.barrier_removals(level));
+    // Why a backup could not be proven matters more than a failed flush.
+    discarded.and(flushed)
 }
 
 /// Removes every proven root backup below `base` at flush `level`, stopping at

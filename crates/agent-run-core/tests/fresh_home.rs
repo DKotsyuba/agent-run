@@ -23,6 +23,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs as stdfs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -370,7 +371,12 @@ fn retained_backup_leaves_no_unflushed_removal() {
                 } else {
                     staged.join("foreign")
                 };
-                stdfs::write(changed, "changed").expect("disturb backup");
+                stdfs::write(&changed, "changed").expect("disturb backup");
+                if !unproven {
+                    // An unreadable leftover must not fail the start.
+                    stdfs::set_permissions(&changed, stdfs::Permissions::from_mode(0o000))
+                        .expect("unreadable leftover");
+                }
             }
             Ok(())
         };
