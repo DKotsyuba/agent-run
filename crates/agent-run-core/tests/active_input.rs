@@ -11,6 +11,7 @@ use agent_run_adapters::{
 use agent_run_config::profiles::Profile;
 use agent_run_core::{codex, opencode, persist::Persist, stream};
 use agent_run_domain::domain::{AgentId, Status};
+#[cfg(target_os = "linux")]
 use agent_run_platform::fs::observation::AdmittedLog;
 use agent_run_store::{
     Store,
@@ -18,7 +19,7 @@ use agent_run_store::{
 };
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -244,7 +245,9 @@ impl Bridge {
 
     /// Records the exit of a watched process whose log holds `log` and queues its
     /// completion, as the process sampler does.
+    #[cfg(target_os = "linux")]
     fn exited_process(&self, log: &str) -> i64 {
+        use std::os::unix::fs::MetadataExt;
         const WATCH: &str = "watch_00000000000000000000000000000001";
         let private = |path: &Path| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -287,6 +290,7 @@ impl Bridge {
     }
 
     /// Text frozen for Bridge, once the loop has handed `command` over.
+    #[cfg(target_os = "linux")]
     async fn handed_text(&self, command: i64) -> String {
         let mut text = None;
         self.until("hand-over", || {
@@ -454,7 +458,14 @@ async fn every_harness_takes_each_instruction_once() {
                     .await;
                 let early = bridge.deliver("c", wait, true).await;
                 assert_eq!(early["reason"], "not_idle", "{host:?}");
-                // Claude runs its queued steer as turn 2.
+                if host == Host::Claude {
+                    // Claude runs its queued steer as turn 2 at once: the end of turn 1
+                    // is not an idle worker, however long turn 2 stays silent.
+                    std::fs::write(bridge.home.join("end-1"), "").unwrap();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let between = bridge.deliver("c2", wait, true).await;
+                    assert_eq!(between["reason"], "not_idle", "{between}");
+                }
                 bridge.end_turns(2).await;
                 assert_eq!(bridge.inputs().len(), 1);
                 let woken = bridge.deliver("d", wait, true).await;
@@ -495,8 +506,31 @@ async fn every_harness_takes_each_instruction_once() {
     }
 }
 
+/// A steer that Claude never confirms delays the idle state but does not prevent it.
+#[tokio::test]
+async fn unconfirmed_steer_does_not_keep_the_worker_busy() {
+    let mut rig = Rig::start(Host::Claude).await;
+    let result = rig
+        .run(false, async |bridge| {
+            bridge.working().await;
+            bridge.fault("silent");
+            let steer = bridge.steer("never replayed").await;
+            let first = bridge.deliver("a", steer, false).await;
+            assert_eq!(first["state"], "written", "{first}");
+            bridge.end_turns(2).await;
+            bridge.cancel();
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.outcome.status, Status::Cancelled);
+    rig.stop().await;
+}
+
 /// Bridge carries no terminal escapes, so a colored log tail of a finished
 /// process is handed over as plain text instead of being hidden or refused.
+/// Run reads process logs on Linux only.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn colored_log_tail_is_handed_over_as_plain_text() {
     let mut rig = Rig::start(Host::Codex).await;

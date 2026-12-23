@@ -254,7 +254,14 @@ struct ResultInputs {
     unframed_initial: bool,
     /// A failed write with open stdin may have partially sent a new task.
     uncertain_write: bool,
+    /// Bridge's active inputs that Claude has not replayed yet. One that is still
+    /// open at a turn end starts the next turn, so that end is not an idle worker.
+    unread: std::collections::BTreeSet<String>,
 }
+
+/// Longest wait for the replay of an unread active input after a turn end. Claude
+/// replays it as soon as the next turn starts; without a replay the worker is idle.
+const UNREAD_INPUT_SECONDS: u64 = 5;
 
 /// Recognize the native replay of the exact continuation submitted to Claude.
 fn is_resume_ack(frame: &Value, session: &str, input_id: &str) -> bool {
@@ -430,6 +437,7 @@ impl ResultInputs {
         if native {
             self.native_context.insert(id.to_owned());
         }
+        self.unread.remove(id);
         self.replayed.push(id.to_owned());
         Ok(())
     }
@@ -469,6 +477,7 @@ impl ResultInputs {
         {
             return ResultScope::Ambiguous;
         }
+        self.unread.remove(id);
         self.completed.insert(id.to_owned());
         self.completed.extend(replayed.iter().cloned());
         if self.task.as_deref() == Some(id)
@@ -1293,6 +1302,8 @@ async fn run_inner(
         None;
     let mut owner_frame_samples = 0;
     let mut native_idle = false;
+    // Set at a turn end that left an active input unread: when to call the worker idle anyway.
+    let mut idle_at: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1425,6 +1436,7 @@ async fn run_inner(
                     inputs.sent(input_id.clone(),own.is_some());
                     native_idle=false;
                     if active {
+                        inputs.unread.insert(input_id.clone());
                         let fragments=match &own {Some(own)=>own.fragments(process,store,&record.id)?,None=>Vec::new()};
                         let end=InputEnd::Written{native_id:&input_id};
                         let reply=finish_input(process,store,record,&id,command,end,Some(false),fragments).await?;
@@ -1448,6 +1460,14 @@ async fn run_inner(
             process.observing(store.flush_due()).await?;
         } else {
             process.observing(store.flush()).await?;
+        }
+        if idle_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            idle_at = None;
+            inputs.unread.clear();
+            native_idle = true;
+            process
+                .observing(store.worker_turn(&record.id, true, crate::domain::now()))
+                .await?;
         }
         let Some(event) = event else {
             let deadline = tokio::time::Instant::now()
@@ -1819,6 +1839,9 @@ async fn run_inner(
                 .await;
             return Err(error);
         }
+        if inputs.unread.is_empty() {
+            idle_at = None;
+        }
         // Only initialization and conversation frames may bind an identity.
         // Partials and quota controls must pass the check before consumption.
         let can_bind = matches!(
@@ -1902,6 +1925,7 @@ async fn run_inner(
                 && v.pointer("/event/type").and_then(Value::as_str) == Some("message_start"))
         {
             native_idle = false;
+            idle_at = None;
             process
                 .observing(store.worker_turn(&record.id, false, crate::domain::now()))
                 .await?;
@@ -2343,6 +2367,12 @@ async fn run_inner(
                     return Ok(result);
                 }
                 if record.request.explicit_finish && outcome.status == Status::Succeeded {
+                    if !inputs.unread.is_empty() {
+                        idle_at = Some(
+                            tokio::time::Instant::now() + Duration::from_secs(UNREAD_INPUT_SECONDS),
+                        );
+                        continue;
+                    }
                     native_idle = true;
                     process
                         .observing(store.worker_turn(&record.id, true, crate::domain::now()))
