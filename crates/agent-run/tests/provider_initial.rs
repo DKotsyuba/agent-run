@@ -7879,6 +7879,8 @@ async fn managed_claude_supervisor_qualifies_with_catalog_complement() {
         bridge_custody_readers: vec![],
     }));
     fs::write(home.join("profiles/review.md"),"+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=['pool']\nrequired_constraints=[]\n+++\nManaged fixture.\n").unwrap();
+    // Written back without the `delivery` key the loader filled in.
+    *config.memory_brief = agent_run_config::provider_config::MemoryBrief::default();
     fs::write(home.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
     let mut broker = resident_broker(&home);
     broker_ready(&home, &mut broker).await;
@@ -8166,6 +8168,8 @@ async fn managed_resume_after_bridge_upgrade_verifies_current_component_builds()
         bridge_custody_readers: vec![],
     }));
     fs::write(home.join("profiles/review.md"),"+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=['pool']\nrequired_constraints=[]\n+++\nManaged fixture.\n").unwrap();
+    // Written back without the `delivery` key the loader filled in.
+    *config.memory_brief = agent_run_config::provider_config::MemoryBrief::default();
     fs::write(home.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
     let mut broker = resident_broker(&home);
     broker_ready(&home, &mut broker).await;
