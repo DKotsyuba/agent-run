@@ -218,7 +218,10 @@ Cross-field rules. Stats rejects a record that breaks one of them with
   match is case-sensitive.
 - When there is no match and `sequence > 1`, the execution inherits the tier
   of execution `sequence − 1` (recursively). Otherwise the tier is null.
-- The task text never leaves Run.
+- Task records never carry the task text. Outside them, `selection_examples`
+  returns past task texts to their owner's local client; agent-mcp sends similar
+  ones to the classifier its owner configured, TypeSafe or OpenAI (approved by the
+  owner on 2026-12-23).
 
 ### 5.2 Timing
 
