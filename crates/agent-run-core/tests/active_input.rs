@@ -18,11 +18,7 @@ use agent_run_store::{
     worker_input::{self, OpenWrite, WriteStart, open_inputs},
 };
 use serde_json::{Value, json};
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -247,7 +243,7 @@ impl Bridge {
     /// completion, as the process sampler does.
     #[cfg(target_os = "linux")]
     fn exited_process(&self, log: &str) -> i64 {
-        use std::os::unix::fs::MetadataExt;
+        use std::{os::unix::fs::MetadataExt, path::Path};
         const WATCH: &str = "watch_00000000000000000000000000000001";
         let private = |path: &Path| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
