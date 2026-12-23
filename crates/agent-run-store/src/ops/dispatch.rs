@@ -63,6 +63,8 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::EnqueueCommand
             | K::ClaimCommand
             | K::CompleteCommand
+            | K::HandOverCommand
+            | K::BeginCommandWrite
             | K::ObservedCommandResult
             | K::EnqueueNativeWake
             | K::WorkerTurn
@@ -80,6 +82,7 @@ pub fn implemented(kind: OpKindRef) -> bool {
             | K::SettleProcessWatches
             | K::DeclareWorkerWait
             | K::SettleWorkerWaits
+            | K::UpdateInput
             | K::RateExecution
             | K::StoreTaskRecords
             | K::RecordTaskExports
@@ -198,6 +201,8 @@ pub(crate) fn remote_facts(op: &RemoteOp) -> Facts {
         R::EnqueueCommand(op) => exec(&op.execution),
         R::ClaimCommand(op) => exec(&op.execution),
         R::CompleteCommand(op) => exec(&op.execution),
+        R::HandOverCommand(op) => exec(&op.execution),
+        R::BeginCommandWrite(op) => exec(&op.execution),
         R::ObservedCommandResult(op) => exec(&op.execution),
         R::CompleteTerminalCommands(op) => exec(&op.execution),
         R::EnqueueNativeWake(op) => exec(&op.execution),
@@ -278,6 +283,7 @@ pub(crate) fn local_facts(op: &LocalOp) -> Facts {
         L::RecordStartupOwner(op) => exec(&op.execution),
         L::BeginSupervisorHandoff(op) => exec(&op.execution),
         L::SetOwner(op) => exec(&op.execution),
+        L::UpdateInput(op) => exec(&op.execution),
         L::RegisterProcessWatch(op) => (
             Some(op.call.run_id.clone()),
             Some(op.call.attempt_id.clone()),
@@ -303,6 +309,17 @@ pub(crate) fn local_facts(op: &LocalOp) -> Facts {
         L::FailServiceGate(op) => exec(&op.execution),
         L::CaptureIncident(op) => exec(&op.projection.execution),
         _ => (None, None, None),
+    }
+}
+
+/// Attempt a supervisor submits for: its pinned attempt, or the single legacy one.
+/// `None` for any other authority.
+fn supervisor_attempt(authority: &WriteAuthority, execution: &AgentId) -> Option<String> {
+    match authority {
+        WriteAuthority::Supervisor { attempt, .. } => {
+            Some(attempt.clone().unwrap_or_else(|| format!("{execution}:1")))
+        }
+        _ => None,
     }
 }
 
@@ -456,24 +473,30 @@ pub(crate) fn run_remote(
         }
         R::EnqueueCommand(op) => out(store.enqueue(&op.execution, &op.kind, &op.payload)?),
         R::ClaimCommand(op) => {
-            let legacy;
-            let attempt = match authority {
-                WriteAuthority::Supervisor {
-                    attempt: Some(attempt),
-                    ..
-                } => Some(attempt.as_str()),
-                WriteAuthority::Supervisor { .. } => {
-                    legacy = format!("{}:1", op.execution);
-                    Some(legacy.as_str())
-                }
-                _ => None,
-            };
+            let attempt = supervisor_attempt(authority, &op.execution);
             out(store
-                .claim_command_for_attempt(&op.execution, op.allow_native_wake, attempt)?
+                .claim_command_for_attempt(&op.execution, op.allow_native_wake, attempt.as_deref())?
                 .map(|(command_id, kind, _)| ClaimedCommand { command_id, kind }))
         }
         R::CompleteCommand(op) => {
             out(store.complete_command(&op.execution, op.command_id, &op.result)?)
+        }
+        R::HandOverCommand(op) => out(store.hand_over_command(
+            &op.execution,
+            op.command_id,
+            op.input,
+            &op.text,
+            op.expires_at_ms,
+        )?),
+        R::BeginCommandWrite(op) => {
+            let attempt = supervisor_attempt(authority, &op.execution)
+                .ok_or_else(|| invalid("a command write needs supervisor authority"))?;
+            out(store.begin_command_write(
+                &op.execution,
+                &attempt,
+                &op.event_id,
+                op.scope.as_deref(),
+            )?)
         }
         R::ObservedCommandResult(op) => {
             if !matches!(op.strength.as_str(), "stdin_written" | "native_accepted") {
@@ -654,6 +677,7 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
         L::SettleProcessWatches(op) => out(store.settle_process_watches(&op)?),
         L::DeclareWorkerWait(op) => out(store.declare_worker_wait(&op)?),
         L::SettleWorkerWaits(op) => out(store.settle_worker_waits(&op.settled, op.at)?),
+        L::UpdateInput(op) => out(store.update_input(&op.execution, op.command_id, &op.change)?),
         L::RateExecution(op) => out(store.rate_execution(&op.root, &op.request, op.at)?),
         L::StoreTaskRecords(op) => out(store.store_task_records(&op.items, op.at)?),
         L::RecordTaskExports(op) => out(store.record_task_exports(&op.results, &op.producer)?),

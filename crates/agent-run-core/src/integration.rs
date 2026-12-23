@@ -217,41 +217,47 @@ impl Service {
             Some(sequence) => agent_identity::resolve_sequence(&store, agent_id, sequence)?,
             None => agent_identity::resolve(&store, agent_id, None)?,
         };
-        let (row, before) = capture(&store, &selected.id)?;
+        let (row, communication) = self.observe(&store, &selected.id)?;
+        self.integration_result(&store, &row, communication)
+    }
+
+    /// Resolves the Bridge address of a running worker's exact native session.
+    /// `None` covers every reason without one, such as a session Bridge does not
+    /// know yet, an unreachable Bridge or an ended worker. Blocks on socket I/O.
+    pub(crate) fn worker_address(&self, execution: &AgentId) -> Result<Option<String>> {
+        let store = Store::open(&self.home)?;
+        Ok(match self.observe(&store, execution)?.1 {
+            Communication::Observed { address, .. } => Some(address),
+            _ => None,
+        })
+    }
+
+    /// Asks Bridge for one execution's address between two identical local
+    /// snapshots, so a replaced process or session never gets an older address.
+    fn observe(&self, store: &Store, id: &AgentId) -> Result<(Record, Communication)> {
+        let (row, before) = capture(store, id)?;
         let before = match before {
             Ok(value) => value,
-            Err(refusal) => return self.integration_result(&store, &row, refusal),
+            Err(refusal) => return Ok((row, refusal)),
         };
         let (config, _) = self.current_provider_config()?;
         let Some(bridge) = config.delivery.bridge else {
-            return self.integration_result(
-                &store,
-                &row,
-                unsupported(UnsupportedReason::ObserverUnconfigured),
-            );
+            return Ok((row, unsupported(UnsupportedReason::ObserverUnconfigured)));
         };
         let Some(token_file) = bridge.observation_token_file.as_ref() else {
-            return self.integration_result(
-                &store,
-                &row,
-                unsupported(UnsupportedReason::ObserverUnconfigured),
-            );
+            return Ok((row, unsupported(UnsupportedReason::ObserverUnconfigured)));
         };
         let communication = match crate::delivery::bridge::client_with_token(&bridge, token_file) {
             Ok((client, _)) => {
                 // Credential/config I/O cannot make an earlier local snapshot
                 // authoritative: check the same tuple immediately before lookup.
-                let (current, checked) = capture(&store, &selected.id)?;
+                let (current, checked) = capture(store, id)?;
                 match checked {
                     Ok(checked) if checked == before => {}
                     Ok(_) => {
-                        return self.integration_result(
-                            &store,
-                            &current,
-                            unknown(UnknownReason::IdentityChanged),
-                        );
+                        return Ok((current, unknown(UnknownReason::IdentityChanged)));
                     }
-                    Err(refusal) => return self.integration_result(&store, &current, refusal),
+                    Err(refusal) => return Ok((current, refusal)),
                 }
                 let host = match before.native.harness {
                     agent_run_domain::HarnessId::Codex => Host::Codex,
@@ -306,13 +312,13 @@ impl Service {
             }
             Err(_) => unknown(UnknownReason::Unavailable),
         };
-        let (row, after) = capture(&store, &selected.id)?;
+        let (row, after) = capture(store, id)?;
         let communication = match after {
             Ok(after) if before == after => communication,
             Ok(_) => unknown(UnknownReason::IdentityChanged),
             Err(reason) => reason,
         };
-        self.integration_result(&store, &row, communication)
+        Ok((row, communication))
     }
 
     /// Projects the existing stable AgentView with private cleanup PID redacted.
@@ -341,7 +347,7 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use agent_run_config::provider_config::ProviderConfig;
     use agent_run_domain::{AccountRecord, AccountStatus, HarnessId, ProviderStartRequest};
@@ -357,16 +363,131 @@ mod tests {
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    /// Registers the synthetic account of `family` and admits one explicit-finish
+    /// run of `model` on provider `p` of the configuration already written to
+    /// `home`.
+    pub(crate) fn admit(
+        home: &std::path::Path,
+        model: &str,
+        family: &str,
+    ) -> (
+        Store<'static>,
+        agent_run_store::provider_admission::ProviderAdmission,
+    ) {
+        let mut store = agent_run_store::fixture::open(home).unwrap();
+        store
+            .register_account(&AccountRecord {
+                account_id: "test-account".parse().unwrap(),
+                auth_family: family.parse().unwrap(),
+                secret_ref: "env:SYNTHETIC_ONLY".parse().unwrap(),
+                status: AccountStatus::Enabled,
+            })
+            .unwrap();
+        let (config, revision) = ProviderConfig::load(home).unwrap();
+        let catalog = config
+            .resolve_catalog(store.list_accounts().unwrap())
+            .unwrap();
+        let mut request: ProviderStartRequest = serde_json::from_value(json!({"provider":"p","model":model,"profile":"code","task":"fixture","workdir":home,"request_id":"fixture"})).unwrap();
+        request.validate().unwrap();
+        let prepared =
+            crate::service::prepare_provider(&config, &revision, &catalog, request).unwrap();
+        let at = crate::domain::now();
+        let raw = include_str!("../tests/fixtures/quota-client-v1/unknown-snapshot-v2.json")
+            .replace("acct-test", "test-account");
+        let mut response: Value = serde_json::from_str(&raw).unwrap();
+        response["result"]["evaluated_at"] = json!(at);
+        response["result"]["accounts"][0]["models"][0]["provider"] = json!("p");
+        response["result"]["accounts"][0]["models"][0]["model"] = json!(model);
+        response["result"]["accounts"][0]["models"][0]["native_model"] = json!(model);
+        let quota: crate::quota_client::Snapshot =
+            serde_json::from_value(response["result"].clone()).unwrap();
+        let candidates = crate::capacity::quota_adapter::candidates_at(
+            &store,
+            &catalog,
+            &prepared.request.provider,
+            &prepared.request.model,
+            None,
+            &Default::default(),
+            Some(&quota),
+            at,
+        )
+        .unwrap()
+        .candidates;
+        let admitted = store
+            .admit_provider(
+                &prepared.request,
+                &prepared.effective,
+                &catalog,
+                &prepared.authority,
+                &candidates,
+                &prepared.identity,
+                8,
+                None,
+                None,
+            )
+            .unwrap();
+        (store, admitted)
+    }
+
+    /// Records the process `leader` as the running native process of an admitted
+    /// run through supported store operations, with this test process as its
+    /// supervisor. Without `session` the harness loop records it.
+    pub(crate) fn record_native(
+        store: &mut Store<'static>,
+        id: &AgentId,
+        attempt: &str,
+        leader: i32,
+        harness: HarnessId,
+        native_store: &std::path::Path,
+        session: Option<&str>,
+    ) {
+        let owned = process::OwnedProcess::capture(leader);
+        let leader = owned.leader.as_ref().unwrap();
+        let supervisor = process::inspect(std::process::id() as i32).unwrap();
+        store
+            .record_owner(
+                id,
+                supervisor.pid,
+                &supervisor.token,
+                Some(supervisor.birth),
+                crate::domain::now(),
+            )
+            .unwrap();
+        store.provider_spawning(id, attempt).unwrap();
+        let native = NativeIntegration {
+            harness,
+            store: native_store.to_owned(),
+            session: None,
+        };
+        store
+            .provider_process_evidence(id, attempt, leader, Some(&native))
+            .unwrap();
+        store
+            .remember_processes("attempt", attempt, &owned.snapshot().unwrap())
+            .unwrap();
+        store.bind_attempt(attempt);
+        if let Some(session) = session {
+            store.runtime_session(id, session).unwrap();
+        }
+        store.running(id, leader.pid).unwrap();
+        store
+            .issue_worker_capability(id, attempt, &"a".repeat(64), crate::domain::now())
+            .unwrap();
+        store
+            .begin_worker_lifecycle(id, attempt, crate::domain::now())
+            .unwrap();
+    }
+
     /// Disposable real owned process and durable provider records; no model is launched.
-    struct Fixture {
+    pub(crate) struct Fixture {
         /// Home lifetime; all credentials/configuration are synthetic.
-        temp: tempfile::TempDir,
+        pub(crate) temp: tempfile::TempDir,
         /// Service observes only this fixture home.
         service: Service,
         /// Exact first execution identity.
-        id: AgentId,
+        pub(crate) id: AgentId,
         /// Exact owned attempt.
-        attempt: String,
+        pub(crate) attempt: String,
         /// Private child process, killed/reaped by this fixture only.
         child: Child,
     }
@@ -374,65 +495,14 @@ mod tests {
     impl Fixture {
         /// Builds a valid frozen role/admission and records native evidence through
         /// supported store operations, with this test process as its supervisor.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().canonicalize().unwrap();
             agent_run_store::fixture::initialize(&home).unwrap();
             fs::create_dir_all(home.join("profiles")).unwrap();
             fs::write(home.join("profiles/code.md"), "+++\nrevision='1'\nwrite=true\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nCode.\n").unwrap();
             fs::write(home.join("config.toml"), format!("schema_version=2\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{h}/codex'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{h}/claude'\n[providers.p]\nharness='claude-code'\nconnection={{kind='custom',endpoint='https://example.invalid/api',protocol='messages'}}\nauth_family='anthropic'\nlimits_source='none'\n[[providers.p.models]]\nid='model'\n[[providers.p.bindings]]\nlabel='test'\naccount='test-account'\n", h=home.display())).unwrap();
-            let mut store = agent_run_store::fixture::open(&home).unwrap();
-            store
-                .register_account(&AccountRecord {
-                    account_id: "test-account".parse().unwrap(),
-                    auth_family: "anthropic".parse().unwrap(),
-                    secret_ref: "env:SYNTHETIC_ONLY".parse().unwrap(),
-                    status: AccountStatus::Enabled,
-                })
-                .unwrap();
-            let (config, revision) = ProviderConfig::load(&home).unwrap();
-            let catalog = config
-                .resolve_catalog(store.list_accounts().unwrap())
-                .unwrap();
-            let mut request: ProviderStartRequest = serde_json::from_value(json!({"provider":"p","model":"model","profile":"code","task":"fixture","workdir":home,"request_id":"fixture"})).unwrap();
-            request.validate().unwrap();
-            let prepared =
-                crate::service::prepare_provider(&config, &revision, &catalog, request).unwrap();
-            let at = crate::domain::now();
-            let raw = include_str!("../tests/fixtures/quota-client-v1/unknown-snapshot-v2.json")
-                .replace("acct-test", "test-account");
-            let mut response: Value = serde_json::from_str(&raw).unwrap();
-            response["result"]["evaluated_at"] = json!(at);
-            response["result"]["accounts"][0]["models"][0]["provider"] = json!("p");
-            response["result"]["accounts"][0]["models"][0]["model"] = json!("model");
-            response["result"]["accounts"][0]["models"][0]["native_model"] = json!("model");
-            let quota: crate::quota_client::Snapshot =
-                serde_json::from_value(response["result"].clone()).unwrap();
-            let candidates = crate::capacity::quota_adapter::candidates_at(
-                &store,
-                &catalog,
-                &prepared.request.provider,
-                &prepared.request.model,
-                None,
-                &Default::default(),
-                Some(&quota),
-                at,
-            )
-            .unwrap()
-            .candidates;
-            let admitted = store
-                .admit_provider(
-                    &prepared.request,
-                    &prepared.effective,
-                    &catalog,
-                    &prepared.authority,
-                    &candidates,
-                    &prepared.identity,
-                    8,
-                    None,
-                    None,
-                )
-                .unwrap();
+            let (mut store, admitted) = admit(&home, "model", "anthropic");
             let child = Command::new("/bin/sleep")
                 .arg("60")
                 .process_group(0)
@@ -449,62 +519,20 @@ mod tests {
                 attempt: admitted.attempt_id.clone(),
                 child,
             };
-            let owned = process::OwnedProcess::capture(fixture.child.id() as i32);
-            let leader = owned.leader.as_ref().unwrap();
-            let supervisor = process::inspect(std::process::id() as i32).unwrap();
-            store
-                .record_owner(
-                    &admitted.agent_id,
-                    supervisor.pid,
-                    &supervisor.token,
-                    Some(supervisor.birth),
-                    crate::domain::now(),
-                )
-                .unwrap();
-            store
-                .provider_spawning(&admitted.agent_id, &admitted.attempt_id)
-                .unwrap();
-            let native = NativeIntegration {
-                harness: HarnessId::ClaudeCode,
-                store: home.clone(),
-                session: None,
-            };
-            store
-                .provider_process_evidence(
-                    &admitted.agent_id,
-                    &admitted.attempt_id,
-                    leader,
-                    Some(&native),
-                )
-                .unwrap();
-            store
-                .remember_processes("attempt", &admitted.attempt_id, &owned.snapshot().unwrap())
-                .unwrap();
-            store.bind_attempt(&admitted.attempt_id);
-            store
-                .runtime_session(&admitted.agent_id, "native-session")
-                .unwrap();
-            store.running(&admitted.agent_id, leader.pid).unwrap();
-            store
-                .issue_worker_capability(
-                    &admitted.agent_id,
-                    &admitted.attempt_id,
-                    &"a".repeat(64),
-                    crate::domain::now(),
-                )
-                .unwrap();
-            store
-                .begin_worker_lifecycle(
-                    &admitted.agent_id,
-                    &admitted.attempt_id,
-                    crate::domain::now(),
-                )
-                .unwrap();
+            record_native(
+                &mut store,
+                &admitted.agent_id,
+                &admitted.attempt_id,
+                fixture.child.id() as i32,
+                HarnessId::ClaudeCode,
+                &home,
+                Some("native-session"),
+            );
             fixture
         }
 
         /// Opens an isolated fixture connection; tests may deliberately corrupt facts.
-        fn store(&self) -> Store<'static> {
+        pub(crate) fn store(&self) -> Store<'static> {
             agent_run_store::fixture::open(self.temp.path()).unwrap()
         }
 
@@ -575,7 +603,7 @@ mod tests {
 
     /// Accepts a synthetic authenticated finish through the normal store operation,
     /// preserving the real immutable payload/lifecycle constraints in race fixtures.
-    fn finish(store: &mut Store, id: &AgentId, attempt: &str) {
+    pub(crate) fn finish(store: &mut Store, id: &AgentId, attempt: &str) {
         store
             .accept_worker_finish(
                 id,

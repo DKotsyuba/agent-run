@@ -245,9 +245,21 @@ async fn research_is_rejected_when_native_controls_are_missing() {
 /// Valid research reaches a turn only with empty environments and the exact
 /// private worker catalog. An inherited MCP prevents the turn/session binding;
 /// both owned fake servers exit through EOF without host command execution.
+/// A home with the memory brief's hook must also prove, before a thread
+/// starts, that no other hook can run.
 #[tokio::test]
 async fn research_verifies_controls_and_private_catalog_before_turn() {
-    for extra_mcp in [false, true] {
+    let command = "/opt/bridge-hook /run/bridge.sock codex --pull-gen 8";
+    let own = json!({"eventName":"sessionStart","source":"user","trustStatus":"trusted",
+        "enabled":true,"command":command});
+    let foreign = json!({"eventName":"stop","source":"system","trustStatus":"managed",
+        "enabled":true,"command":"/foreign"});
+    for (extra_mcp, listed) in [
+        (false, None),
+        (true, None),
+        (false, Some(json!([own]))),
+        (false, Some(json!([own, foreign]))),
+    ] {
         let fixture = common::Home::new();
         let mut request = fixture.request();
         request.workdir = PathBuf::from(scratch());
@@ -267,8 +279,30 @@ async fn research_verifies_controls_and_private_catalog_before_turn() {
         role.allow_external_read_roots = false;
         role.required_constraints
             .insert(agent_run_domain::domain::Constraint::ResearchToolsOnly);
-        let controls =
-            json!({"id":2,"result":{"config":agent_run_adapters::codex::research_settings()}});
+        let mut config = agent_run_adapters::codex::research_settings(listed.is_some());
+        if listed.is_some() {
+            config["hooks"] = json!({
+                "SessionStart":[{"hooks":[{"type":"command","command":command,"timeout":600}]}],
+                "state":{"key":{"trusted_hash":"sha256:a"}},
+            });
+            let home: toml::Table = serde_json::from_value(config.clone()).unwrap();
+            std::fs::write(
+                app_home.join("config.toml"),
+                toml::to_string(&home).unwrap(),
+            )
+            .unwrap();
+        }
+        let controls = json!({"id":2,"result":{"config":config}});
+        // The hook inventory is one more request before the thread starts.
+        let shift = usize::from(listed.is_some());
+        let refused = listed.as_ref().is_some_and(|hooks| hooks != &json!([own]));
+        let hook_list = match &listed {
+            Some(hooks) => format!(
+                "4) case \"$line\" in *hooks/list*) printf '%s\\n' '{}' ;; esac ;;",
+                json!({"id":3,"result":{"data":[{"cwd":scratch(),"hooks":hooks}]}})
+            ),
+            None => String::new(),
+        };
         let tools: serde_json::Map<String, serde_json::Value> =
             agent_run_domain::worker::research_tools_json()
                 .into_iter()
@@ -279,18 +313,26 @@ async fn research_verifies_controls_and_private_catalog_before_turn() {
         if extra_mcp {
             servers.push(json!({"name":"execution","tools":{},"runtimeStatus":"connected"}));
         }
-        let inventory = json!({"id":5,"result":{"data":servers,"nextCursor":null}});
+        let inventory = json!({"id":5 + shift,"result":{"data":servers,"nextCursor":null}});
         let script = format!(
             r#"n=0; while IFS= read -r line; do n=$((n+1)); case "$n" in
 1) printf '%s\n' '{{"id":1,"result":{{}}}}' ;;
 3) printf '%s\n' '{controls}' ;;
-4) printf '%s\n' '{{"id":3,"result":{{"data":[{{"id":"fixture"}}]}}}}' ;;
-5) case "$line" in *'"environments":[]'*) printf '%s\n' '{{"id":4,"result":{{"model":"fixture","cwd":"{cwd}","runtimeWorkspaceRoots":[],"sandbox":{{"type":"readOnly","networkAccess":false}},"approvalPolicy":"never","activePermissionProfile":{{"id":":read-only"}},"threadId":"thread"}}}}' ;; *) printf '%s\n' '{{"id":4,"error":{{"code":-32602,"message":"missing empty environments"}}}}' ;; esac ;;
-6) printf '%s\n' '{inventory}' ;;
-7) printf '%s\n' '{{"id":6,"result":{{"turn":{{"id":"turn"}}}}}}';
+{hook_list}
+{models}) printf '%s\n' '{{"id":{models_id},"result":{{"data":[{{"id":"fixture"}}]}}}}' ;;
+{start}) case "$line" in *'"environments":[]'*) printf '%s\n' '{{"id":{start_id},"result":{{"model":"fixture","cwd":"{cwd}","runtimeWorkspaceRoots":[],"sandbox":{{"type":"readOnly","networkAccess":false}},"approvalPolicy":"never","activePermissionProfile":{{"id":":read-only"}},"threadId":"thread"}}}}' ;; *) printf '%s\n' '{{"id":{start_id},"error":{{"code":-32602,"message":"missing empty environments"}}}}' ;; esac ;;
+{mcp}) printf '%s\n' '{inventory}' ;;
+{turn}) printf '%s\n' '{{"id":{turn_id},"result":{{"turn":{{"id":"turn"}}}}}}';
 printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"thread","turn":{{"id":"turn","status":"completed","items":[{{"type":"agentMessage","id":"answer","text":"research fixture complete"}}]}}}}}}' ;;
 esac; done"#,
-            cwd = scratch()
+            cwd = scratch(),
+            models = 4 + shift,
+            models_id = 3 + shift,
+            start = 5 + shift,
+            start_id = 4 + shift,
+            mcp = 6 + shift,
+            turn = 7 + shift,
+            turn_id = 6 + shift,
         );
         let mut plan = fake_plan();
         plan.args = vec!["-c".into(), script];
@@ -306,13 +348,14 @@ esac; done"#,
         )
         .await;
         persist.flush().await.unwrap();
-        if extra_mcp {
+        if extra_mcp || refused {
+            let inventory = if refused { "hook" } else { "MCP" };
             assert!(
                 result
                     .err()
                     .unwrap()
                     .to_string()
-                    .contains("MCP inventory did not verify")
+                    .contains(&format!("{inventory} inventory did not verify"))
             );
             assert!(store.get(&id).unwrap().runtime_session_id.is_none());
         } else {
@@ -1850,12 +1893,12 @@ async fn historical_pool_command_is_never_pushed() {
     }
 }
 
-/// The memory brief rides on Codex `turn/start` at start, and a native
-/// compaction (`contextCompaction` item plus the older `thread/compacted`
-/// notice) injects it once into the next steering turn. Only content-free
-/// events are recorded.
-#[tokio::test]
-async fn memory_brief_rides_on_start_and_post_compaction_steer() {
+/// Runs one Codex start whose turn reports one compaction twice and then takes a
+/// steer. Returns the start and steer texts Run sent, the recorded
+/// initial-turn digest and the brief events.
+async fn compacting_codex_run(
+    brief: agent_run_adapters::memory_brief::State,
+) -> (String, String, String, Vec<serde_json::Value>) {
     let fixture = common::Home::new();
     let home = fixture.path.as_path();
     let captured = home.join("captured");
@@ -1892,11 +1935,12 @@ async fn memory_brief_rides_on_start_and_post_compaction_steer() {
     request.validate().unwrap();
     let mut store = agent_run_store::fixture::open(home).unwrap();
     let (id, _) = store.admit(&request, &config, &json!({}), None).unwrap();
+    // The steer appears once both reports of the compaction were handled.
     store
         .conn
         .execute_batch(
             "CREATE TRIGGER steer_after_compaction AFTER INSERT ON events \
-             WHEN NEW.kind='memory_brief_v1' AND NEW.data_json LIKE '%\"pending\"%' BEGIN \
+             WHEN NEW.kind='thread/compacted' BEGIN \
              INSERT INTO commands(agent_id,kind,payload_json,state,created_at) \
              VALUES(NEW.agent_id,'steer','{\"text\":\"fixture steer\"}','pending',1.0); END;",
         )
@@ -1909,9 +1953,8 @@ async fn memory_brief_rides_on_start_and_post_compaction_steer() {
     fs::private_dir(&app_home).unwrap();
     let runtime_home = home.join("runtime");
     fs::private_dir(&runtime_home).unwrap();
-    let brief_dir = tempfile::tempdir().unwrap();
     let mut process = Process::spawn(&plan).expect("fake app-server starts");
-    process.memory_brief = crate::memory_brief::printing_state(brief_dir.path());
+    process.memory_brief = brief;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         codex::run(
@@ -1939,13 +1982,6 @@ async fn memory_brief_rides_on_start_and_post_compaction_steer() {
             .unwrap()
             .to_owned()
     };
-    let block = crate::memory_brief::block();
-    let start = text("start");
-    assert_eq!(
-        start,
-        format!("Review the fixture.\n\nfixture task\n\n{block}")
-    );
-    assert_eq!(text("steer"), format!("fixture steer\n\n{block}"));
     let store = agent_run_store::fixture::open(home).unwrap();
     let turn: serde_json::Value = serde_json::from_str(
         &store
@@ -1958,8 +1994,31 @@ async fn memory_brief_rides_on_start_and_post_compaction_steer() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(turn["input_sha256"], fs::sha256(start.as_bytes()));
     let events = crate::memory_brief::brief_events(&store, id.as_str());
+    (
+        text("start"),
+        text("steer"),
+        turn["input_sha256"].as_str().unwrap().to_owned(),
+        events,
+    )
+}
+
+/// The memory brief rides on Codex `turn/start` at start, and a native
+/// compaction (`contextCompaction` item plus the older `thread/compacted`
+/// notice) injects it once into the next steering turn. Only content-free
+/// events are recorded.
+#[tokio::test]
+async fn memory_brief_rides_on_start_and_post_compaction_steer() {
+    let brief_dir = tempfile::tempdir().unwrap();
+    let (start, steer, input_sha256, events) =
+        compacting_codex_run(crate::memory_brief::printing_state(brief_dir.path())).await;
+    let block = crate::memory_brief::block();
+    assert_eq!(
+        start,
+        format!("Review the fixture.\n\nfixture task\n\n{block}")
+    );
+    assert_eq!(steer, format!("fixture steer\n\n{block}"));
+    assert_eq!(input_sha256, fs::sha256(start.as_bytes()));
     let outcomes: Vec<_> = events
         .iter()
         .map(|event| {
@@ -1982,6 +2041,157 @@ async fn memory_brief_rides_on_start_and_post_compaction_steer() {
             .iter()
             .all(|event| !event.to_string().contains("fixture fact"))
     );
+}
+
+/// With Bridge delivery Codex input carries no brief and both triggers are
+/// recorded as delegated, although no Bridge exists here.
+#[tokio::test]
+async fn bridge_delivery_leaves_codex_input_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (start, steer, _, events) =
+        compacting_codex_run(crate::memory_brief::bridge_state(dir.path())).await;
+    assert_eq!(start, "Review the fixture.\n\nfixture task");
+    assert_eq!(steer, "fixture steer");
+    assert_eq!(events, crate::memory_brief::bridge_events());
+    assert!(!dir.path().join("ran").exists());
+}
+
+/// An ordinary home that carries the brief's hook reads the effective native
+/// configuration: a checkout that turns hooks off is recorded as a failed
+/// brief, nothing is delivered another way and the run succeeds. Plugin homes
+/// are covered too.
+#[tokio::test]
+async fn disabled_hooks_of_an_ordinary_home_are_recorded() {
+    for (plugin_free, hooks) in [(true, false), (false, false), (true, true)] {
+        let fixture = common::Home::new();
+        let mut request = fixture.request();
+        request.workdir = PathBuf::from(scratch());
+        let (id, _) = fixture
+            .store()
+            .admit(&request, &fixture.config, &json!({}), None)
+            .unwrap();
+        let mut store = fixture.store();
+        let record = store.get(&id).unwrap();
+        let prep = common::writer::prepare_supervisor(&mut store, &id);
+        let harness = common::writer::Harness::start(&fixture.path);
+        let mut persist = harness.supervisor(&fixture.path, prep, &id).await;
+        let app_home = fixture.path.join("codex-home");
+        fs::private_dir(&app_home).unwrap();
+        let switches = if plugin_free {
+            "[features]\napps = false\nplugins = false\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            app_home.join("config.toml"),
+            format!(
+                "{switches}[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = \"/opt/bridge-hook /run/bridge.sock codex --pull-gen 8\"\n"
+            ),
+        )
+        .unwrap();
+        let reply = json!({"id":2,"result":{"config":{"features":{
+            "plugins":false,"apps":false,"hooks":hooks}}}});
+        let mut process = Process::spawn(&config_read_plan(&reply)).unwrap();
+        let brief_dir = tempfile::tempdir().unwrap();
+        process.memory_brief = crate::memory_brief::bridge_state(brief_dir.path());
+        let runtime_home = fixture.path.join("runtime");
+        fs::private_dir(&runtime_home).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            codex::run(
+                &mut process,
+                &mut persist,
+                &record,
+                &record,
+                &runtime(runtime_home),
+                &profile(),
+                &app_home,
+            ),
+        )
+        .await
+        .expect("finite run")
+        .expect("fake turn succeeds");
+        persist.flush().await.unwrap();
+        drop(process.input.take());
+        process.reap().await;
+        assert_eq!(result.outcome.status, Status::Succeeded);
+        let failed: Vec<_> = crate::memory_brief::brief_events(&store, id.as_str())
+            .into_iter()
+            .filter(|event| event["outcome"] == "failed")
+            .collect();
+        let expected = json!({"version":1,"delivery":"bridge","trigger":"start",
+            "outcome":"failed","bytes":0,"reason":"hooks_disabled","pull_generation":8});
+        let expected = if hooks { vec![] } else { vec![expected] };
+        assert_eq!(failed, expected, "plugin_free={plugin_free} hooks={hooks}");
+    }
+}
+
+/// The configuration read that only the brief's advisory check wants never
+/// fails a launch: an ordinary plugin home whose read is rejected still runs.
+#[tokio::test]
+async fn rejected_advisory_config_read_does_not_fail_the_launch() {
+    let fixture = common::Home::new();
+    let mut request = fixture.request();
+    request.workdir = PathBuf::from(scratch());
+    let (id, _) = fixture
+        .store()
+        .admit(&request, &fixture.config, &json!({}), None)
+        .unwrap();
+    let mut store = fixture.store();
+    let record = store.get(&id).unwrap();
+    assert!(!record.request.explicit_finish);
+    let prep = common::writer::prepare_supervisor(&mut store, &id);
+    let harness = common::writer::Harness::start(&fixture.path);
+    let mut persist = harness.supervisor(&fixture.path, prep, &id).await;
+    let app_home = fixture.path.join("codex-home");
+    fs::private_dir(&app_home).unwrap();
+    std::fs::write(
+        app_home.join("config.toml"),
+        "[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = \"/opt/bridge-hook /run/bridge.sock codex --pull-gen 8\"\n",
+    )
+    .unwrap();
+    let mut process = Process::spawn(&config_read_plan(
+        &json!({"id":2,"error":{"code":-32603,"message":"fixture rejection"}}),
+    ))
+    .unwrap();
+    let runtime_home = fixture.path.join("runtime");
+    fs::private_dir(&runtime_home).unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        codex::run(
+            &mut process,
+            &mut persist,
+            &record,
+            &record,
+            &runtime(runtime_home),
+            &profile(),
+            &app_home,
+        ),
+    )
+    .await
+    .expect("finite run")
+    .expect("advisory read cannot fail the launch");
+    persist.flush().await.unwrap();
+    drop(process.input.take());
+    process.reap().await;
+    assert_eq!(result.outcome.status, Status::Succeeded);
+}
+
+/// [`fake_plan`] answering a `config/read` with `reply` before the roster,
+/// which shifts every later request by one.
+fn config_read_plan(reply: &serde_json::Value) -> LaunchPlan {
+    let mut plan = fake_plan();
+    plan.args[1] = plan.args[1]
+        .replace("\"id\":4,", "\"id\":5,")
+        .replace("\"id\":3,", "\"id\":4,")
+        .replace("\"id\":2,", "\"id\":3,")
+        .replace("5) printf", "6) printf")
+        .replace("4) case", "5) case")
+        .replace(
+            " 3) printf",
+            &format!(" 3) printf '%s\\n' '{reply}' ;; 4) printf"),
+        );
+    plan
 }
 
 /// Emits one spawned child thread inside the root turn: the spawn call, the

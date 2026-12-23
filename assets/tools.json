@@ -217,7 +217,7 @@
     }
   },
   {
-    "description": "Durably steer an active capable agent.",
+    "description": "Durably steer an active capable agent. Returns a receipt with the command state; repeat the call with the same nonempty request_id and identical text to read the current receipt, including result once known, without a second instruction. Without a key each call adds an instruction. result.accepted is true when delivered, false when provably not delivered, null when unknown; an unknown instruction is never sent again.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -227,6 +227,12 @@
         },
         "text": {
           "type": "string"
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

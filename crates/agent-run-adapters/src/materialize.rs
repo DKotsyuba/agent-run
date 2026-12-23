@@ -511,6 +511,9 @@ struct ProviderAssets<'a> {
     config_sha256: &'a str,
     opencode: Option<&'a super::provider::OpenCodeProviderSeal>,
     worker_instructions: Option<&'a str>,
+    /// Rendered memory-brief hook a restricted home keeps (see
+    /// [`super::provider::pull_hook`]).
+    pull_hook: Option<&'a agent_run_config::config::Hook>,
 }
 
 /// Seals provider-specific native settings (including optional Codex telemetry) and launch metadata into
@@ -536,6 +539,7 @@ pub(crate) fn materialize_provider(
     worker_instructions: Option<&str>,
     admitted_skills: &[ResolvedSkill],
     managed: Option<&super::managed_role::Selection>,
+    pull_hook: Option<&agent_run_config::config::Hook>,
     codex_otel: Option<&agent_run_config::provider_config::CodexOtel>,
 ) -> Result<(Snapshot, String)> {
     materialize_with_provider(
@@ -551,6 +555,7 @@ pub(crate) fn materialize_provider(
             config_sha256,
             opencode,
             worker_instructions,
+            pull_hook,
         }),
         Some(admitted_skills),
         managed,
@@ -698,18 +703,24 @@ fn materialize_with_provider(
     crate::validate_role(runtime, profile)?;
     let research = profile.research_tools_only();
     let mut restricted = runtime.clone();
+    // Bridge delivers the memory brief at SessionStart, also to restricted homes.
+    let pull_hook = provider.as_ref().and_then(|provider| provider.pull_hook);
+    let is_pull_hook = |hook: &agent_run_config::config::Hook| {
+        pull_hook.is_some_and(|pull| super::managed_role::is_bridge_hook(hook, pull))
+    };
     if research {
         // Plugin assets/hooks cannot reintroduce command or MCP capabilities.
         restricted.plugins.clear();
-        restricted.hooks.clear();
+        restricted.hooks.retain(is_pull_hook);
     }
     if let Some(selection) = managed_selection {
-        // A managed home carries exactly the selected Pool Bridge hook; every
-        // other harness hook (for example a pool-leader's) is ordinary-only.
-        restricted
-            .hooks
-            .retain(|hook| super::managed_role::is_bridge_hook(hook, &selection.bridge_hook));
-        if restricted.hooks.len() != 1 {
+        // A managed home carries exactly the selected Pool Bridge hook and the
+        // memory-brief hook, if any; every other harness hook (for example a
+        // pool-leader's) is ordinary-only.
+        restricted.hooks.retain(|hook| {
+            is_pull_hook(hook) || super::managed_role::is_bridge_hook(hook, &selection.bridge_hook)
+        });
+        if restricted.hooks.len() != 1 + usize::from(pull_hook.is_some()) {
             return Err(invalid("managed Bridge hook is unqualified"));
         }
     }
@@ -818,6 +829,18 @@ fn materialize_with_provider(
         mcp.insert(name.clone(), entry);
     }
     let mut hooks = super::plugins::hook_groups(runtime, &plugins.roots)?;
+    // A managed home's only `SessionStart` hook is the memory brief's.
+    if managed {
+        for group in hooks
+            .get_mut("SessionStart")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            group["hooks"][0]["timeout"] =
+                json!(super::managed_role::MANAGED_BRIEF_HOOK_TIMEOUT_SECS);
+        }
+    }
     if kind == Adapter::Codex && !research {
         let trusted = profile
             .mcp
@@ -1049,7 +1072,7 @@ fn materialize_with_provider(
             if research {
                 // Native controls override only this frozen research snapshot.
                 let controls: toml::Table =
-                    serde_json::from_value(super::codex::research_settings())?;
+                    serde_json::from_value(super::codex::research_settings(pull_hook.is_some()))?;
                 doc.extend(controls);
             }
             if let Some(selection) = managed_selection {
@@ -1176,6 +1199,7 @@ fn materialize_with_provider(
         config_sha256,
         opencode,
         worker_instructions,
+        pull_hook: _,
     }) = provider
     {
         let mut launch = json!({

@@ -18,6 +18,24 @@ pub fn is_secret_name(name: &str) -> bool {
     SECRET_NAME.is_match(name)
 }
 
+/// Returns text without terminal control sequences and other control characters.
+///
+/// Agent Bridge refuses such characters. A lone carriage return, as progress bars
+/// print it, becomes a line break; tabs and line breaks stay.
+pub fn plain_text(text: &str) -> String {
+    static SEQUENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:\x1B\[|\x{9B})[0-?]*[ -/]*[@-~]?|(?:\x1B\]|\x{9D})[^\x07\x1B\x{9C}\n]*(?:\x07|\x1B\\|\x{9C})?|\x1B[ -/]*[0-~]?",
+        )
+        .expect("fixed terminal sequences")
+    });
+    SEQUENCE
+        .replace_all(text, "")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "")
+}
+
 /// Replaces known literal secrets and string JSON values under secret-shaped keys.
 ///
 /// The redactor intentionally leaves numeric token-count and cost fields

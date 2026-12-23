@@ -14,7 +14,7 @@ use crate::{
     state::Store,
     verify,
 };
-use agent_run_config::role_plan::ResolvedRolePlan;
+use agent_run_config::{provider_config::BriefDelivery, role_plan::ResolvedRolePlan};
 use agent_run_domain::catalog::{AccountId, HarnessId};
 use agent_run_store::{ops, writer::StoreReader};
 use rusqlite::OptionalExtension;
@@ -1343,7 +1343,7 @@ pub async fn relocate_retained_home_on<B: crate::runtime_storage::LayoutBackend>
             .and_then(serde_json::Value::as_str)
             .map(std::path::PathBuf::from)
     });
-    let identity = match ProviderLaunchIdentity::read(&row) {
+    let identity = match ProviderLaunchIdentity::read_launch(&row, &store.reader().conn) {
         Ok(identity) => identity,
         Err(error) => return Ok(skip(recorded_home.as_deref(), error.to_string())),
     };
@@ -1433,7 +1433,8 @@ pub async fn consolidate_retained_native_on<B: crate::runtime_storage::LayoutBac
         .reader()
         .get(agent)
         .map_err(|error| error.to_string())?;
-    let identity = ProviderLaunchIdentity::read(&row).map_err(|error| error.to_string())?;
+    let identity = ProviderLaunchIdentity::read_launch(&row, &store.reader().conn)
+        .map_err(|error| error.to_string())?;
     let Some(runtime_home) = identity.runtime_home.clone() else {
         return Err("recorded identity has no sealed runtime home".into());
     };
@@ -1682,7 +1683,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         return cancelled_before_spawn(id, store).await;
     }
     let mut row = store.get(id)?;
-    let mut identity = ProviderLaunchIdentity::read(&row)?;
+    let mut identity = ProviderLaunchIdentity::read_launch(&row, &store.conn)?;
     let app_home = match &identity.system_route {
         Some(route) => {
             let private_home = system_private_home(route)?;
@@ -2044,6 +2045,23 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &planned.role,
             row.request.explicit_finish,
         )?;
+        // Bridge delivers this worker's memory brief or nobody does, so a launch
+        // without the SessionStart hook, or with one that would silently ignore
+        // the Pull generation, is refused. Checked per attempt: the program
+        // behind a frozen path can change.
+        let pull_hook =
+            adapters::provider::pull_hook(&config, identity.authority.harness, &planned.role)?;
+        if config.memory_brief.delivery == BriefDelivery::Bridge
+            && let Some(hook) = &pull_hook
+        {
+            let id = identity.authority.harness;
+            let hook = std::path::PathBuf::from(&hook.command[0]);
+            tokio::task::spawn_blocking(move || {
+                adapters::memory_brief::check_pull_support(&hook, id)
+            })
+            .await
+            .map_err(|_| Error::Runtime("Bridge hook check did not complete".into()))??;
+        }
         #[cfg(not(target_os = "linux"))]
         if managed_selection.is_some() {
             return Err(Error::Unsupported(
@@ -2275,6 +2293,21 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             &planned.profile,
             owner_supported,
         );
+        let input_setting = crate::worker_input::setting(
+            &store.conn,
+            id,
+            home,
+            &identity.provider_config,
+            identity.system_route.is_some(),
+        )?;
+        crate::worker_input::fix_route(
+            store,
+            id,
+            input_setting,
+            managed_selection.is_some(),
+            &mut planned.launch.environment,
+        )
+        .await?;
         // A selected managed launch always gets its own v2 address at exec.
         // Missing local IPC settings fail before the journal's spawn claim.
         // The Bridge route/build is pinned from the current configuration at
@@ -2454,7 +2487,9 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
         let memory_brief = if identity.authority.harness == HarnessId::OpenCode {
             adapters::memory_brief::State::default()
         } else {
-            let config = (*identity.provider_config.memory_brief).clone();
+            let mut config = (*identity.provider_config.memory_brief).clone();
+            // Events name the generation only when this launch carries it.
+            config.pull_generation = config.pull_generation.filter(|_| pull_hook.is_some());
             let workdir = row.request.workdir.clone();
             tokio::task::spawn_blocking(move || crate::memory_brief::prepare(&config, &workdir))
                 .await
@@ -2597,6 +2632,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                     let managed = crate::codex::ManagedCodexRole {
                         pre_tool_use: &hooks["PreToolUse"],
                         permission_request: &hooks["PermissionRequest"],
+                        session_start: &hooks["SessionStart"],
                         hook_state: &hooks["state"],
                         inventory: &selection.inventory,
                         selection,

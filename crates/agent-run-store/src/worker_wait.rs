@@ -364,6 +364,7 @@ impl Store<'_> {
                 &item.attempt,
                 &digest,
                 &text,
+                crate::worker_input::InputKind::Wait,
                 at,
             )?);
         }

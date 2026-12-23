@@ -640,9 +640,33 @@ fn collect_ids(value: &Value, field: &str, ids: &mut BTreeSet<String>) -> Result
     Ok(())
 }
 
+/// Records one failed quiet binding in the existing bounded log, for a host
+/// session that must not see it. Only the confirmation diagnostic built by
+/// `loud` is kept as text; any other error is reduced to closed metadata.
+/// With no configured sink (operator mode), or when the log drops the record
+/// (level, size, busy or unusable file), it goes to stderr instead.
+pub fn log_failure(error: &Error) {
+    let mut metadata = crate::supervisor::execution_error_metadata(error);
+    metadata["stage"] = json!("hook_bind");
+    let message = error.public().message;
+    if message.starts_with(LOUD_PREFIX) {
+        metadata["message"] = json!(message);
+    }
+    let message = format!("hook_bind_failed {metadata}");
+    let logged = crate::logging::configured()
+        .is_some_and(|logger| logger.log(crate::logging::Level::Warning, &message));
+    if !logged {
+        // A closed stderr must not turn the quiet hook into a failure.
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{message}\n"));
+    }
+}
+
+/// Start of every diagnostic built by [`loud`].
+const LOUD_PREFIX: &str = "agent-run: chat notification is NOT confirmed for ";
+
 /// Formats the required host-visible notification-confirmation failure.
 pub(crate) fn loud(agent_id: &str, reason: &(impl std::fmt::Display + ?Sized)) -> Error {
     Error::Runtime(format!(
-        "agent-run: chat notification is NOT confirmed for {agent_id}: {reason}. The agent may still be running; keep this turn alive and recover with agent-run bind."
+        "{LOUD_PREFIX}{agent_id}: {reason}. The agent may still be running; keep this turn alive and recover with agent-run bind."
     ))
 }

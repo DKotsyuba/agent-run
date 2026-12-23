@@ -1,4 +1,9 @@
-//! Delivery of the project memory brief through Run's own native input.
+//! Per-attempt handling of the project memory brief.
+//!
+//! With `[memory_brief] delivery = "bridge"` Agent Bridge delivers the brief
+//! through the worker's `SessionStart` hook and this module only records that
+//! the path was delegated. The rest describes the legacy `run` delivery, which
+//! is removed once every deployment has switched.
 //!
 //! Run already owns each worker's native input (Claude Code stream-json stdin,
 //! Codex app-server `turn/start`/`turn/steer`), so the brief rides on input Run
@@ -11,7 +16,7 @@
 use crate::{domain::AgentId, persist::Persist, state::Record};
 use agent_run_adapters::{
     io::Process,
-    memory_brief::{EVENT, State, Trigger, pending_event},
+    memory_brief::{EVENT, State, Trigger},
 };
 
 /// Start for a fresh native session, resume for a continued one.
@@ -43,13 +48,28 @@ pub(crate) async fn take(
     decision.block
 }
 
-/// Marks an observed native compaction; the first mark before the next turn
-/// records a pending event.
-pub(crate) async fn compaction(process: &mut Process, store: &mut Persist, id: &AgentId) {
-    if process.memory_brief.note_compaction() {
+/// Durably records that the launch's brief hook failed or cannot run
+/// (`reason`, see [`State::hook_failure`]). The brief is not delivered another
+/// way and the run continues.
+pub(crate) async fn hook_failed(
+    process: &mut Process,
+    store: &mut Persist,
+    record: &Record,
+    trigger: Trigger,
+    reason: &str,
+) {
+    if let Some(event) = process.memory_brief.hook_failure(trigger, reason) {
         let _ = process
-            .observing(store.event(id, EVENT, &pending_event()))
+            .observing(store.event_durable(&record.id, EVENT, &event))
             .await;
+    }
+}
+
+/// Marks an observed native compaction; the first mark before the next turn
+/// records a pending event, or a delegated one when Bridge delivers.
+pub(crate) async fn compaction(process: &mut Process, store: &mut Persist, id: &AgentId) {
+    if let Some(event) = process.memory_brief.note_compaction() {
+        let _ = process.observing(store.event(id, EVENT, &event)).await;
     }
 }
 
@@ -75,9 +95,10 @@ pub(crate) fn append(text: &str, block: &str) -> String {
     format!("{text}\n\n{block}")
 }
 
-/// Configures the attempt's brief from provider configuration and fetches
-/// the initial brief before the engine is spawned. Blocking for at most the
-/// configured timeout; any failure is retained as a skip.
+/// Configures the attempt's brief from frozen provider configuration and, for
+/// Run delivery, fetches the initial brief before the engine is spawned.
+/// Blocking for at most the configured timeout; any failure is retained as a
+/// skip.
 pub(crate) fn prepare(
     config: &agent_run_config::provider_config::MemoryBrief,
     workdir: &std::path::Path,

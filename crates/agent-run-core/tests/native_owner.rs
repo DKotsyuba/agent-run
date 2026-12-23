@@ -5,11 +5,15 @@ use agent_run_adapters::{
     io::Process,
     native_owner::{self, Request},
 };
-use agent_run_core::{native_owner::refusal, stream};
+use agent_run_core::{
+    native_owner::{InputEnd, InputStart, begin_input, finish_input, refusal},
+    stream,
+};
 use agent_run_domain::{
     domain::Status,
     worker::{FinishRequest, FinishStatus},
 };
+use agent_run_store::worker_input::{self, WriteStart};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::{
@@ -195,6 +199,7 @@ sleep 1
             native_pid: leader.pid as u32,
             native_start_time: leader.birth.floor() as u64,
             wake_only: true,
+            source: None,
         };
         let mut mismatch = request.clone();
         mismatch.call_id = "wrong-actor".into();
@@ -296,7 +301,7 @@ async fn codex_owner_uses_logical_authority_with_native_model_and_task() {
     let harness = common::writer::Harness::start(&home.path);
     let mut persist = harness.supervisor(&home.path, prep, &id).await;
     let (environment, channel, socket_home) = owner_environment();
-    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::finish_tools_json(false)
+    let tools: serde_json::Map<String, Value> = agent_run_domain::worker::wait_tools_json()
         .into_iter()
         .map(|tool| (tool["name"].as_str().unwrap().into(), json!({})))
         .collect();
@@ -355,6 +360,7 @@ esac; done"#
             native_pid: leader.pid as u32,
             native_start_time: leader.birth.floor() as u64,
             wake_only: true,
+            source: None,
         };
         let mut connection = send(&socket, &request).await;
         let accepted = reply(&mut connection).await;
@@ -498,6 +504,7 @@ async fn owner_lifetime_and_durable_phase_refuse_before_effect() {
         native_pid: leader.pid as u32,
         native_start_time: leader.birth.floor() as u64,
         wake_only: true,
+        source: None,
     };
     let _stream = send(&socket, &request).await;
     let mut call = native_owner::Owner::receive(&mut owner).await;
@@ -754,6 +761,7 @@ if read unexpected; then printf 'duplicate\n' >> effect; fi"#
             native_pid: leader.pid as u32,
             native_start_time: leader.birth.floor() as u64,
             wake_only: true,
+            source: None,
         };
         let mut stream = UnixStream::connect(&socket).await.unwrap();
         let bytes = serde_json::to_vec(&call).unwrap();
@@ -849,4 +857,363 @@ if read unexpected; then printf 'duplicate\n' >> effect; fi"#
     assert!(proof.confirmed && proof.group_gone && proof.descendants_gone == Some(true));
     process.reap().await;
     channel.abort();
+}
+
+/// Answers the next owner request the way a Claude loop does: one stdin frame per
+/// allowed write. With `finish` false the loop stops after the write, as a crash does.
+async fn serve_input(
+    process: &mut Process,
+    persist: &mut agent_run_core::persist::Persist,
+    row: &agent_run_core::state::Record,
+    owner: &mut Option<native_owner::Owner>,
+    finish: bool,
+) {
+    let call = native_owner::Owner::receive(owner).await;
+    let started = begin_input(process, persist, row, &call, Some("s"), false, false).await;
+    let command = match started {
+        InputStart::Answer(reply) => return call.answer(reply),
+        InputStart::Write { instruction } => instruction.map(|own| own.command),
+    };
+    process
+        .send(&json!({"text":call.request.text}))
+        .await
+        .unwrap();
+    if !finish {
+        return;
+    }
+    let id = call.request.call_id.clone();
+    let end = InputEnd::Written { native_id: "frame" };
+    let reply = finish_input(process, persist, row, &id, command, end, None, Vec::new())
+        .await
+        .unwrap();
+    call.answer(reply);
+}
+
+/// A running worker of a Bridge launch with a live owner socket and two steers
+/// handed to Bridge. Its harness is a process that copies stdin to a file.
+struct Carrier {
+    /// Private store home.
+    home: common::Home,
+    /// Execution row.
+    row: agent_run_core::state::Record,
+    /// Harness process.
+    process: Process,
+    /// Private writer.
+    _harness: common::writer::Harness,
+    /// The supervisor's store access.
+    persist: agent_run_core::persist::Persist,
+    /// Owner socket path.
+    socket: std::path::PathBuf,
+    /// Directory of the socket.
+    _socket_home: tempfile::TempDir,
+    /// Peer of the protected channel.
+    channel: tokio::task::JoinHandle<()>,
+    /// Bridge events of the two steers.
+    events: Vec<String>,
+}
+
+impl Carrier {
+    /// Starts the worker and hands the steers over.
+    async fn start() -> Self {
+        let home = common::Home::new();
+        let mut req = home.request();
+        req.explicit_finish = true;
+        let mut store = home.store();
+        let (id, _) = store.admit(&req, &home.config, &json!({}), None).unwrap();
+        store.conn.execute("INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active) VALUES('attempt',?,1,'running','{}',100,1)",[id.as_str()]).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE agents SET status='running' WHERE id=?",
+                [id.as_str()],
+            )
+            .unwrap();
+        store
+            .issue_worker_capability(&id, "attempt", TOKEN, 100.)
+            .unwrap();
+        store.begin_worker_lifecycle(&id, "attempt", 100.).unwrap();
+        store
+            .event(&id, worker_input::ROUTE_EVENT, &json!({"route":"bridge"}))
+            .unwrap();
+        for text in ["first", "second"] {
+            store.enqueue(&id, "steer", &json!({"text":text})).unwrap();
+        }
+        let row = store.get(&id).unwrap();
+        let (mut environment, channel, socket_home) = owner_environment();
+        environment.insert(
+            native_owner::FEATURES.into(),
+            native_owner::ACTIVE_INPUT.into(),
+        );
+        let log = home.path.join("stdin");
+        let process = Process::spawn(&LaunchPlan {
+            binary: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "exec cat > \"$0\"".into(),
+                log.to_str().unwrap().into(),
+            ],
+            cwd: home.path.clone(),
+            environment,
+            initial_input: None,
+        })
+        .unwrap();
+        let leader = process.owner.leader.clone().unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE attempts SET process_identity=?,process_birth_time=? WHERE id='attempt'",
+                rusqlite::params![leader.token, leader.birth],
+            )
+            .unwrap();
+        let prep = common::writer::prepare_supervisor(&mut store, &id);
+        drop(store);
+        let harness = common::writer::Harness::start(&home.path);
+        let mut persist = harness.supervisor(&home.path, prep, &id).await;
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            let (command, _, payload) = persist.claim_command(&id).await.unwrap().unwrap();
+            let text = payload["text"].as_str().unwrap();
+            assert!(
+                persist
+                    .hand_over_command(&id, command, worker_input::InputKind::Steer, text, None)
+                    .await
+                    .unwrap()
+            );
+            events.push(worker_input::event_id(&id, command));
+        }
+        let socket = socket_home
+            .path()
+            .read_dir()
+            .unwrap()
+            .filter_map(|x| x.ok())
+            .map(|x| x.path().join("o.sock"))
+            .find(|x| x.exists())
+            .unwrap();
+        Self {
+            home,
+            row,
+            process,
+            _harness: harness,
+            persist,
+            socket,
+            _socket_home: socket_home,
+            channel,
+            events,
+        }
+    }
+
+    /// One active request for `event`, as Bridge sends it.
+    fn request(&self, call: &str, producer: &str, event: &str, text: &str) -> Request {
+        let leader = self.process.owner.leader.as_ref().unwrap();
+        Request {
+            thread_id: "s".into(),
+            call_id: call.into(),
+            text: text.into(),
+            native_pid: leader.pid as u32,
+            native_start_time: leader.birth.floor() as u64,
+            wake_only: false,
+            source: Some(native_owner::Source {
+                producer: producer.into(),
+                event_id: event.into(),
+                scope: (producer == "agent-run").then(|| worker_input::scope(&self.row.id)),
+            }),
+        }
+    }
+
+    /// Current receipt of one steer.
+    fn receipt(&self, command: i64) -> Value {
+        worker_input::receipt(&self.persist.conn, &self.row.id, command).unwrap()
+    }
+
+    /// Makes the store refuse every change of a command result, or accept it again.
+    fn refuse_results(&self, refuse: bool) {
+        let sql = if refuse {
+            "CREATE TRIGGER refuse_results BEFORE UPDATE OF result_json ON commands \
+             BEGIN SELECT RAISE(ABORT,'refused'); END"
+        } else {
+            "DROP TRIGGER refuse_results"
+        };
+        self.home.store().conn.execute_batch(sql).unwrap();
+    }
+
+    /// Closes stdin and returns everything the harness was sent.
+    async fn sent(mut self) -> String {
+        self.process.input.take();
+        self.process.reap().await;
+        self.channel.abort();
+        std::fs::read_to_string(self.home.path.join("stdin")).unwrap()
+    }
+}
+
+/// Active input enters a running turn, and one Bridge event is written once: a
+/// repeated delivery gets the stored outcome, a delivery after a crash between
+/// the write and its result is unknown, and foreign events never reach stdin.
+#[tokio::test]
+async fn active_input_writes_each_event_once() {
+    let mut carrier = Carrier::start().await;
+    let mut owner = carrier.process.native_owner.take();
+    let foreign = "agent-run.input:ag-20261018-000000-0123456789:1";
+    for (call, finish, state, reason) in [
+        (
+            carrier.request("a", "agent-run", &carrier.events[0], "one"),
+            true,
+            "written",
+            None,
+        ),
+        (
+            carrier.request("b", "agent-run", &carrier.events[0], "one"),
+            true,
+            "written",
+            None,
+        ),
+        (
+            carrier.request("c", "agent-run", &carrier.events[1], "two"),
+            false,
+            "unknown",
+            Some("native_uncertain"),
+        ),
+        (
+            carrier.request("d", "agent-run", &carrier.events[1], "two"),
+            true,
+            "unknown",
+            Some("native_uncertain"),
+        ),
+        (
+            carrier.request("e", "agent-run", foreign, "old"),
+            true,
+            "known_unsent",
+            Some("actor_mismatch"),
+        ),
+        (
+            carrier.request("f", "other", &carrier.events[1], "forged"),
+            true,
+            "known_unsent",
+            Some("invalid_request"),
+        ),
+        (
+            carrier.request("g", "agent-pool", "chat-1", "three"),
+            true,
+            "written",
+            None,
+        ),
+    ] {
+        let mut stream = send(&carrier.socket, &call).await;
+        let (process, persist) = (&mut carrier.process, &mut carrier.persist);
+        serve_input(process, persist, &carrier.row, &mut owner, finish).await;
+        let receipt = reply(&mut stream).await;
+        assert_eq!(receipt["state"], state, "{}", call.call_id);
+        assert_eq!(receipt["reason"].as_str(), reason, "{}", call.call_id);
+    }
+    let first = carrier.receipt(1);
+    assert_eq!(first["result"]["accepted"], true);
+    assert_eq!(first["result"]["evidence"], "stdin_written");
+    // The second write left no result; its repeat ended it, so later steers go on.
+    assert_eq!(
+        carrier.receipt(2)["result"],
+        json!({"accepted":null,"reason":"write_interrupted"})
+    );
+    assert_eq!(
+        carrier.sent().await,
+        "{\"text\":\"one\"}\n{\"text\":\"two\"}\n{\"text\":\"three\"}\n"
+    );
+}
+
+/// Nothing is written while the carrier or the store refuses, and the instruction
+/// stays open for Bridge's next attempt.
+#[tokio::test]
+async fn refused_input_writes_nothing_and_stays_open() {
+    let mut carrier = Carrier::start().await;
+    let mut owner = carrier.process.native_owner.take();
+    let mut wrong_session = carrier.request("session", "agent-run", &carrier.events[0], "one");
+    wrong_session.thread_id = "other".into();
+    let store_down = carrier.request("store", "agent-run", &carrier.events[0], "one");
+    let healthy = carrier.request("healthy", "agent-run", &carrier.events[0], "one");
+    for (call, refuse, state) in [
+        (wrong_session, false, "known_unsent"),
+        (store_down, true, "known_unsent"),
+        (healthy, false, "written"),
+    ] {
+        if refuse {
+            carrier.refuse_results(true);
+        }
+        let mut stream = send(&carrier.socket, &call).await;
+        let (process, persist) = (&mut carrier.process, &mut carrier.persist);
+        serve_input(process, persist, &carrier.row, &mut owner, true).await;
+        assert_eq!(reply(&mut stream).await["state"], state, "{}", call.call_id);
+        if refuse {
+            carrier.refuse_results(false);
+        }
+        let open = carrier.receipt(1).get("result").is_none();
+        assert_eq!(open, state != "written", "{}", call.call_id);
+    }
+    assert_eq!(carrier.sent().await, "{\"text\":\"one\"}\n");
+}
+
+/// A write the harness refused stays with Bridge and may be written again. An
+/// uncertain write is stored as unknown, never as delivered. A result that cannot
+/// be stored is an error, which ends the run.
+#[tokio::test]
+async fn write_outcomes_are_stored_as_they_are() {
+    let mut carrier = Carrier::start().await;
+    let id = carrier.row.id.clone();
+    let scope = worker_input::scope(&id);
+    let steps = [
+        (1, InputEnd::Rejected, "known_unsent", None),
+        (1, InputEnd::Unsent, "known_unsent", None),
+        (
+            1,
+            InputEnd::Unknown {
+                reason: "native_uncertain",
+            },
+            "unknown",
+            Some(json!({"accepted":null,"reason":"native_uncertain"})),
+        ),
+    ];
+    for (command, end, state, result) in steps {
+        let event = carrier.events[0].clone();
+        let started = carrier
+            .persist
+            .begin_command_write(&id, &event, Some(&scope))
+            .await
+            .unwrap();
+        assert!(matches!(started, WriteStart::Started { .. }), "{started:?}");
+        let (process, persist) = (&mut carrier.process, &mut carrier.persist);
+        let reply = finish_input(
+            process,
+            persist,
+            &carrier.row,
+            "call",
+            Some(command),
+            end,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.state, state);
+        assert_eq!(carrier.receipt(command).get("result"), result.as_ref());
+    }
+    let event = carrier.events[1].clone();
+    carrier
+        .persist
+        .begin_command_write(&id, &event, Some(&scope))
+        .await
+        .unwrap();
+    carrier.refuse_results(true);
+    let (process, persist) = (&mut carrier.process, &mut carrier.persist);
+    let end = InputEnd::Unknown {
+        reason: "native_uncertain",
+    };
+    let stored = finish_input(
+        process,
+        persist,
+        &carrier.row,
+        "call",
+        Some(2),
+        end,
+        None,
+        Vec::new(),
+    );
+    assert!(stored.await.is_err());
+    assert_eq!(carrier.sent().await, "");
 }

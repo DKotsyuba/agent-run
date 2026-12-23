@@ -72,6 +72,7 @@ pub mod transcript_exact;
 /// Authenticated, bounded worker reports and their durable outbox rows.
 pub mod worker;
 pub mod worker_finish;
+pub mod worker_input;
 /// Declared worker waits and harness background-task facts for idle health.
 pub mod worker_wait;
 /// Writer lease, fences, nested write scopes and read-only handles.
@@ -1292,11 +1293,23 @@ impl Store<'_> {
     pub fn backfill_run_stats(&mut self) -> Result<(usize, usize)> {
         run_stats::backfill(self)
     }
+    /// Records one `cancel` or `steer` for an execution and returns its receipt.
+    ///
+    /// A steer payload may carry a `request_id`. Repeating it with the same text
+    /// returns the first command's current receipt, also after the worker ended;
+    /// repeating it with other text is [`Error::Conflict`]. A new steer is refused
+    /// once the execution is terminal, its finish was accepted, or its text does
+    /// not fit the input route fixed at launch.
     pub fn enqueue(&mut self, id: &AgentId, kind: &str, payload: &Value) -> Result<Value> {
         if !["cancel", "steer"].contains(&kind) {
             return Err(invalid("unknown command kind"));
         }
         let tx = crate::writer::WriteTx::begin(&self.conn)?;
+        if kind == "steer"
+            && let Some(receipt) = worker_input::replay_steer(&tx, id, payload)?
+        {
+            return Ok(receipt);
+        }
         let row = tx
             .query_row(
                 "SELECT * FROM agents WHERE id=?",
@@ -1369,10 +1382,18 @@ impl Store<'_> {
             WHERE t.agent_id=? AND t.ownership_active=1 AND l.finish_json IS NOT NULL)",[id.as_str()],|r|r.get::<_,bool>(0))? {
             return Err(invalid("finish already accepted; use resume with the same agent_id after the execution ends"));
         }
+        if kind == "steer" {
+            worker_input::check_steer(&tx, id, payload)?;
+        }
         tx.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at) VALUES(?,?,?,'pending',?)",params![target.as_str(),kind,serde_json::to_string(payload)?,now()])?;
         let cid = tx.last_insert_rowid();
+        let receipt = if kind == "steer" {
+            worker_input::receipt(&tx, id, cid)?
+        } else {
+            json!({"command_id":cid,"agent_id":id,"kind":kind,"state":"pending"})
+        };
         tx.commit()?;
-        Ok(json!({"command_id":cid,"agent_id":id,"kind":kind,"state":"pending"}))
+        Ok(receipt)
     }
     pub fn cancel_pending(&self, id: &AgentId) -> Result<bool> {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE agent_id=? AND kind='cancel' AND state IN ('pending','claimed'))",[id.as_str()],|r|r.get(0))?)

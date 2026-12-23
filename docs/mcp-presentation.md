@@ -18,8 +18,12 @@ unchanged and tests account explicitly for the reviewed compatibility deltas.
 
 Read tools declare read-only hints. Start/resume do not claim unconditional
 idempotency: use the same nonempty request_id and unchanged arguments for an
-identical retry. Steer is additive but repeated calls can enqueue additional
-commands. Cancel is destructive and is not declared unconditionally idempotent.
+identical retry. Steer is additive: the same request_id and text return the first
+command's current receipt, and calls without one enqueue additional commands.
+Steer returns once the command is stored, not once the worker has it. The
+receipt's `route` names who delivers it; repeating the same request_id reads the
+outcome, and `accepted:null` means the worker may have received the text.
+Cancel is destructive and is not declared unconditionally idempotent.
 Worker reports require a request key scoped to their immutable run context.
 Hints are descriptive, never authorization.
 

@@ -108,6 +108,15 @@ resumes the same sessions and reports each outcome. An unconfirmed continuation
 is reported as unknown after 60 seconds. Cancelled or previously finished
 agents are not resumed.
 
+Workers launched with `delivery.bridge.worker_input = "bridge"` get the restart
+marker through Agent Bridge. If such a worker runs and Bridge does not answer,
+the command refuses to begin. Start Bridge first, or add `--force` to restart
+anyway: those workers are then interrupted after the intervals above without
+having been told, and resume afterwards. A worker whose earlier instructions
+Bridge still has to drop is resumed only once Bridge answers; the restart retries
+within its resume window and otherwise reports the refusal, and a later `resume`
+can continue it.
+
 The existing Bridge delivery policy handles restart notices. Before stopping
 workers, the broker allows up to 10 seconds for queued warnings to be attempted;
 an unavailable dispatcher cannot block restart indefinitely. Bridge custody
@@ -747,16 +756,39 @@ failure, delivery and answer facts), never reprinting a page whose only
 movement is observation time. Ctrl-C ends the viewer only; supervised agents
 keep running, and a closed output pipe terminates the process.
 
-Durable steering outcomes are truthful about evidence. `steer` still queues
-one command and returns the same acknowledgement; the command's recorded
-outcome distinguishes a correlated native reply (`accepted:true` — the
+`steer` queues one command and returns its receipt:
+`{command_id, agent_id, kind, state, route}`, plus `result` once the command is
+completed. An instruction Agent Bridge has not taken yet is `pending`; `waiting`
+then says why: `waiting_for_session` or `bridge_unavailable`. `route` is `direct` when the supervisor writes to the harness,
+`direct_no_carrier` when it does so because the launch has no session Bridge can
+address, `bridge` when Agent Bridge delivers, and null until the launch has
+fixed it. The optional `request_id` makes the call safe to repeat: the same id
+and text return the first command's current receipt, also after the worker ended
+or was resumed, and the same id with other text returns `RequestConflict`. This
+is also how a caller reads the outcome. Without `request_id` every call adds an
+instruction. On the `bridge` route text is limited to 64 KiB without control
+characters other than newline, carriage return and tab. Once the launch has
+fixed that route, other text is refused before it is stored; text queued earlier
+is stored, and its command ends with `accepted:false`, `refused` and the cause
+in `detail` when the supervisor takes it.
+
+Durable steering outcomes are truthful about evidence. The command's recorded
+result distinguishes a correlated native reply (`accepted:true` — the
 engine accepted the input, which is not a claim the model consumed it), a
 correlated native rejection (`accepted:false`, `native_rejected`), a refusal
 to send under bounded backlog pressure (`accepted:false`,
 `backlog_pressure_unsent` — provably nothing was written), and every bounded
 end after a possible write (`accepted:null` with the finite reason, e.g.
 `uncertain_timeout` or `uncertain_backlog_pressure` — the input may have been
-taken). Interleaved engine notifications are never dropped to make room for
+taken). On the `bridge` route `reason` also names an instruction that was not
+delivered (`expired`, `finish_accepted`, `cancelled`, `agent_terminal`,
+`refused`) and two unknown outcomes: `write_interrupted`, when the supervisor
+died during the write, and `bridge_outcome_unknown`. `write_interrupted` is also
+shown for a direct instruction whose supervisor died without a result. An
+unknown instruction is never sent again. On the `bridge` route Agent Bridge may
+still hand the original over until it confirms that it closed the ended
+execution's delivery scope; until then the execution is not continued, and
+`resume` refuses with `continuation_unavailable`. Interleaved engine notifications are never dropped to make room for
 a control exchange: retention is fixed and bounded, a full backlog stops the
 exchange before reading, and a late correlated reply is recorded as
 metadata only.
@@ -890,11 +922,23 @@ both standalone and operator-socket calls; it is refused on `hook context` and
 `hook bridge-pull`. It performs the same bindings as the default hook,
 including independent per-job batch bindings and their successes or failures,
 but prints `{}` on stdout instead of the PostToolUse `hookSpecificOutput`
-context (also for a restart wait). Failures keep their existing stderr
-diagnostics and exit status; a batch with any failed job still prints every
-diagnostic to stderr and exits 2. Without `--quiet`, and on the existing
+context (also for a restart wait). A failure never reaches the host session
+either: the hook still prints `{}`, leaves stderr empty and exits 0, and each
+failed binding is one `hook_bind_failed` warning in the Run log. An operator
+call and an invocation that cannot be parsed have no log; they write that
+record to stderr, still with exit 0. The same happens when the log drops the
+record (`AGENT_RUN_LOG_LEVEL=ERROR`, an unusable or full log file, a busy
+lock), so a failure always leaves one trace. `--quiet` belongs beside a
+deliver-mode `hook bridge-pull`: the session learns about failures from
+it, whose `run.bind_error` item carries every failed binding
+and a restart wait that was not recorded. Without `--quiet`, and on the existing
 `hook context` and `hook bind` commands, payload handling, output, exit behavior
 and OpenCode transport support are unchanged.
+
+For exact-payload qualification of `hook context`, set
+`AGENT_RUN_CONTEXT_TEST_BINARY` to the sealed candidate's `bin/agent-run`, then
+run the `context_hook_process` integration test with the project's approved
+temporary directories. These tests launch no model and use disposable homes.
 
 ## Typical integration loop
 

@@ -482,14 +482,22 @@ pub fn bind_answer(request: &PullRequestV1, outcome: Result<BindOutcome>) -> Pul
 }
 
 /// Builds the restart answer: the existing confirmation once the wait is
-/// recorded (or would be, in shadow); otherwise `unavailable`.
+/// recorded (or would be, in shadow); otherwise one binding-error item, since
+/// the session must not wait for a restart notice that will never come.
 pub fn restart_answer(recorded: Result<()>) -> PullAnswer {
     match recorded.map(|()| PullItem::new(RESTART_KIND, bind::RESTART_RECORDED)) {
         Ok(Ok(item)) => PullAnswer::ok(vec![item], "restart_recorded"),
         Ok(Err(_)) => PullAnswer::unavailable("invalid_item"),
         Err(error) => {
-            context::log_failure(&error, None);
-            PullAnswer::unavailable("restart_failed")
+            bind::log_failure(&error);
+            let text = format!(
+                "agent-run: restart wait is NOT recorded: {}. No restart notice will arrive; retry the start later.",
+                error.public().message
+            );
+            match PullItem::new(BIND_ERROR_KIND, text) {
+                Ok(item) => PullAnswer::ok(vec![item], "restart_failed"),
+                Err(_) => PullAnswer::unavailable("invalid_item"),
+            }
         }
     }
 }
@@ -940,10 +948,11 @@ mod tests {
         );
         let answer = restart_answer(Ok(()));
         assert_eq!(answer.items[0].text.as_str(), bind::RESTART_RECORDED);
-        assert_eq!(
-            restart_answer(Err(Error::BrokerUnavailable)).status,
-            PullStatus::Unavailable
-        );
+        let answer = restart_answer(Err(Error::BrokerUnavailable));
+        assert_eq!(answer.code, "restart_failed");
+        assert_eq!(answer.items[0].kind, BIND_ERROR_KIND);
+        assert!(answer.items[0].text.as_str().contains("NOT recorded"));
+        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
     }
 
     /// Reads one execution's bound orchestrator session, if any.

@@ -11,7 +11,7 @@ use agent_run_domain::{
     domain::{AgentId, now},
     error::invalid,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -359,16 +359,37 @@ impl Store<'_> {
             agent_run_domain::error::PersistenceOperation::CommandWrite,
             || {
                 let tx = crate::writer::WriteTx::begin(&self.conn)?;
-                let changed = tx.execute("UPDATE commands SET state='completed',completed_at=?,result_json=? WHERE id=? AND agent_id=? AND state='claimed'", params![now(), serde_json::to_string(result)?, command_id, id.as_str()])?;
-                if changed != 1 {
-                    return Err(Error::Conflict);
-                }
-                crate::process_watches::record_input(&tx, command_id, result)?;
+                complete_command_in(&tx, id, command_id, result)?;
                 tx.commit()?;
                 Ok(())
             },
         )
     }
+}
+
+/// Completes one claimed command inside the caller's transaction.
+///
+/// An instruction that Bridge holds stays open when the harness refused it or its
+/// channel was full: Bridge can still deliver it, so only Bridge ends it.
+pub(crate) fn complete_command_in(
+    conn: &Connection,
+    id: &AgentId,
+    command_id: i64,
+    result: &Value,
+) -> Result<()> {
+    if matches!(
+        result["reason"].as_str(),
+        Some("backlog_pressure_unsent" | "native_rejected")
+    ) && crate::worker_input::reopen(conn, id, command_id)?
+    {
+        return Ok(());
+    }
+    let changed = conn.execute("UPDATE commands SET state='completed',completed_at=?,result_json=? WHERE id=? AND agent_id=? AND state='claimed'", params![now(), serde_json::to_string(result)?, command_id, id.as_str()])?;
+    if changed != 1 {
+        return Err(Error::Conflict);
+    }
+    crate::process_watches::record_input(conn, command_id, result)?;
+    crate::worker_input::completed(conn, id, command_id, result)
 }
 
 /// Builds one transcript journal fragment on the producer side: bodies above

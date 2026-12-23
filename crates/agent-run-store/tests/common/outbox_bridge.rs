@@ -61,6 +61,7 @@ fn custody(store: &mut agent_run_store::Store, mut done: DeliveryCompletion) -> 
         message: "synthetic store test".into(),
         expires_at_ms: None,
         urgent: false,
+        delivery_scope_key: None,
         predecessor: None,
         intent_hash: "b".repeat(64),
     };

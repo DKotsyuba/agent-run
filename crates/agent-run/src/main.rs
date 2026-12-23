@@ -3,7 +3,8 @@ use clap::{Parser, error::ErrorKind};
 /// Parses the CLI, preserving global errors while doctor uses 0/2/3 for
 /// passed checks, failed checks and invocation/report failures respectively.
 /// Optional local context hook failures log safe diagnostics and emit an empty
-/// JSON response with exit 0. Operator mode and ordinary commands remain strict.
+/// JSON response with exit 0; so does `hook bind --quiet`, in operator mode
+/// too. Other operator calls and ordinary commands remain strict.
 #[tokio::main]
 async fn main() {
     let arguments: Vec<_> = std::env::args_os().collect();
@@ -18,6 +19,7 @@ async fn main() {
         })
     });
     let advisory_context = !operator_option && agent_run::cli::context_hook_invocation(&arguments);
+    let quiet_bind = agent_run::cli::quiet_bind_invocation(&arguments);
     let cli = match agent_run::cli::Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error)
@@ -37,6 +39,13 @@ async fn main() {
             println!("{{}}");
             std::process::exit(0);
         }
+        Err(_) if quiet_bind => {
+            agent_run_core::hooks::bind::log_failure(&agent_run_domain::error::invalid(
+                "invalid bind hook invocation",
+            ));
+            println!("{{}}");
+            std::process::exit(0);
+        }
         Err(error) => {
             eprintln!(
                 "{}",
@@ -45,7 +54,7 @@ async fn main() {
             std::process::exit(if doctor { 3 } else { 2 });
         }
     };
-    let home = if advisory_context {
+    let home = if advisory_context || (quiet_bind && !operator_option) {
         agent_run_platform::fs::home(cli.home.clone()).ok()
     } else {
         None
@@ -58,6 +67,12 @@ async fn main() {
         Err(error) if advisory_context => {
             use std::io::Write;
             agent_run::cli::log_context_failure(home.as_deref(), &error);
+            let _ = writeln!(std::io::stdout(), "{{}}");
+            0
+        }
+        Err(error) if quiet_bind => {
+            use std::io::Write;
+            agent_run_core::hooks::bind::log_failure(&error);
             let _ = writeln!(std::io::stdout(), "{{}}");
             0
         }

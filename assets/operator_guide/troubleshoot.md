@@ -90,11 +90,8 @@ No hook migrates an incompatible store. After an accepted installation, project
 both external clients' hook commands from Crew against the same compatible
 sealed release; do not retain a separately pinned old context binary.
 
-For exact-payload qualification, set `AGENT_RUN_CONTEXT_TEST_BINARY` to the sealed
-candidate's `bin/agent-run`, then run the `context_hook_process` integration test
-with the project's approved temporary directories. These tests launch no model
-and use disposable homes. Native delivery additionally requires independent
-receiver evidence; Bridge custody alone is insufficient.
+Native delivery needs independent receiver evidence; Bridge custody alone is
+insufficient.
 
 ## Delivery binding
 
@@ -109,6 +106,13 @@ On a shared broker, check `bridge_stores` in `agent-run doctor`. The
 `claude-code` and `codex` stores. Bindings without a matching owner and harness
 use `claude_store` or `codex_store`. A notice whose destination has already
 been frozen retains its original address.
+
+## Steer is pending
+
+Repeat `steer` with its `request_id` for the current receipt; `waiting` names
+the cause. `accepted: null` means the worker may have the text: read its
+transcript before sending it again. On the `bridge` route run `doctor`, then see
+`docs/architecture.md`.
 
 ## Delivery attempt evidence
 

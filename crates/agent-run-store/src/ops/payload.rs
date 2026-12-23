@@ -8,6 +8,7 @@
 //! payloads are constructed in-process by the broker and only serialize for
 //! their digest. Time values are Unix seconds unless named `_ns`.
 
+use crate::worker_input::{InputChange, InputKind};
 use agent_run_config::config::Config;
 use agent_run_domain::{
     catalog::{
@@ -908,6 +909,32 @@ pub struct CompleteCommand {
     pub command_id: i64,
     /// Result JSON.
     pub result: Value,
+}
+
+/// 145 — hand a claimed command to Bridge delivery and freeze its text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandOverCommand {
+    /// Execution.
+    pub execution: AgentId,
+    /// Claimed command id.
+    pub command_id: i64,
+    /// Subject of the instruction.
+    pub input: InputKind,
+    /// Rendered and redacted text for the worker.
+    pub text: String,
+    /// Time in Unix milliseconds after which Bridge must not deliver it.
+    pub expires_at_ms: Option<u64>,
+}
+
+/// 146 — record the start of the one native write of a Bridge event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeginCommandWrite {
+    /// Execution.
+    pub execution: AgentId,
+    /// Bridge event identity of the instruction.
+    pub event_id: String,
+    /// Bridge delivery scope, when the request names one.
+    pub scope: Option<String>,
 }
 
 /// 36 — persist an observed native command result atomically.
@@ -1881,6 +1908,17 @@ pub struct SettleWorkerWaits {
     pub settled: Vec<crate::worker_wait::WaitSettlement>,
     /// Observation time.
     pub at: f64,
+}
+
+/// 147 — record the broker's progress with, or the end of, one Bridge instruction.
+#[derive(Clone, Serialize)]
+pub struct UpdateInput {
+    /// Execution.
+    pub execution: AgentId,
+    /// Command of the instruction.
+    pub command_id: i64,
+    /// Progress or end to record.
+    pub change: InputChange,
 }
 
 /// Store the orchestrator's verdict on one terminal execution (`rate`).

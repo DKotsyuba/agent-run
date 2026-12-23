@@ -547,6 +547,9 @@ pub(crate) fn record_input(conn: &Connection, command: i64, result: &Value) -> R
         "suppressed"
     } else if result["reason"] == "native_rejected" {
         "input_rejected"
+    } else if result["accepted"] == false && crate::worker_input::is_handed(conn, command)? {
+        // Bridge never delivered it, so a continuing execution may take the watch over.
+        "suppressed"
     } else {
         return Ok(());
     };
@@ -945,6 +948,94 @@ mod tests {
             )
             .unwrap();
         assert!(predecessor(&store.conn, &call, "route", WATCH, 4.0).is_err());
+    }
+
+    /// On the Bridge route the carrier checks the claim again before the write. A
+    /// result Bridge never delivered stays available to a continuing execution.
+    #[test]
+    fn process_watch_through_bridge_is_rechecked_and_rebindable() {
+        use crate::worker_input::{
+            BridgeEnd, InputChange, InputKind, ROUTE_EVENT, WriteRefusal, WriteStart, event_id,
+            scope, subject,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let run: AgentId = RUN.parse().unwrap();
+        let mut store = crate::fixture::initialize(home.path()).unwrap();
+        start(&store);
+        store
+            .event(&run, ROUTE_EVENT, &json!({"route":"bridge"}))
+            .unwrap();
+        store
+            .settle_process_watches(&crate::ops::SettleProcessWatches {
+                observations: vec![(WATCH.into(), Observation::Exited, false)],
+                at: 2.0,
+            })
+            .unwrap();
+        let (command, _, payload) = store.claim_command_for_turn(&run, true).unwrap().unwrap();
+        assert_eq!(subject(&payload).unwrap(), (InputKind::Process, None));
+        assert!(
+            store
+                .hand_over_command(&run, command, InputKind::Process, "exited", None)
+                .unwrap()
+        );
+        let (event, scope) = (event_id(&run, command), scope(&run));
+        let begin = |store: &mut Store<'_>, attempt| {
+            store
+                .begin_command_write(&run, attempt, &event, Some(&scope))
+                .unwrap()
+        };
+        assert_eq!(
+            begin(&mut store, "attempt"),
+            WriteStart::Started {
+                command_id: command
+            }
+        );
+        store
+            .complete_command(
+                &run,
+                command,
+                &json!({"accepted":false,"reason":"native_rejected"}),
+            )
+            .unwrap();
+        // The watch belongs to the attempt that saw the process.
+        store
+            .conn
+            .execute_batch(&format!(
+                "UPDATE attempts SET ownership_active=0,finished_at=3 WHERE id='attempt';
+                 INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,ownership_active)
+                   VALUES('next','{RUN}',2,'running','{{}}',3,1);
+                 INSERT INTO worker_capabilities(attempt_id,token_sha256,created_at) VALUES('next',printf('%064d',1),3);
+                 INSERT INTO worker_lifecycle(attempt_id,phase,transition_at) VALUES('next','running',3);"
+            ))
+            .unwrap();
+        assert_eq!(
+            begin(&mut store, "next"),
+            WriteStart::Refused {
+                reason: WriteRefusal::Stale
+            }
+        );
+        assert!(
+            store
+                .update_input(
+                    &run,
+                    command,
+                    &InputChange::Settle {
+                        end: BridgeEnd::NotDelivered,
+                        ruled_out: false,
+                    }
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT disposition FROM process_watches", [], |row| row
+                    .get::<_, String>(
+                    0
+                ))
+                .unwrap(),
+            "suppressed"
+        );
     }
 
     /// A known pre-input failure requeues the original command, while a

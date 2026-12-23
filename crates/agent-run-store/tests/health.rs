@@ -338,6 +338,20 @@ fn operator_steering_has_priority_over_probe() {
     );
 }
 
+/// An instruction handed to Bridge and still undelivered after the idle grace
+/// blocks the recovery ping, so it has to be visible as the reason itself.
+#[test]
+fn held_bridge_instruction_is_a_visible_reason_under_recover() {
+    let (_home, mut store, run) = running(PingPolicy::Recover);
+    store.conn.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at,claimed_at) VALUES(?,'steer',?,'claimed',101,101)",rusqlite::params![run.as_str(),json!({"text":"go on","bridge":{"event_id":"e"}}).to_string()]).unwrap();
+    stalled(&mut store, &run);
+    assert_eq!(models(&store, &run), 0);
+    assert_eq!(
+        store.health_view(&run).unwrap().unwrap()["reason"],
+        "instruction_held_by_bridge"
+    );
+}
+
 /// Clock anomalies cannot certify native readiness or authorize a model turn.
 #[test]
 fn future_control_receipt_is_not_health_proof() {
@@ -927,4 +941,95 @@ fn wait_declaration_is_fenced() {
         });
     assert!(pid_without_identity.is_err());
     assert!(store.active_wait(&run).unwrap().is_none());
+}
+
+/// Bridge holds a ping until the worker is idle. The carrier checks it again before
+/// the write. A ping that expires at an unreachable Bridge proves nothing about the
+/// worker: the run goes on, nothing is cancelled, and later work allows a new ping.
+#[test]
+fn ping_through_bridge_is_rechecked_and_expiry_blames_no_worker() {
+    use agent_run_store::worker_input::{
+        BridgeEnd, InputChange, InputKind, ROUTE_EVENT, WriteRefusal, WriteStart, event_id, scope,
+        subject,
+    };
+    let handed = || {
+        let (home, mut store, run) = running(PingPolicy::Recover);
+        store
+            .event(&run, ROUTE_EVENT, &json!({"route":"bridge"}))
+            .unwrap();
+        stalled(&mut store, &run);
+        let (id, payload, _) = model(&mut store, &run);
+        assert_eq!(
+            subject(&payload).unwrap(),
+            (InputKind::Health, Some(580_000))
+        );
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            store
+                .hand_over_command(&run, id, InputKind::Health, text, Some(580_000))
+                .unwrap()
+        );
+        (home, store, run, id)
+    };
+    let begin = |store: &mut Store<'_>, run: &AgentId, id| {
+        // The fence reads the wall clock, so the fixture probe becomes a fresh one.
+        store
+            .conn
+            .execute(
+                "UPDATE events SET data_json=json_set(data_json,'$.model.at',?) \
+                 WHERE kind='worker_ping_state_v1' AND json_extract(data_json,'$.model.at') IS NOT NULL",
+                [agent_run_domain::domain::now()],
+            )
+            .unwrap();
+        store
+            .begin_command_write(run, "attempt", &event_id(run, id), Some(&scope(run)))
+            .unwrap()
+    };
+    let (_home, mut store, run, id) = handed();
+    assert_eq!(
+        begin(&mut store, &run, id),
+        WriteStart::Started { command_id: id }
+    );
+    let (_home, mut store, run, id) = handed();
+    store.worker_turn(&run, false, 461.0).unwrap();
+    assert_eq!(
+        begin(&mut store, &run, id),
+        WriteStart::Refused {
+            reason: WriteRefusal::Stale
+        }
+    );
+
+    let (_home, mut store, run, id) = handed();
+    assert!(
+        store
+            .update_input(
+                &run,
+                id,
+                &InputChange::Settle {
+                    end: BridgeEnd::Expired,
+                    ruled_out: false,
+                }
+            )
+            .unwrap()
+    );
+    control(&mut store, &run, 461.0);
+    store.health_tick(&run, 581.0).unwrap();
+    let view = store.health_view(&run).unwrap().unwrap();
+    assert_eq!(view["reason"], "model_ping_delivery_unconfirmed");
+    assert_eq!(store.get(&run).unwrap().status.as_str(), "running");
+    assert_eq!(
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE kind='cancel'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    store.conn.execute("INSERT INTO messages(agent_id,attempt_id,at,role,name,content,raw_ref) VALUES(?,'attempt',582,'tool_call','command','','later-job')",[run.as_str()]).unwrap();
+    control(&mut store, &run, 582.0);
+    store.health_tick(&run, 642.0).unwrap();
+    assert!(store.health_view(&run).unwrap().unwrap()["reason"].is_null());
 }

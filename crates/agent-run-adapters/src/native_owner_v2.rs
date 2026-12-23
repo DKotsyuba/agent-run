@@ -223,6 +223,7 @@ impl Owner {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         environment.remove(LOCATOR);
         environment.remove(native_owner::LOCATOR);
+        environment.remove(native_owner::FEATURES);
         for name in native_owner::SETTINGS
             .into_iter()
             .chain(native_owner::RETIRED_SETTINGS)

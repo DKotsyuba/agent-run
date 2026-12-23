@@ -649,14 +649,20 @@ impl Store<'_> {
                 _ => None,
             };
             if let Some((kind, text, column, at)) = decision {
+                let queued_at = agent_run_domain::domain::now();
                 let payload = if kind == "steer" {
-                    json!({"text":format!("{text} Begin the finish summary with this exact line followed by a newline: {}", finish_marker(restart_id))})
+                    json!({
+                        "text":format!("{text} Begin the finish summary with this exact line followed by a newline: {}", finish_marker(restart_id)),
+                        "input_kind":crate::worker_input::InputKind::Restart,
+                        // The next step of the restart replaces the warning.
+                        "expires_at":queued_at + WARNING_DELAY_NS as f64 / 1e9,
+                    })
                 } else {
                     json!({})
                 };
                 tx.execute(
                     "INSERT INTO commands(agent_id,kind,payload_json,state,created_at) VALUES(?,?,?,'pending',?)",
-                    params![agent, kind, payload.to_string(), agent_run_domain::domain::now()],
+                    params![agent, kind, payload.to_string(), queued_at],
                 )?;
                 tx.execute(
                     &format!("UPDATE service_restart_agents SET {column}=? WHERE restart_id=? AND agent_id=?"),

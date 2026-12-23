@@ -1,13 +1,18 @@
-//! Project memory brief for workers: one bounded `agent-memory brief`
-//! invocation and the per-attempt delivery state.
+//! Project memory brief for workers: the per-attempt delivery state and, for
+//! the legacy `run` delivery, one bounded `agent-memory brief` invocation.
 //!
-//! The brief is fetched by the supervisor, which runs as the worker's service
-//! user, and reaches the worker only as part of native input that Run already
-//! sends (the initial input or the next steering/wake turn). Its text is never
-//! persisted; callers record only the trigger, digest, size and outcome. Any
-//! failure skips the brief and never fails the run.
+//! With `run` delivery the brief is fetched by the supervisor, which runs as
+//! the worker's service user, and reaches the worker only as part of native
+//! input that Run already sends (the initial input or the next steering/wake
+//! turn). Its text is never persisted; callers record only the trigger, digest,
+//! size and outcome. Any failure skips the brief and never fails the run.
+//!
+//! With `bridge` delivery Agent Bridge hands over the brief through the
+//! worker's `SessionStart` hook. The state then only records which path owns
+//! each trigger; it never fetches and never returns a block.
 
-use agent_run_config::provider_config::MemoryBrief;
+use agent_run_config::provider_config::{BriefDelivery, MemoryBrief};
+use agent_run_domain::{HarnessId, Result as DomainResult, error::invalid};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -125,17 +130,31 @@ pub struct Decision {
     /// Byte length of the brief text (0 when none was read).
     pub bytes: usize,
     pub skipped: Option<Skip>,
+    /// Service responsible for delivery in this attempt.
+    pub delivery: BriefDelivery,
+    /// Pull generation on the worker's hook, if any.
+    pub pull_generation: Option<u64>,
 }
 
 impl Decision {
-    /// Content-free event payload: trigger, digest, size and outcome.
+    /// Content-free event payload: delivery path, trigger, digest, size and
+    /// outcome. `delegated` means Bridge was left to deliver, not that it did.
     pub fn event(&self) -> serde_json::Value {
+        let outcome = match (&self.block, self.skipped, self.delivery) {
+            (Some(_), ..) => "delivered",
+            (None, None, BriefDelivery::Bridge) => "delegated",
+            (None, ..) => "skipped",
+        };
         let mut event = serde_json::json!({
             "version": 1,
+            "delivery": self.delivery.label(),
             "trigger": self.trigger.label(),
-            "outcome": if self.block.is_some() { "delivered" } else { "skipped" },
+            "outcome": outcome,
             "bytes": self.bytes,
         });
+        if let Some(generation) = self.pull_generation {
+            event["pull_generation"] = generation.into();
+        }
         if let Some(digest) = &self.digest {
             event["digest"] = digest.clone().into();
         }
@@ -144,11 +163,6 @@ impl Decision {
         }
         event
     }
-}
-
-/// Content-free event recorded when a compaction makes a brief pending.
-pub fn pending_event() -> serde_json::Value {
-    serde_json::json!({"version":1,"trigger":"compaction","outcome":"pending"})
 }
 
 /// Configuration state of one attempt's brief.
@@ -160,12 +174,16 @@ enum Mode {
     /// Configured with `enabled = false`: start/resume record `disabled`.
     Disabled,
     On(Settings),
+    /// Bridge delivers, asked by the launch's `SessionStart` hook.
+    Bridge,
 }
 
 /// Per-attempt brief state, owned by the engine process of that attempt.
 #[derive(Debug, Default)]
 pub struct State {
     mode: Mode,
+    /// Pull generation on the worker's hook, recorded with every event.
+    pull_generation: Option<u64>,
     /// Result fetched before the engine started, consumed by the initial input.
     prefetched: Option<Result<Brief, Skip>>,
     /// Digest delivered last in this attempt.
@@ -180,6 +198,7 @@ impl State {
         let mode = match config {
             None => Mode::Off,
             Some(config) if !config.enabled => Mode::Disabled,
+            Some(config) if config.delivery == BriefDelivery::Bridge => Mode::Bridge,
             Some(config) => Mode::On(Settings {
                 binary: config.binary.clone(),
                 budget_bytes: config.budget_bytes,
@@ -188,7 +207,24 @@ impl State {
         };
         Self {
             mode,
+            pull_generation: config.and_then(MemoryBrief::pull),
             ..Self::default()
+        }
+    }
+
+    /// A decision without a block, for `trigger` on this attempt's path.
+    fn undelivered(&self, trigger: Trigger, skipped: Option<Skip>) -> Decision {
+        Decision {
+            trigger,
+            block: None,
+            digest: None,
+            bytes: 0,
+            skipped,
+            delivery: match self.mode {
+                Mode::Bridge => BriefDelivery::Bridge,
+                Mode::Off | Mode::Disabled | Mode::On(_) => BriefDelivery::Run,
+            },
+            pull_generation: self.pull_generation,
         }
     }
 
@@ -201,17 +237,38 @@ impl State {
         }
     }
 
-    /// Marks a native compaction. Returns true when this makes a brief newly
-    /// pending (repeated boundaries before the next turn coalesce into one).
-    pub fn note_compaction(&mut self) -> bool {
-        if !matches!(self.mode, Mode::On(_)) || self.compacted {
-            return false;
+    /// Marks a native compaction and returns the content-free event to record:
+    /// `pending` when Run owes a brief with the next turn, or Bridge's part.
+    /// Repeated boundaries before the next Run-sent turn coalesce into one.
+    pub fn note_compaction(&mut self) -> Option<serde_json::Value> {
+        if self.compacted {
+            return None;
+        }
+        let mut event = match self.mode {
+            Mode::Off | Mode::Disabled => return None,
+            Mode::On(_) | Mode::Bridge => self.undelivered(Trigger::Compaction, None).event(),
+        };
+        if matches!(self.mode, Mode::On(_)) {
+            event["outcome"] = "pending".into();
         }
         self.compacted = true;
-        true
+        Some(event)
     }
 
-    /// Whether a compaction awaits its brief at the next turn.
+    /// The content-free event saying that the launch's `SessionStart` hook did
+    /// not do its part (`reason`: `hook_failed` or `hooks_disabled`), or
+    /// `None` when the launch carries no generation. `delivery` names who
+    /// delivers the brief in this attempt; under `run` delivery the hook only
+    /// serves Bridge's shadow plan.
+    pub fn hook_failure(&self, trigger: Trigger, reason: &str) -> Option<serde_json::Value> {
+        self.pull_generation?;
+        let mut event = self.undelivered(trigger, None).event();
+        event["outcome"] = "failed".into();
+        event["reason"] = reason.into();
+        Some(event)
+    }
+
+    /// Whether a compaction was marked since the last Run-sent turn.
     pub fn pending(&self) -> bool {
         self.compacted
     }
@@ -220,19 +277,23 @@ impl State {
     /// when present; a compaction fetches anew and clears the pending mark
     /// whatever the outcome. The same digest is not resent within the attempt
     /// except after compaction, where the model lost the earlier copy.
-    /// Returns `None` when the feature is not configured, or when a compaction
-    /// trigger has nothing pending.
+    /// Under Bridge delivery nothing is fetched and no block is returned.
+    /// Returns `None` when the feature is not configured, when a compaction
+    /// trigger has nothing pending, or when its event was already recorded.
     pub async fn decide(&mut self, trigger: Trigger, cwd: &Path) -> Option<Decision> {
         let settings = match &self.mode {
             Mode::Off => return None,
             Mode::Disabled => {
-                return (trigger != Trigger::Compaction).then_some(Decision {
-                    trigger,
-                    block: None,
-                    digest: None,
-                    bytes: 0,
-                    skipped: Some(Skip::Disabled),
-                });
+                return (trigger != Trigger::Compaction)
+                    .then(|| self.undelivered(trigger, Some(Skip::Disabled)));
+            }
+            Mode::Bridge => {
+                if trigger == Trigger::Compaction {
+                    // [`Self::note_compaction`] recorded this one already.
+                    self.compacted = false;
+                    return None;
+                }
+                return Some(self.undelivered(trigger, None));
             }
             Mode::On(settings) => settings.clone(),
         };
@@ -248,35 +309,20 @@ impl State {
         };
         let brief = match fetched {
             Ok(brief) => brief,
-            Err(skip) => {
-                return Some(Decision {
-                    trigger,
-                    block: None,
-                    digest: None,
-                    bytes: 0,
-                    skipped: Some(skip),
-                });
-            }
+            Err(skip) => return Some(self.undelivered(trigger, Some(skip))),
         };
-        let bytes = brief.text.len();
-        let digest = Some(brief.digest.clone());
+        let mut decision = Decision {
+            digest: Some(brief.digest.clone()),
+            bytes: brief.text.len(),
+            ..self.undelivered(trigger, None)
+        };
         if trigger != Trigger::Compaction && self.delivered.as_deref() == Some(&brief.digest) {
-            return Some(Decision {
-                trigger,
-                block: None,
-                digest,
-                bytes,
-                skipped: Some(Skip::Duplicate),
-            });
+            decision.skipped = Some(Skip::Duplicate);
+            return Some(decision);
         }
-        self.delivered = Some(brief.digest.clone());
-        Some(Decision {
-            trigger,
-            block: Some(brief.block()),
-            digest,
-            bytes,
-            skipped: None,
-        })
+        decision.block = Some(brief.block());
+        self.delivered = Some(brief.digest);
+        Some(decision)
     }
 }
 
@@ -288,14 +334,9 @@ async fn fetch_async(settings: Settings, cwd: PathBuf) -> Result<Brief, Skip> {
 }
 
 /// Runs `<binary> brief --cwd <cwd> --budget <n>` once with a cleared
-/// environment, null stdin/stderr and the configured bound.
-///
-/// The child is spawned through the supervisor's registered spawn path (it
-/// may be a child subreaper) in its own process group; on timeout the group
-/// is killed while the unreaped leader still pins its ID. Output beyond twice
-/// the budget plus 1 KiB is refused rather than truncated.
+/// environment, null stdin/stderr and the configured bound. Output beyond
+/// twice the budget plus 1 KiB is refused rather than truncated.
 pub fn fetch(settings: &Settings, cwd: &Path) -> Result<Brief, Skip> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut command = Command::new(&settings.binary);
     command
@@ -317,18 +358,78 @@ pub fn fetch(settings: &Settings, cwd: &Path) -> Result<Brief, Skip> {
             command.env(name, value);
         }
     }
+    let limit = settings.budget_bytes as usize * 2 + 1024;
+    parse(&run_bounded(command, settings.timeout, limit)?, limit)
+}
+
+/// Bound of one `bridge-hook` capability check.
+const PULL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Refuses a Bridge hook that would silently ignore `--pull-gen`, which would
+/// leave the worker without a brief under Bridge delivery.
+///
+/// Hooks before Bridge 0.11 drop extra arguments without a word; a supporting
+/// hook reports a malformed generation on stderr and exits 0. The check sends
+/// exactly that, with a channel that cannot exist and an empty event, so it
+/// reaches no Bridge daemon. Blocking; at most five seconds.
+pub fn check_pull_support(hook: &Path, harness: HarnessId) -> DomainResult<()> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(hook);
+    command
+        .args([
+            "/nonexistent/agent-run-pull-check",
+            harness.as_str(),
+            "--pull-gen",
+            "unsupported-check",
+        ])
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let refused = |reason: &str| {
+        invalid(format!(
+            "[memory_brief] delivery = \"bridge\" cannot use Bridge hook {}: {reason}",
+            hook.display()
+        ))
+    };
+    match run_bounded(command, PULL_CHECK_TIMEOUT, 16 * 1024) {
+        Ok(notice) if String::from_utf8_lossy(&notice).contains("--pull-gen") => Ok(()),
+        Ok(_) => Err(refused(
+            "it does not support --pull-gen; install Agent Bridge 0.11.0 or newer",
+        )),
+        Err(skip) => Err(refused(&format!("support check {}", skip.reason()))),
+    }
+}
+
+/// Runs `command` once and returns what it wrote to its one piped output
+/// stream, reading at most one byte past `limit`.
+///
+/// The child is spawned through the supervisor's registered spawn path (it
+/// may be a child subreaper) in its own process group; on timeout the group
+/// is killed while the unreaped leader still pins its ID.
+fn run_bounded(
+    mut command: std::process::Command,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, Skip> {
+    use std::os::unix::process::CommandExt;
     command.process_group(0);
-    let deadline = Instant::now() + settings.timeout;
+    let deadline = Instant::now() + timeout;
     let (mut child, claim) =
         agent_run_platform::process::spawn_registered(command).map_err(|_| Skip::Unavailable)?;
-    let limit = settings.budget_bytes as usize * 2 + 1024;
     let (sender, receiver) = std::sync::mpsc::channel();
-    if let Some(stdout) = child.stdout.take() {
+    let output: Option<Box<dyn Read + Send>> = match (child.stdout.take(), child.stderr.take()) {
+        (Some(stdout), _) => Some(Box::new(stdout)),
+        (None, Some(stderr)) => Some(Box::new(stderr)),
+        (None, None) => None,
+    };
+    if let Some(output) = output {
         // A descendant holding the pipe open cannot block the caller: the
         // receive below is bounded by the same deadline.
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let read = stdout.take(limit as u64 + 1).read_to_end(&mut bytes);
+            let read = output.take(limit as u64 + 1).read_to_end(&mut bytes);
             let _ = sender.send(read.map(|_| bytes));
         });
     }
@@ -366,7 +467,7 @@ pub fn fetch(settings: &Settings, cwd: &Path) -> Result<Brief, Skip> {
     if !status.success() {
         return Err(Skip::Failed);
     }
-    parse(&bytes, limit)
+    Ok(bytes)
 }
 
 /// Validates tool output: UTF-8, within `limit`, and a first line naming
@@ -494,8 +595,8 @@ mod tests {
         let again = state.decide(Trigger::Resume, cwd).await.unwrap();
         assert_eq!(again.skipped, Some(Skip::Duplicate));
         assert!(state.decide(Trigger::Compaction, cwd).await.is_none());
-        assert!(state.note_compaction());
-        assert!(!state.note_compaction());
+        assert_eq!(state.note_compaction().unwrap()["outcome"], "pending");
+        assert!(state.note_compaction().is_none());
         assert!(state.pending());
         let compacted = state.decide(Trigger::Compaction, cwd).await.unwrap();
         assert!(compacted.block.is_some(), "resent after compaction");
@@ -537,8 +638,77 @@ mod tests {
         let decision = state.decide(Trigger::Start, cwd).await.unwrap();
         assert_eq!(decision.skipped, Some(Skip::Disabled));
         assert_eq!(decision.event()["reason"], "disabled");
-        assert!(!state.note_compaction());
+        assert!(state.note_compaction().is_none());
         let mut off = State::new(None);
         assert!(off.decide(Trigger::Start, cwd).await.is_none());
+    }
+
+    /// Bridge delivery never runs the tool or yields a block; every trigger is
+    /// recorded once as delegated.
+    #[tokio::test]
+    async fn bridge_delivery_only_records_the_delegated_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let ran = cwd.join("ran");
+        let mut bridge = config(script(cwd, &format!("touch '{}'", ran.display())), 2000);
+        bridge.delivery = BriefDelivery::Bridge;
+        bridge.pull_generation = Some(8);
+        let event = |trigger: &str| {
+            serde_json::json!({"version":1,"delivery":"bridge","outcome":"delegated",
+                "bytes":0,"pull_generation":8,"trigger":trigger})
+        };
+        let mut state = State::new(Some(&bridge));
+        state.prefetch(cwd);
+        for trigger in [Trigger::Start, Trigger::Resume] {
+            let decision = state.decide(trigger, cwd).await.unwrap();
+            assert_eq!(decision.block, None);
+            assert_eq!(decision.event(), event(trigger.label()));
+        }
+        for _ in 0..2 {
+            assert_eq!(state.note_compaction(), Some(event("compaction")));
+            assert_eq!(state.note_compaction(), None);
+            assert!(state.decide(Trigger::Compaction, cwd).await.is_none());
+            assert!(!state.pending());
+        }
+        assert!(!ran.exists());
+    }
+
+    /// A shadow generation is visible on Run's own deliveries.
+    #[tokio::test]
+    async fn shadow_generation_is_recorded_while_run_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shadow = config(script(dir.path(), "echo 'digest 00112233aabbccdd'"), 2000);
+        shadow.pull_generation = Some(7);
+        let mut state = State::new(Some(&shadow));
+        let decision = state.decide(Trigger::Start, dir.path()).await.unwrap();
+        assert!(decision.block.is_some());
+        assert_eq!(decision.event()["delivery"], "run");
+        assert_eq!(decision.event()["pull_generation"], 7);
+    }
+
+    /// Only a hook that reports the malformed generation is accepted; a hook
+    /// that ignores it, fails or is absent is refused by name.
+    #[test]
+    fn pull_support_check_refuses_hooks_that_ignore_the_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let supporting = script(
+            dir.path(),
+            "[ \"$3\" = --pull-gen ] && echo \"ignored a malformed $3 value\" >&2; exit 0",
+        );
+        check_pull_support(&supporting, HarnessId::Codex).unwrap();
+        for (body, reason) in [
+            ("echo 'hook payload is not a JSON object' >&2", "0.11.0"),
+            ("exit 1", "failed"),
+        ] {
+            let hook = script(dir.path(), body);
+            let error = check_pull_support(&hook, HarnessId::ClaudeCode)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains(&hook.display().to_string()), "{error}");
+        }
+        let missing = dir.path().join("missing");
+        let error = check_pull_support(&missing, HarnessId::Codex).unwrap_err();
+        assert!(error.to_string().contains("unavailable"), "{error}");
     }
 }

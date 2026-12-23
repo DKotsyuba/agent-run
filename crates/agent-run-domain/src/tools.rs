@@ -251,7 +251,16 @@ impl ToolDefinition {
                 MachineCode::IOError,
                 MachineCode::StorageError,
             ],
-            "cancel" | "steer" => &[
+            "steer" => &[
+                MachineCode::ValidationError,
+                MachineCode::AgentNotFound,
+                MachineCode::StateTransitionError,
+                MachineCode::RequestConflict,
+                MachineCode::Unsupported,
+                MachineCode::IOError,
+                MachineCode::StorageError,
+            ],
+            "cancel" => &[
                 MachineCode::ValidationError,
                 MachineCode::AgentNotFound,
                 MachineCode::StateTransitionError,
@@ -415,6 +424,7 @@ fn argument_default(tool: &str, argument: &str) -> Option<ArgumentDefault> {
         ("start", "read_roots" | "required_constraints") => Some(ArgumentDefault::EmptyArray),
         ("start", "effort" | "output_schema" | "orchestrator" | "request_id" | "account")
         | ("resume", "request_id" | "orchestrator")
+        | ("steer", "request_id")
         | ("list_agents", "orchestrator" | "after_revision")
         | ("doc", "topic")
         | ("delegation_guide", "provider" | "profile" | "model") => Some(ArgumentDefault::Null),

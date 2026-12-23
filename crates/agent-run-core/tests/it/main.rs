@@ -1,6 +1,8 @@
 //! Single integration-test binary: each module is a former `tests/*.rs` crate.
 //! One binary links dependencies once; nextest still runs every test in its own process.
 
+#[path = "../active_input.rs"]
+mod active_input;
 #[path = "../agent_identity.rs"]
 mod agent_identity;
 #[path = "../capacity_service.rs"]

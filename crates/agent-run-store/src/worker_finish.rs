@@ -1,6 +1,6 @@
 //! Private attempt-bound completion intent and turn state, without a lifetime limit.
 
-use crate::Store;
+use crate::{Store, worker_input::InputKind};
 use agent_run_domain::{
     Error, Result,
     domain::AgentId,
@@ -12,13 +12,15 @@ use rusqlite::{OptionalExtension, params};
 
 /// Queue one native wake under the caller's transaction, deduplicated by
 /// `digest` within the exact attempt. The caller has verified the attempt is
-/// running and not finished. Returns true for a new or replayed enqueue.
+/// running and not finished. `kind` names the subject for the Bridge route.
+/// Returns true for a new or replayed enqueue.
 pub(crate) fn queue_native_wake(
     conn: &rusqlite::Connection,
     run: &AgentId,
     attempt: &str,
     digest: &str,
     text: &str,
+    kind: InputKind,
     at: f64,
 ) -> Result<bool> {
     if conn.query_row(
@@ -29,7 +31,7 @@ pub(crate) fn queue_native_wake(
         return Ok(true);
     }
     conn.execute("INSERT INTO commands(agent_id,kind,payload_json,state,created_at) VALUES(?,'steer',?,'pending',?)",
-        params![run.as_str(),serde_json::json!({"text":text,"native_completion":true}).to_string(),at])?;
+        params![run.as_str(),serde_json::json!({"text":text,"native_completion":true,"input_kind":kind}).to_string(),at])?;
     let command = conn.last_insert_rowid();
     conn.execute("INSERT INTO worker_native_wakes(attempt_id,receipt_sha256,command_id,created_at) VALUES(?,?,?,?)",params![attempt,digest,command,at])?;
     Ok(true)
@@ -66,7 +68,7 @@ impl Store<'_> {
         let Some(attempt) = attempt else {
             return Ok(false);
         };
-        let queued = queue_native_wake(&tx, run, &attempt, digest, text, at)?;
+        let queued = queue_native_wake(&tx, run, &attempt, digest, text, InputKind::NativeJob, at)?;
         tx.commit()?;
         Ok(queued)
     }

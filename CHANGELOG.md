@@ -4,6 +4,35 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.41.2
+
+- On the `bridge` route a Claude Code worker counts as idle only after it has read every instruction written during its last turn. Claude runs such an instruction as the next turn at once; Run called the worker idle in between, wrote a wait result into the running turn and could end the execution when its confirmation came too late. Without a confirmation the worker counts as idle after 5 seconds. The default `direct` route is unchanged.
+
+## 0.41.1
+
+- Codex workers start again when process watching is off: the check of the worker tools before the first turn expects the `wait` tool that such workers are served. Before, every explicit-finish Codex launch without `process_observation.watch_enabled` ended as `runtime_contract_rejected`.
+- Qualify OpenCode 2.6.6 beside 2.3.0 and 2.0.28, including mapped providers and effort variants. Run refused 2.6.6 as unqualified before any model input. 2.6.6 loads its configuration in the background, so Run now waits up to 30 seconds for the managed agent. It also keeps tool calls and text in a new `session_part` table: the continuation seal covers those rows, refuses unsettled or misfiled ones, and refuses a session marked to be woken by the next server. Sessions written by 2.3.0 do not continue under 2.6.6. In 2.6.6 a foreground shell command that outlives its timeout keeps running in the background instead of being terminated.
+
+## 0.41.0
+
+- `steer` accepts an optional `request_id`. Repeating it with the same text returns the first command's current receipt, including its result once known; other text is refused as `RequestConflict`. The receipt now names the input `route`.
+- Add `delivery.bridge.worker_input = "bridge"`: Agent Bridge delivers `steer`, restart warnings, wait results, process and native job notices and health pings into running Codex, Claude Code and OpenCode workers. The default stays `"direct"` and behaves as before. Every launch records its route in a `worker_input_route` event, and an execution keeps it. Launches without an explicit finish, research-only and IPC-isolated roles, managed attempts and harness environments without native owner settings stay direct (`direct_no_carrier`). `bridge` needs `observation_token_file`, a Bridge release that writes into a running turn and grants for urgent publication, delivery scopes and the `agent-run.*` kinds; `doctor` reports the gaps it can see.
+- On the `bridge` route every instruction ends as delivered, not delivered or unknown (`accepted:null`), and an unknown one is never sent again. One event is written at most once, also across crashes of the supervisor or the service:
+  - a write that the harness refused or that never left the supervisor goes back to Bridge; nothing is written when the start of a write cannot be recorded, and a write whose result cannot be recorded is never repeated;
+  - a resumed execution first retires the earlier executions' instructions, waiting at most 5 seconds for Bridge;
+  - a changed Bridge address or credential re-addresses an instruction only while Bridge does not hold it;
+  - an instruction of an ended worker that Bridge cannot account for within 600 seconds ends as unknown, also after Bridge was removed from the configuration;
+  - an unreadable stored instruction is reported once and skipped;
+  - the terminal result lists `steer` instructions whose delivery is unconfirmed.
+- `worker_input = "bridge"` is refused together with a Run-delivered memory brief, because Run adds its brief only to input it writes itself: use `[memory_brief] delivery = "bridge"` or `enabled = false`. A resumed lineage with a frozen Run-delivered brief stays direct.
+- `restart` refuses to begin while workers on the `bridge` route run and Bridge does not answer. The new `restart --force` restarts anyway; those workers are interrupted without a warning and resume afterwards.
+- Add `[memory_brief] delivery = "run" | "bridge"` and `pull_generation`. With `bridge`, Agent Bridge delivers the project memory brief of Codex and Claude Code workers through their `SessionStart` hook; Run renders `--pull-gen`, refuses a hook without Pull support and never fetches, appends or falls back. `run` with a generation supports a shadow comparison. The default stays `run`, renders the same homes and keeps snapshot digests; that direct path is legacy and will be removed after the cutover. The choice is frozen per lineage. OpenCode workers still receive no brief.
+- Managed Pool and research homes keep the `SessionStart` Bridge hook, and no other operator hook, while a Pull generation is configured, so they do not lose the brief under `bridge`. Managed launches pin it with `bridge_hook_sha256`; Codex research launches verify through `hooks/list` that no other hook can run. Codex research outside Linux never carries the hook and refuses `bridge` delivery, because Bridge could queue messages into the registered session.
+- `memory_brief_v1` events name the `delivery` path and the rendered `pull_generation`, and add the outcome `delegated`.
+- Fix managed Codex launches being refused on codex-cli 0.177.1, 0.178.0 and 0.179.0. Run now writes the new default-on features `mcp_connection_sharing`, `mcp_lazy_stdio_startup` and `mcp_shared_repl_cwd` disabled for managed launches; features Run does not know are still refused while enabled.
+- A brief hook that does not run is now visible: `memory_brief_v1` records outcome `failed` with reason `hook_failed` (managed Claude launches: non-zero or unsuccessful hook, no hook frame, or no response) or `hooks_disabled` (ordinary Codex whose checkout turns hooks off). The worker continues and the brief is not delivered another way. A managed Claude launch accepts exactly one brief hook start and its matching response before `system/init`, refuses a second hook there, and also records a failed hook after a compaction. Managed homes render the brief hook with a 10 s timeout so that a hanging hook does not fail the launch.
+- Fix `agent-run hook bind --quiet` reporting failures into the host session through stderr and exit 2. It now always prints `{}` and exits 0 and records failures as `hook_bind_failed` in the Run log, or on stderr when the log drops the record. `hook bridge-pull` reports a restart wait that could not be recorded as a `run.bind_error` item instead of `unavailable`. `hook bind` without `--quiet` is unchanged.
+
 ## 0.40.0
 
 - Add opt-in `agent-run hook bridge-pull [--transport codex_queue|claude_uds]`, a Bridge Pull v1 producer for root Codex and Claude Code sessions. It reads one request line and writes one reply line, answers the same way standalone or through the operator socket without falling back to legacy hook routes, uses an opaque session-bound cookie for changed-only context, and makes `shadow` read-only. OpenCode remains on the existing hook path.

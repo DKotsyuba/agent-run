@@ -18,7 +18,7 @@ fn idle_finish_fixture(
 ) -> (String, BTreeMap<String, String>) {
     let (legacy, modern) = thread_echoes(grant, history);
     let tools: serde_json::Map<String, serde_json::Value> =
-        agent_run_domain::worker::finish_tools_json(false)
+        agent_run_domain::worker::wait_tools_json()
             .into_iter()
             .map(|tool| (tool["name"].as_str().unwrap().to_owned(), tool))
             .collect();
@@ -223,6 +223,21 @@ async fn codex_resume_verifies_the_watch_catalog_from_the_admitted_identity() {
         "{result:?}"
     );
     assert_eq!(session.as_deref(), Some("thread"));
+}
+
+/// A worker without a watch policy is served `wait`; its turn starts, and an
+/// inventory without that tool is refused.
+#[tokio::test]
+async fn codex_plain_worker_verifies_the_wait_catalog() {
+    let wait = agent_run_domain::worker::wait_tools_json();
+    let (result, boundary, _) = resume_inventory(false, worker_catalog(wait)).await;
+    assert!(boundary, "the turn did not start: {result:?}");
+    let finish = agent_run_domain::worker::finish_tools_json(false);
+    let (result, boundary, _) = resume_inventory(false, worker_catalog(finish)).await;
+    assert!(
+        result.is_err_and(|error| error.contains("differs from admission")) && !boundary,
+        "an inventory without `wait` was accepted"
+    );
 }
 
 /// Exact catalog validation is unchanged: a missing watch tool under a frozen

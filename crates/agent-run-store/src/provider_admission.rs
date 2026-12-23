@@ -1450,6 +1450,7 @@ pub(crate) fn admit_in_tx(
             &json!({"resume_of":resume.parent,"source":source}),
         )?;
     }
+    crate::worker_input::record_setting(tx, &id, resume.map(|resume| resume.parent), identity)?;
     Ok(ProviderAdmission {
         agent_id: id,
         attempt_id,

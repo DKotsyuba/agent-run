@@ -16,7 +16,7 @@ use crate::{
 use agent_run_adapters::{
     EngineResult, LaunchPlan,
     codex::session::{Session, failure_kind as structured_failure_kind},
-    io::{Event, Process},
+    io::{Event, Process, RpcDisposition},
     redact::StreamingRedactor,
 };
 use serde::{Deserialize, Serialize};
@@ -899,6 +899,8 @@ pub(crate) async fn run_with_worker_temp(
 pub(crate) struct ManagedCodexRole<'a> {
     pub pre_tool_use: &'a Value,
     pub permission_request: &'a Value,
+    /// The memory brief's hook group; null when the home carries none.
+    pub session_start: &'a Value,
     pub hook_state: &'a Value,
     pub inventory: &'a BTreeMap<String, BTreeSet<String>>,
     pub selection: &'a agent_run_adapters::managed_role::Selection,
@@ -928,6 +930,7 @@ async fn verify_live_managed_config(
         &config,
         managed.pre_tool_use,
         managed.permission_request,
+        managed.session_start,
         managed.hook_state,
         managed.code_mode,
     )?;
@@ -1010,6 +1013,11 @@ async fn run_inner(
     } else {
         None
     };
+    let research_hook = if role.research_tools_only() {
+        agent_run_adapters::codex::research_session_hook(home)?
+    } else {
+        None
+    };
     if role.research_tools_only() {
         let config = process
             .rpc(
@@ -1018,23 +1026,48 @@ async fn run_inner(
                 Duration::from_secs(30),
             )
             .await?;
-        agent_run_adapters::codex::verify_research_config(&config)?;
+        agent_run_adapters::codex::verify_research_config(&config, research_hook.is_some())?;
+        if let Some(command) = &research_hook {
+            let listed = process
+                .rpc(
+                    "hooks/list",
+                    json!({"cwds": [record.request.workdir]}),
+                    Duration::from_secs(30),
+                )
+                .await?;
+            agent_run_adapters::codex::verify_research_hook_list(&listed, command)?;
+        }
     }
     // Managed and research checks above already require both switches. For
     // ordinary launches the sealed bytes distinguish new homes from legacy ones.
-    let plugin_free_config = if managed.is_none()
-        && !role.research_tools_only()
-        && agent_run_adapters::codex::expects_plugin_free_config(home)?
-    {
-        let config = process
-            .rpc(
-                "config/read",
-                json!({"cwd": record.request.workdir}),
-                Duration::from_secs(30),
-            )
-            .await?;
-        agent_run_adapters::codex::verify_plugin_free_config(&config)?;
-        Some(config)
+    let ordinary = managed.is_none() && !role.research_tools_only();
+    let plugin_free = ordinary && agent_run_adapters::codex::expects_plugin_free_config(home)?;
+    let brief_hook = ordinary && agent_run_adapters::codex::carries_brief_hook(home)?;
+    let plugin_free_config = if plugin_free || brief_hook {
+        let params = json!({"cwd": record.request.workdir});
+        let wait = Duration::from_secs(30);
+        // Only a launch that needs the reply anyway may fail on it; the
+        // brief's advisory check alone never does.
+        let config = if plugin_free || record.request.explicit_finish {
+            Some(process.rpc("config/read", params, wait).await?)
+        } else {
+            match process.rpc_exchange("config/read", params, wait).await? {
+                RpcDisposition::Replied(config) => Some(config),
+                _ => None,
+            }
+        };
+        if let Some(config) = &config {
+            if plugin_free {
+                agent_run_adapters::codex::verify_plugin_free_config(config)?;
+            }
+            // A checkout may turn hooks off; the brief hook then never runs.
+            if brief_hook && agent_run_adapters::codex::hooks_disabled(config) {
+                let trigger = crate::memory_brief::initial_trigger(record);
+                let reason = "hooks_disabled";
+                crate::memory_brief::hook_failed(process, store, record, trigger, reason).await;
+            }
+        }
+        config
     } else {
         None
     };
@@ -1254,7 +1287,7 @@ async fn run_inner(
                 &record.id,
                 "research_runtime_tools_v1",
                 &json!({
-                    "disabled_features": agent_run_adapters::codex::RESEARCH_DISABLED_FEATURES,
+                    "disabled_features": agent_run_adapters::codex::research_disabled(research_hook.is_some()).collect::<Vec<_>>(),
                     "agents_enabled": false, "environment_access": false,
                     "raw_command_network": false, "composition": "native_isolate",
                     "worker_tools": expected,
@@ -1358,6 +1391,7 @@ async fn run_inner(
     let mut native_owner = process.native_owner.take();
     let mut native_owner_v2 = process.native_owner_v2.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
+    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut idle = false;
     let mut closing_at: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -1402,7 +1436,6 @@ async fn run_inner(
         let event = tokio::select! {
             biased;
             call = agent_run_adapters::native_owner_v2::Owner::receive(&mut native_owner_v2) => {
-                use agent_run_adapters::io::RpcDisposition;
                 if call.stale {let reply=crate::native_owner::stale_v2(process,store,logical_record,&call.request,Some(&tid)).await;call.answer(reply);continue;}
                 let prepared = crate::native_owner::prepare_v2(process,store,logical_record,&call.request,call.deadline,&call.transport,Some(&tid),idle,closing_at.is_some()).await;
                 let token = match prepared {
@@ -1424,22 +1457,33 @@ async fn run_inner(
                 continue;
             }
             call = agent_run_adapters::native_owner::Owner::receive(&mut native_owner) => {
-                use agent_run_adapters::{native_owner::Reply,io::RpcDisposition};
+                use agent_run_adapters::io::RpcDisposition;use crate::native_owner::{InputEnd,InputStart,begin_input,finish_input};
                 let id=call.request.call_id.clone();
                 if let Err(reply)=native_calls.reserve(&call.request) {call.answer(reply);continue;}
-                let refusal=crate::native_owner::refusal(process,store,logical_record,&call,Some(&tid),idle,closing_at.is_some()).unwrap_or(Some("unavailable"));
-                if let Some(reason)=refusal {let reply=Reply::unsent(&id,reason);native_calls.finish(reply.clone());call.answer(reply);continue;}
-                let old_turn=turn_id.clone();
-                let exchange=turn_input(process,&mut session,&tid,&mut turn_id,&mut idle,&call.request.text,record.request.effort.as_deref(),call.deadline).await;
-                let reply=match exchange {
-                    Ok(RpcDisposition::Replied(_)) if tokio::time::Instant::now()<call.deadline && turn_id!=old_turn && agent_run_adapters::native_owner::valid_id(&turn_id)=>Reply::accepted(&id,"codex_turn",&turn_id),
-                    Ok(RpcDisposition::Rejected{..}|RpcDisposition::UnsentPressure)=>Reply::unsent(&id,"unavailable"),
-                    _=>Reply::unknown(&id),
+                let own=match begin_input(process,store,logical_record,&call,Some(&tid),idle,closing_at.is_some()).await {
+                    InputStart::Answer(reply)=>{native_calls.finish(reply.clone());call.answer(reply);continue;}
+                    InputStart::Write{instruction}=>instruction,
                 };
+                // Input into a running turn keeps the turn's id; only a started turn has a fresh one.
+                let steered=!idle;let old_turn=turn_id.clone();
+                let exchange=turn_input(process,&mut session,&tid,&mut turn_id,&mut idle,&call.request.text,record.request.effort.as_deref(),call.deadline).await;
+                let end=match &exchange {
+                    Ok(RpcDisposition::Replied(_)) if steered || (tokio::time::Instant::now()<call.deadline && turn_id!=old_turn && agent_run_adapters::native_owner::valid_id(&turn_id))=>InputEnd::Accepted{protocol:"codex_turn",native_id:&turn_id},
+                    Ok(RpcDisposition::Rejected{..})=>InputEnd::Rejected,
+                    Ok(RpcDisposition::UnsentPressure)=>InputEnd::Unsent,
+                    Ok(RpcDisposition::Uncertain(reason))=>InputEnd::Unknown{reason:reason.reason()},
+                    _=>InputEnd::Unknown{reason:"native_uncertain"},
+                };
+                let fragments=match &own {
+                    Some(own) if matches!(end,InputEnd::Accepted{..})=>own.fragments(process,store,&record.id)?,
+                    _=>Vec::new(),
+                };
+                let reply=finish_input(process,store,record,&id,own.as_ref().map(|own|own.command),end,Some(false),fragments).await?;
                 let accepted=reply.state=="accepted";let unknown=reply.state=="unknown";
                 native_calls.finish(reply.clone());call.answer(reply);
-                if unknown {native_owner.take();return Err(agent_run_domain::Error::NativeOwnerInputUncertain);}
-                if accepted {process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;}
+                // A turn start without an answer leaves the session state unknown; a steer does not.
+                if unknown && !steered {native_owner.take();return Err(agent_run_domain::Error::NativeOwnerInputUncertain);}
+                if accepted && own.is_none() {process.observing(store.worker_turn(&record.id,false,crate::domain::now())).await?;}
                 continue;
             }
             event = process.next() => Some(event),
@@ -1510,7 +1554,8 @@ async fn run_inner(
                 let Some((cid, kind, payload)) = process
                     .observing(store.claim_command_for_turn(
                         &record.id,
-                        !record.request.explicit_finish || idle,
+                        // Bridge does the waiting for an idle worker.
+                        bridged || !record.request.explicit_finish || idle,
                     ))
                     .await?
                 else {
@@ -1596,18 +1641,19 @@ async fn run_inner(
                 if kind == "steer" {
                     let notice;
                     let text = if let Some(watch_id) = payload["process_watch_id"].as_str() {
-                        let completion =
-                            if let Some(attempt) = store.bound_attempt().filter(|_| idle) {
-                                agent_run_store::process_watches::claimed_completion(
-                                    store.conn(),
-                                    record.id.as_str(),
-                                    attempt,
-                                    cid,
-                                    watch_id,
-                                )?
-                            } else {
-                                None
-                            };
+                        let completion = if let Some(attempt) =
+                            store.bound_attempt().filter(|_| idle || bridged)
+                        {
+                            agent_run_store::process_watches::claimed_completion(
+                                store.conn(),
+                                record.id.as_str(),
+                                attempt,
+                                cid,
+                                watch_id,
+                            )?
+                        } else {
+                            None
+                        };
                         let Some(completion) = completion else {
                             process
                                 .observing(store.complete_command(
@@ -1640,7 +1686,11 @@ async fn run_inner(
                                     rendered.push_str("\nLabel: ");
                                     rendered.push_str(&process.screen_process_text(&label, 1, 128));
                                 }
-                                if let Some((path, tail)) = projection.output {
+                                if let Some((path, mut tail)) = projection.output {
+                                    if bridged {
+                                        // Otherwise the screen hides every colored line.
+                                        tail = agent_run_adapters::redact::plain_text(&tail);
+                                    }
                                     rendered = rendered.replacen("\nOutput: unavailable", "", 1);
                                     rendered.push_str("\nLog: ");
                                     rendered.push_str(&process.screen_process_text(&path, 1, 1024));
@@ -1684,7 +1734,12 @@ async fn run_inner(
                     } else {
                         commands::steer_text(&payload)
                     };
-                    if let Some(text) = text {
+                    if let (Some(text), true) = (text, bridged) {
+                        crate::worker_input::hand_over(
+                            process, store, &record.id, cid, &payload, text,
+                        )
+                        .await?;
+                    } else if let Some(text) = text {
                         // A pending post-compaction brief rides on this turn;
                         // the journaled user text stays the steering text.
                         let sent =
@@ -2464,8 +2519,11 @@ async fn finish_inventory_ready(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let catalog = if watch {
         agent_run_domain::worker::watch_tools_json(false)
+    } else if research {
+        agent_run_domain::worker::finish_tools_json(true)
     } else {
-        agent_run_domain::worker::finish_tools_json(research)
+        // A plain explicit worker is also served `wait`.
+        agent_run_domain::worker::wait_tools_json()
     };
     let expected = worker_tool_names(&catalog, pooled);
     loop {
@@ -3289,6 +3347,7 @@ mod tests {
                 command: vec!["/fixture/bridge-hook".into()],
                 matcher: Some("mcp__agent-pool__.*".into()),
             },
+            pull_hook: None,
             codex: Some(agent_run_adapters::managed_role::CodexSelection {
                 pool_server: "agent-pool".into(),
                 pool_namespace: "agent_pool".into(),
@@ -3310,6 +3369,7 @@ mod tests {
             let role = super::ManagedCodexRole {
                 pre_tool_use: pinned,
                 permission_request: &permission,
+                session_start: &serde_json::Value::Null,
                 hook_state: &state,
                 inventory: &inventory,
                 selection: &selection,
@@ -3426,6 +3486,7 @@ mod tests {
         let managed = super::ManagedCodexRole {
             pre_tool_use: &hooks["PreToolUse"],
             permission_request: &hooks["PermissionRequest"],
+            session_start: &hooks["SessionStart"],
             hook_state: &hooks["state"],
             inventory: &live.selection.inventory,
             selection: &live.selection,

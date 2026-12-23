@@ -268,6 +268,130 @@ before its lease can be retried. A missing or malformed configuration at that
 point leaves the delivery unsent; a change after the lease never discards an
 acknowledgement or its evidence.
 
+## Instructions through Bridge
+
+`delivery.bridge.worker_input` selects who writes instructions into live workers.
+`"direct"`, the default, keeps the supervisor's own writes. With `"bridge"`,
+Agent Bridge delivers the instructions of new launches: `steer`, restart
+warnings, wait results, process and native job notices, and health pings.
+`steer` and restart warnings are published as urgent. A changed setting never
+moves an existing execution.
+
+`"bridge"` needs:
+
+- `observation_token_file`, which looks up the worker's session. Configuration
+  without it is refused;
+- a project memory brief that Bridge delivers, or none: `[memory_brief]
+  delivery = "bridge"` or `enabled = false`. Run adds its own brief only to
+  input it writes itself, so configuration with a Run-delivered brief is
+  refused, and a resumed lineage whose frozen brief is Run-delivered stays on
+  the direct route;
+- a Bridge release that writes into a running turn, with producer grants for
+  urgent publication, delivery scopes, 64 KiB messages to an address and every
+  `agent-run.*` instruction kind;
+- the native owner settings in each harness environment, and the `bridge-hook`
+  (OpenCode: the Bridge lifecycle plugin) that registers the worker's session.
+
+`agent-run doctor` checks a selected `"bridge"` setting: its `worker_input_*`
+findings name missing Bridge features and grants, harness environments without
+native owner settings and harnesses without a `bridge-hook`. It cannot see
+whether the installed Bridge release writes into a running turn, so confirm that
+release yourself.
+The ignored test `bridge_delivers_instructions_into_a_real_harness`
+(`crates/agent-run/tests/bridge_input_live.rs`) checks this with a real harness,
+model and Bridge release in a disposable home; its module documentation lists the
+variables. An older Run release refuses a configuration that contains the
+`worker_input` key: remove it before a rollback. The setting is not part of an
+execution's frozen identity, so the older release still reads and resumes
+executions admitted with it. That release closes no delivery scope, so Bridge can
+still hand an instruction it holds to an execution the release continues.
+
+A `steer` receipt that is still `pending` names the cause in `waiting`.
+`bridge_unavailable`: Bridge did not take the instruction; Run publishes it
+again and never writes it directly. `waiting_for_session`: Bridge does not know
+the worker's session; check the `bridge-hook` or OpenCode plugin of its harness.
+An instruction also stays `pending` while an earlier one of the same kind is
+open.
+
+The launch reads the setting from the current configuration. A system route, and
+a launch that cannot read it, use the setting of the admission, which
+`worker_input_setting` records when it was `"bridge"`. The launch records the
+route in one `worker_input_route` event, and a relaunch of the same execution
+keeps it. With `"bridge"` selected, a launch without an
+owner socket for running turns stays on the direct route and records
+`direct_no_carrier`: runs without an explicit finish, research-only and
+IPC-isolated roles, managed attempts, and harness environments without the native
+owner settings. Such a launch never moves to Bridge later.
+
+On the `bridge` input route the supervisor never writes a claimed instruction
+itself, also while Bridge is down. It freezes the event in the command's
+`payload_json.bridge`: the identity `agent-run.input:<execution>:<command>`, the
+scope `agent-run:input:<execution>`, the kind, the text and an optional expiry.
+
+The broker runs one pass a second over open instructions. It records the
+session address before the first publication, publishes the frozen event and
+records custody, so a crash at any point repeats the identical event. Until
+Bridge holds the event, a changed session address or credential addresses the
+same event identity again, after a status read. One instruction of each kind per
+execution is open at Bridge. This keeps each kind in order, and Bridge never
+joins two instructions into one message, which would name neither to the
+supervisor.
+
+Bridge delivers to the native session, which a continuation shares. Closing the
+scope of an ended execution is therefore a duty of its own, apart from the
+results of its instructions. While such an execution may have published an event
+and Bridge has not confirmed that it closed the scope, the pass asks again every
+five seconds, and at once when a Bridge launch ends. Each confirmation is one
+`worker_input_scope_retired` event that names its deployment, so an execution that published to two of them
+is over once each was configured and confirmed. This covers every published
+event, whatever result it got.
+
+A continuation asks less. An unconfirmed scope of its parent or of an earlier
+execution holds it back only while Bridge could still hand over an instruction
+of that scope, whatever route the continuation would take:
+
+| Published instruction | Without Bridge's confirmation |
+| --- | --- |
+| The native write was made (`accepted: true`: the harness replied, or the Claude frame was written), or Bridge reported it accepted or submitted by a hook | admitted |
+| Not delivered, and Bridge itself reported a final state: refused, disposed with no possible effect, or custody closed, as on expiry | admitted |
+| No result yet, with or without a started write | refused |
+| `accepted: null`: an unknown native outcome, `write_interrupted`, an event Bridge holds for review or in the harness, or one it lost | refused |
+| Not delivered without such a report: Bridge did not show the event, or had not closed it | refused |
+
+The broker records the second row in `payload_json.bridge.delivery.ruled_out`
+together with the result. To continue, admission asks Bridge to close the
+scopes, waits at most five seconds and otherwise refuses with
+`continuation_unavailable`, before any harness starts. A planned restart retries
+that refusal within its resume window. A lineage whose instructions are all
+admitted rows does not need Bridge. A deployment removed from or changed in the
+configuration cannot confirm, so restore it to continue the other ones.
+
+Bridge then calls the supervisor's owner socket. The supervisor rechecks expiry,
+cancellation and `finish`, commits `write_started` before its single native
+write and commits the result after it. A write that the harness refused, or that
+never left the supervisor, reopens the instruction, and Bridge's final state
+ends it. When the start cannot be recorded, nothing is written and the
+instruction goes back to Bridge. When the result cannot be recorded, the run
+ends.
+
+An instruction ends in one of three ways:
+
+- the supervisor stores the result of its write;
+- the broker finds a started write whose supervisor is gone and stores
+  `accepted:null`, `write_interrupted`, without asking Bridge;
+- no write was started, so the broker reads the event status from Bridge. After
+  the execution has ended it first retires the scope, which stops every delivery
+  Bridge has not begun.
+
+While Bridge is unreachable an instruction of a running worker waits. Once the
+execution has ended, an instruction that Bridge cannot account for within 600
+seconds ends with `accepted:null`, also when `delivery.bridge` was removed from
+the configuration; the clock starts again with the service. Its scope stays on
+the list, and the notice about a steer says that it may still arrive. A stored
+instruction that cannot be read is reported once in the service log and skipped.
+A stored result is never replaced, and an event with a started write is never
+written again.
+
 ## Capacity and diagnostics
 
 Agent Quota collects observations, computes quota standings and presents

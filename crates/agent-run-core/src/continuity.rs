@@ -106,8 +106,19 @@ enum Presence {
     KnownAbsent,
 }
 
-/// Native SQLite layout of one qualified OpenCode release, as far as the
-/// settled-session proof reads it.
+/// Where a qualified OpenCode release keeps assistant output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parts {
+    /// In `session_message.data.content`.
+    Inline,
+    /// In `session_part` rows ordered by `ordinal`. `data.content` keeps only
+    /// entries written before the split, which follow the rows.
+    Split,
+}
+
+/// What Run relies on that differs between qualified OpenCode releases: the
+/// native SQLite layout, as far as the settled-session proof reads it, and
+/// whether mapped providers are qualified.
 #[derive(Debug)]
 struct OpenCodeSchema {
     /// Exact `session_v2.version` and `/api/info` version string.
@@ -117,13 +128,23 @@ struct OpenCodeSchema {
     pending: &'static [(&'static str, Presence)],
     /// `session_v2.time_suspended`, which must be null when present.
     suspension: Presence,
+    /// `session_v2.doorbell`, a pending wake of the session by the next
+    /// server, which must be false when present.
+    doorbell: Presence,
+    /// Storage of assistant tool calls, text and reasoning.
+    parts: Parts,
+    /// Whether Run's mapped provider overlay and effort variants are
+    /// qualified against this release.
+    mapped_providers: bool,
 }
 
 /// OpenCode releases whose server protocol and native session schema are
 /// qualified. 2.0.28 stays: its schema and protocol were qualified against a
 /// source build, existing seals name it, and no other code path depends on an
 /// official binary. 2.3.0 drops `session_pending` (pending input lives only in
-/// `session_inbox`) and adds `session_v2.time_suspended`.
+/// `session_inbox`) and adds `session_v2.time_suspended`. 2.6.6 moves assistant
+/// content into `session_part` and adds `session_v2.doorbell`. The list is
+/// exact: a release is added only after its behaviour has been checked.
 const OPENCODE_SCHEMAS: &[OpenCodeSchema] = &[
     OpenCodeSchema {
         version: "2.0.28",
@@ -132,6 +153,9 @@ const OPENCODE_SCHEMAS: &[OpenCodeSchema] = &[
             ("session_pending", Presence::Required),
         ],
         suspension: Presence::KnownAbsent,
+        doorbell: Presence::KnownAbsent,
+        parts: Parts::Inline,
+        mapped_providers: false,
     },
     OpenCodeSchema {
         version: "2.3.0",
@@ -140,6 +164,20 @@ const OPENCODE_SCHEMAS: &[OpenCodeSchema] = &[
             ("session_pending", Presence::KnownAbsent),
         ],
         suspension: Presence::Required,
+        doorbell: Presence::KnownAbsent,
+        parts: Parts::Inline,
+        mapped_providers: true,
+    },
+    OpenCodeSchema {
+        version: "2.6.6",
+        pending: &[
+            ("session_inbox", Presence::Required),
+            ("session_pending", Presence::KnownAbsent),
+        ],
+        suspension: Presence::Required,
+        doorbell: Presence::Required,
+        parts: Parts::Split,
+        mapped_providers: true,
     },
 ];
 
@@ -151,6 +189,11 @@ pub fn opencode_qualified_versions() -> impl Iterator<Item = &'static str> {
 /// Whether `version` is exactly one qualified OpenCode release.
 pub fn opencode_version_qualified(version: &str) -> bool {
     opencode_schema(version).is_some()
+}
+
+/// Whether mapped providers are qualified for exactly this OpenCode release.
+pub fn opencode_mapped_qualified(version: &str) -> bool {
+    opencode_schema(version).is_some_and(|schema| schema.mapped_providers)
 }
 
 /// Selects the exact schema of a qualified OpenCode version.
@@ -471,10 +514,52 @@ fn sqlite_has(
     Ok(count != 0)
 }
 
+/// Reads the session's split assistant parts, keyed by message id and counted
+/// against the shared history `bytes` bound. Rows are selected by either key,
+/// so a row filed under another session is seen and refused, not skipped.
+fn sqlite_parts(
+    transaction: &rusqlite::Transaction<'_>,
+    session: &str,
+    bytes: &mut usize,
+) -> Result<BTreeMap<String, Vec<Value>>> {
+    let mut statement = transaction
+        .prepare("SELECT message_id,session_id,data FROM session_part WHERE session_id=?1 OR message_id IN (SELECT id FROM session_message WHERE session_id=?1) ORDER BY message_id,ordinal LIMIT 16385")
+        .map_err(|_| unavailable("OpenCode message part schema is incompatible"))?;
+    let mut cursor = statement
+        .query([session])
+        .map_err(|_| unavailable("OpenCode message parts are unreadable"))?;
+    let mut parts = BTreeMap::<String, Vec<Value>>::new();
+    let mut count = 0usize;
+    while let Some(row) = cursor
+        .next()
+        .map_err(|_| unavailable("OpenCode message part scan failed"))?
+    {
+        let (message, owner, raw): (String, String, String) =
+            (|| Ok::<_, rusqlite::Error>((row.get(0)?, row.get(1)?, row.get(2)?)))()
+                .map_err(|_| unavailable("OpenCode message part is incomplete"))?;
+        if owner != session {
+            return Err(unavailable(
+                "OpenCode message part belongs to another session",
+            ));
+        }
+        count += 1;
+        *bytes = bytes.saturating_add(raw.len());
+        if count > 16384 || *bytes > MAX_HISTORY_BYTES {
+            return Err(unavailable("OpenCode projected history exceeds bound"));
+        }
+        parts.entry(message).or_default().push(
+            serde_json::from_str(&raw)
+                .map_err(|_| unavailable("OpenCode message part is malformed"))?,
+        );
+    }
+    Ok(parts)
+}
+
 /// Reads a WAL-aware query-only snapshot of one settled native session written
 /// by a qualified OpenCode version, using that version's schema. Pending input,
-/// suspension, compaction, revert, unfinished assistant/tool output, missing
-/// sessions, unqualified versions or incompatible schemas refuse. A table or
+/// suspension, a pending wake, compaction, revert, unfinished assistant/tool
+/// output, parts without their assistant message, missing sessions,
+/// unqualified versions or incompatible schemas refuse. A table or
 /// column may be missing only where the session's version is known to lack it.
 /// Full native JSON stays in memory; only its hash/count/version leave this
 /// function. No provider credentials are queried.
@@ -505,19 +590,38 @@ fn sqlite_state(root: &Path, session: &str) -> Result<SqliteState> {
     {
         return Err(unavailable("OpenCode session is not structurally settled"));
     }
-    if sqlite_has(&transaction, "session_v2", Some("time_suspended"))? {
-        let suspended: bool = transaction
-            .query_row(
-                "SELECT time_suspended IS NOT NULL FROM session_v2 WHERE id=?1",
-                [session],
-                |row| row.get(0),
-            )
-            .map_err(|_| unavailable("OpenCode suspension state is incompatible"))?;
-        if suspended {
-            return Err(unavailable("OpenCode session is suspended"));
+    for (column, set, presence, state_name, refusal) in [
+        (
+            "time_suspended",
+            "IS NOT NULL",
+            schema.suspension,
+            "suspension",
+            "OpenCode session is suspended",
+        ),
+        (
+            "doorbell",
+            "<> 0",
+            schema.doorbell,
+            "wake",
+            "OpenCode session has a pending wake",
+        ),
+    ] {
+        let incompatible = || unavailable(format!("OpenCode {state_name} state is incompatible"));
+        if sqlite_has(&transaction, "session_v2", Some(column))? {
+            // Column and predicate come only from the static list above.
+            let found: bool = transaction
+                .query_row(
+                    &format!("SELECT {column} {set} FROM session_v2 WHERE id=?1"),
+                    [session],
+                    |row| row.get(0),
+                )
+                .map_err(|_| incompatible())?;
+            if found {
+                return Err(unavailable(refusal));
+            }
+        } else if presence == Presence::Required {
+            return Err(incompatible());
         }
-    } else if schema.suspension == Presence::Required {
-        return Err(unavailable("OpenCode suspension state is incompatible"));
     }
     for (table, presence) in schema.pending {
         if !sqlite_has(&transaction, table, None)? {
@@ -544,6 +648,10 @@ fn sqlite_state(root: &Path, session: &str) -> Result<SqliteState> {
         .map_err(|_| unavailable("OpenCode messages are unreadable"))?;
     let mut messages = Vec::new();
     let mut bytes = 0usize;
+    let mut split = match schema.parts {
+        Parts::Inline => BTreeMap::new(),
+        Parts::Split => sqlite_parts(&transaction, session, &mut bytes)?,
+    };
     while let Some(row) = cursor
         .next()
         .map_err(|_| unavailable("OpenCode message scan failed"))?
@@ -566,7 +674,9 @@ fn sqlite_state(root: &Path, session: &str) -> Result<SqliteState> {
         }
         let data: Value =
             serde_json::from_str(&raw).map_err(|_| unavailable("OpenCode message is malformed"))?;
+        let mut rows = Vec::new();
         if kind == "assistant" {
+            rows = split.remove(&id).unwrap_or_default();
             if data.pointer("/time/completed").is_none_or(Value::is_null) {
                 return Err(unavailable("OpenCode assistant output is unfinished"));
             }
@@ -574,7 +684,11 @@ fn sqlite_state(root: &Path, session: &str) -> Result<SqliteState> {
                 .as_array()
                 .ok_or_else(|| unavailable("OpenCode assistant content is missing"))?;
             let mut tools = std::collections::BTreeSet::new();
-            for part in parts.iter().filter(|part| part["type"] == "tool") {
+            for part in rows
+                .iter()
+                .chain(parts)
+                .filter(|part| part["type"] == "tool")
+            {
                 let id = part["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -589,7 +703,17 @@ fn sqlite_state(root: &Path, session: &str) -> Result<SqliteState> {
                 }
             }
         }
-        messages.push(serde_json::json!({"id":id,"type":kind,"seq":sequence,"data":data}));
+        let mut message = serde_json::json!({"id":id,"type":kind,"seq":sequence,"data":data});
+        // Inline releases keep the digest shape of their existing seals.
+        if schema.parts == Parts::Split {
+            message["parts"] = Value::Array(rows);
+        }
+        messages.push(message);
+    }
+    if !split.is_empty() {
+        return Err(unavailable(
+            "OpenCode message part has no assistant message",
+        ));
     }
     if messages.is_empty() {
         return Err(unavailable("OpenCode history has no projected input"));
@@ -1158,8 +1282,8 @@ mod tests {
 
     use super::{
         HarnessId, HistorySeal, Path, check_crash_history, fork_crash_history,
-        opencode_qualified_versions, opencode_version_qualified, prove, seal, verify,
-        verify_opencode_started,
+        opencode_mapped_qualified, opencode_qualified_versions, opencode_version_qualified, prove,
+        seal, verify, verify_opencode_started,
     };
     use std::fs;
 
@@ -1736,6 +1860,8 @@ mod tests {
     /// Creates the proof's tables in the shape `version` writes: 2.0.28 keeps
     /// `session_pending`; 2.3.0 has only `session_inbox` (with its native
     /// columns) and adds `time_suspended`/`resume_attempts` to `session_v2`.
+    /// 2.6.6 adds `doorbell` and keeps the assistant's tool call in
+    /// `session_part`, leaving `data.content` empty.
     fn native_sqlite_version(root: &Path, version: &str) -> rusqlite::Connection {
         let connection = rusqlite::Connection::open(root.join("opencode.db")).unwrap();
         let (extra_columns, extra_values, pending) = if version == "2.0.28" {
@@ -1758,6 +1884,12 @@ mod tests {
             INSERT INTO session_v2 VALUES('ses_one','/work','agent-run','{{}}','[]','{version}',5,'succeeded',NULL,NULL{extra_values});
             INSERT INTO session_message VALUES('msg_one','ses_one','user',1,'{{\"text\":\"marker\"}}');
             INSERT INTO session_message VALUES('msg_two','ses_one','assistant',2,'{{\"time\":{{\"completed\":5}},\"content\":[{{\"type\":\"tool\",\"id\":\"finish\",\"state\":{{\"status\":\"completed\"}}}}]}}');")).unwrap();
+        if version == "2.6.6" {
+            connection.execute_batch("ALTER TABLE session_v2 ADD doorbell INTEGER NOT NULL DEFAULT false;
+                CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);
+                UPDATE session_message SET data='{\"time\":{\"completed\":5},\"content\":[]}' WHERE id='msg_two';
+                INSERT INTO session_part VALUES('msg_two','ses_one',0,'tool','finish','{\"type\":\"tool\",\"id\":\"finish\",\"state\":{\"status\":\"completed\"}}');").unwrap();
+        }
         connection
     }
 
@@ -1766,13 +1898,103 @@ mod tests {
     fn opencode_qualified_versions_are_exact() {
         assert_eq!(
             opencode_qualified_versions().collect::<Vec<_>>(),
-            ["2.0.28", "2.3.0"]
+            ["2.0.28", "2.3.0", "2.6.6"]
         );
-        for version in ["2.0.28", "2.3.0"] {
+        for version in ["2.0.28", "2.3.0", "2.6.6"] {
             assert!(opencode_version_qualified(version), "{version}");
         }
-        for version in ["", "2.3", "2.3.1", "2.2.0", "v2.3.0", "2.3.0 ", "2.0.27"] {
+        for version in [
+            "", "2.3", "2.3.1", "2.2.0", "v2.3.0", "2.3.0 ", "2.0.27", "2.6", "2.6.5", "2.6.7",
+        ] {
             assert!(!opencode_version_qualified(version), "{version:?}");
+            assert!(!opencode_mapped_qualified(version), "{version:?}");
+        }
+        assert!(!opencode_mapped_qualified("2.0.28"));
+        for version in ["2.3.0", "2.6.6"] {
+            assert!(opencode_mapped_qualified(version), "{version}");
+        }
+    }
+
+    /// 2.6.6 moves assistant content into `session_part`: the proof covers
+    /// those rows and refuses unsettled, misfiled or unreadable ones.
+    #[test]
+    fn opencode_266_proof_covers_split_message_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = native_sqlite_version(root.path(), "2.6.6");
+        let sealed = seal(HarnessId::OpenCode, root.path(), "ses_one").unwrap();
+        assert_eq!(
+            sealed.sqlite.as_ref().unwrap().version.as_deref(),
+            Some("2.6.6")
+        );
+        verify_opencode_started(&sealed, root.path(), "ses_one", "2.6.6").unwrap();
+
+        let changed = |change: &str, undo: &str| {
+            connection.execute_batch(change).unwrap();
+            let error = verify_opencode_started(&sealed, root.path(), "ses_one", "2.6.6")
+                .unwrap_err()
+                .to_string();
+            connection.execute_batch(undo).unwrap();
+            error
+        };
+        // Only the part rows change: the message row stays byte-identical.
+        assert!(
+            changed(
+                "UPDATE session_part SET data=json_set(data,'$.state.output','forged')",
+                "UPDATE session_part SET data=json_remove(data,'$.state.output')",
+            )
+            .contains("changed during startup")
+        );
+        verify_opencode_started(&sealed, root.path(), "ses_one", "2.6.6").unwrap();
+        for (change, undo, reason) in [
+            (
+                "UPDATE session_part SET data=json_set(data,'$.state.status','running')",
+                "UPDATE session_part SET data=json_set(data,'$.state.status','completed')",
+                "tool lifecycle is unresolved",
+            ),
+            (
+                "UPDATE session_part SET session_id='ses_two'",
+                "UPDATE session_part SET session_id='ses_one'",
+                "belongs to another session",
+            ),
+            (
+                "INSERT INTO session_part VALUES('msg_one','ses_one',0,'text',NULL,'{}')",
+                "DELETE FROM session_part WHERE message_id='msg_one'",
+                "has no assistant message",
+            ),
+            (
+                "UPDATE session_part SET data='not json'",
+                "UPDATE session_part SET data='{}'",
+                "part is malformed",
+            ),
+            (
+                "ALTER TABLE session_part RENAME TO kept",
+                "ALTER TABLE kept RENAME TO session_part",
+                "part schema is incompatible",
+            ),
+        ] {
+            let error = changed(change, undo);
+            assert!(error.contains(reason), "{change}: {error}");
+        }
+    }
+
+    /// A 2.6.6 session marked to be woken by the next server is not settled,
+    /// and a 2.6.6 database without that mark's column is not the known schema.
+    #[test]
+    fn opencode_266_proof_refuses_a_pending_wake() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = native_sqlite_version(root.path(), "2.6.6");
+        for (change, reason) in [
+            ("UPDATE session_v2 SET doorbell=1", "has a pending wake"),
+            (
+                "ALTER TABLE session_v2 DROP COLUMN doorbell",
+                "wake state is incompatible",
+            ),
+        ] {
+            connection.execute_batch(change).unwrap();
+            let error = seal(HarnessId::OpenCode, root.path(), "ses_one")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{change}: {error}");
         }
     }
 

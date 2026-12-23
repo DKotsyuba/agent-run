@@ -764,7 +764,15 @@ fn boundary(kind: OpKindRef, phase: RejectStage) -> PersistenceOperation {
         (K::FinishTerminal, _) => P::TerminalCommit,
         (K::RetainCleanupEvidence | K::ProviderCleanup, _) => P::CleanupWrite,
         (K::ClaimCommand, _) => P::CommandClaim,
-        (K::EnqueueCommand | K::CompleteCommand | K::ObservedCommandResult, _) => P::CommandWrite,
+        (
+            K::EnqueueCommand
+            | K::CompleteCommand
+            | K::ObservedCommandResult
+            | K::HandOverCommand
+            | K::BeginCommandWrite
+            | K::UpdateInput,
+            _,
+        ) => P::CommandWrite,
         _ => P::WriterApply,
     }
 }

@@ -2586,6 +2586,18 @@ async fn serve_endpoints(
             }
         }
     });
+    let input_service = service.clone();
+    workers.spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut broker = agent_run_core::worker_input::InputBroker::default();
+        loop {
+            ticker.tick().await;
+            if let Err(error) = broker.tick(&input_service).await {
+                maintenance_diagnostic("worker_input", "pass", &error);
+            }
+        }
+    });
     let refresher = service.clone();
 
     let home = service.home.clone();

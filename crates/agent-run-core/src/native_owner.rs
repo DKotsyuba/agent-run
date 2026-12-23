@@ -2,13 +2,19 @@
 use crate::{Result, persist::Persist, profiles::Profile, state::Record};
 use agent_run_adapters::{
     io::Process,
-    native_owner::{self, Call},
+    native_owner::{self, Call, Reply},
 };
-use agent_run_domain::domain::{Constraint, Status};
+use agent_run_domain::domain::{AgentId, Constraint, Status};
 use agent_run_platform::process;
+use agent_run_store::{
+    ops::JournalFragment,
+    worker_input::{self, InputKind, WriteRefusal, WriteStart},
+};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Strip retired build qualifiers from every launch and remove owner settings for one-shot, restricted or unsupported launches.
+/// Strip retired build qualifiers and inherited owner features from every launch and remove owner settings for one-shot, restricted or unsupported launches.
+/// A launch whose loop takes active input sets [`native_owner::FEATURES`] afterwards.
 pub fn configure(
     environment: &mut BTreeMap<String, String>,
     record: &Record,
@@ -18,6 +24,7 @@ pub fn configure(
     for key in native_owner::RETIRED_SETTINGS {
         environment.remove(key);
     }
+    environment.remove(native_owner::FEATURES);
     if !supported
         || !record.request.explicit_finish
         || role.research_tools_only()
@@ -34,7 +41,7 @@ pub fn configure(
         environment.remove(native_owner::LOCATOR);
     }
 }
-/// Refuse before effect unless the same owned child/session and original logical admission are still live and positively idle.
+/// Refuse before effect unless the same owned child/session and original logical admission are still live and, for a wake, positively idle.
 /// Storage/identity failures are unavailable evidence, never permission to wake an unknown or terminal actor.
 pub fn refusal(
     process: &Process,
@@ -60,6 +67,7 @@ pub fn refusal(
         session,
         &call.request.thread_id,
         call.deadline,
+        call.request.wake_only,
         idle,
         closing,
     )
@@ -73,6 +81,7 @@ fn refusal_common(
     session: Option<&str>,
     target_session: &str,
     deadline: tokio::time::Instant,
+    wake_only: bool,
     idle: bool,
     closing: bool,
 ) -> Result<Option<&'static str>> {
@@ -119,6 +128,9 @@ fn refusal_common(
     if store.cancel_pending(&record.id)? {
         return Ok(Some("cancelled"));
     }
+    if !wake_only {
+        return Ok(None);
+    }
     if !idle {
         return Ok(Some("not_idle"));
     }
@@ -129,6 +141,264 @@ fn refusal_common(
         return Ok(Some("not_idle"));
     }
     Ok(None)
+}
+
+/// What the harness loop does with one owner request.
+pub enum InputStart {
+    /// Answer now; nothing may be written.
+    Answer(Reply),
+    /// Write the request text once, then call [`finish_input`].
+    Write {
+        /// Agent Run's own instruction behind the event, absent for another producer.
+        instruction: Option<Instruction>,
+    },
+}
+
+/// Agent Run's own instruction that a harness loop is about to write.
+pub struct Instruction {
+    /// Command that receives the result.
+    pub command: i64,
+    /// Subject of the instruction.
+    kind: InputKind,
+    /// Text without Bridge's frame.
+    text: String,
+}
+
+impl Instruction {
+    /// Transcript rows of the instruction, as the direct route journals them: the
+    /// redacted text without Bridge's frame, and nothing for a process result.
+    pub fn fragments(
+        &self,
+        process: &Process,
+        store: &Persist,
+        run: &AgentId,
+    ) -> Result<Vec<JournalFragment>> {
+        if self.kind == InputKind::Process {
+            return Ok(Vec::new());
+        }
+        store.user_fragments(run, &process.redact(&self.text))
+    }
+}
+
+/// How the one native write of an owner request ended.
+pub enum InputEnd<'a> {
+    /// The harness acknowledged the input.
+    Accepted {
+        /// Finite receipt protocol of the harness.
+        protocol: &'static str,
+        /// Native turn or input identifier.
+        native_id: &'a str,
+    },
+    /// The complete Claude stdin frame was written; no reply exists yet.
+    Written {
+        /// UUID of the written frame.
+        native_id: &'a str,
+    },
+    /// The harness refused the input. Bridge keeps it and may deliver it later,
+    /// also through a hook, so the instruction stays open.
+    Rejected,
+    /// Nothing was sent because the native channel is full; Bridge may try again.
+    Unsent,
+    /// The input may have reached the harness; it is never written again.
+    Unknown {
+        /// Finite code of the uncertainty.
+        reason: &'static str,
+    },
+}
+
+/// Decides whether the harness loop may write one owner request.
+///
+/// The caller has reserved the call id in [`native_owner::Calls`]. An event of
+/// Agent Run itself also needs its command row: a stored outcome is returned as
+/// it is, and the start of the write is durable before this returns
+/// [`InputStart::Write`]. A storage failure refuses the write.
+///
+/// The caller must have no other owner write in progress. A recorded start
+/// without a result is then left over, for example because the store's answer
+/// was lost, and ends here as possibly delivered.
+pub async fn begin_input(
+    process: &mut Process,
+    store: &mut Persist,
+    record: &Record,
+    call: &Call,
+    session: Option<&str>,
+    idle: bool,
+    closing: bool,
+) -> InputStart {
+    let id = &call.request.call_id;
+    let unsent = |reason| InputStart::Answer(Reply::unsent(id, reason));
+    let source = match &call.request.source {
+        Some(source) if worker_input::is_event_id(&source.event_id) => {
+            if source.producer != "agent-run" {
+                return unsent("invalid_request");
+            }
+            Some(source)
+        }
+        _ => None,
+    };
+    let mut handed = None;
+    if let Some(source) = source {
+        let scope = source.scope.as_deref();
+        match worker_input::find_write(&store.conn, &record.id, &source.event_id, scope) {
+            Ok(Ok((command, input))) => {
+                handed = Some(Instruction {
+                    command,
+                    kind: input.kind,
+                    text: input.text,
+                });
+            }
+            Ok(Err(WriteStart::Interrupted { command_id })) => {
+                let result = json!({"accepted":null,"reason":"write_interrupted"});
+                let stored = store.complete_command(&record.id, command_id, &result);
+                return match process.observing(stored).await {
+                    Ok(()) => InputStart::Answer(Reply::unknown(id)),
+                    // Bridge asks again, so the result is stored then.
+                    Err(_) => unsent("unavailable"),
+                };
+            }
+            Ok(Err(over)) => return InputStart::Answer(write_reply(id, &over)),
+            Err(_) => return unsent("unavailable"),
+        }
+    }
+    let refused = refusal(process, store, record, call, session, idle, closing);
+    if let Some(reason) = refused.unwrap_or(Some("unavailable")) {
+        return unsent(reason);
+    }
+    let Some(source) = source else {
+        return InputStart::Write { instruction: None };
+    };
+    let started = store.begin_command_write(&record.id, &source.event_id, source.scope.as_deref());
+    match process.observing(started).await {
+        Ok(WriteStart::Started { .. }) => InputStart::Write {
+            instruction: handed,
+        },
+        Ok(over) => InputStart::Answer(write_reply(id, &over)),
+        Err(_) => {
+            // The start may be stored although its reply was lost. Nothing is
+            // written, so the instruction goes back to Bridge.
+            if let Some(own) = &handed {
+                let result = json!({"accepted":false,"reason":"native_rejected"});
+                let _ = store
+                    .complete_command(&record.id, own.command, &result)
+                    .await;
+            }
+            unsent("unavailable")
+        }
+    }
+}
+
+/// Stores how the write of an owner request ended and returns its receipt.
+///
+/// `worker_turn` and `fragments` are stored with an accepted or written
+/// instruction, as [`Persist::observed_command_result`] describes. For another
+/// producer's event (`command` is `None`) only the receipt is built, and the
+/// caller records its own turn change.
+///
+/// # Errors
+/// The outcome could not be stored. The caller drops the call, so Bridge
+/// records an unknown outcome, and must not write the input again.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_input(
+    process: &mut Process,
+    store: &mut Persist,
+    record: &Record,
+    call_id: &str,
+    command: Option<i64>,
+    end: InputEnd<'_>,
+    worker_turn: Option<bool>,
+    fragments: Vec<JournalFragment>,
+) -> Result<Reply> {
+    let (reply, result, strength) = match end {
+        InputEnd::Accepted {
+            protocol,
+            native_id,
+        } => (
+            Reply::accepted(call_id, protocol, native_id),
+            json!({"accepted":true,"evidence":"native_reply","protocol":protocol,"native_id":native_id}),
+            Some("native_accepted"),
+        ),
+        InputEnd::Written { native_id } => (
+            Reply::written(call_id, native_id),
+            json!({"accepted":true,"evidence":"stdin_written","protocol":"claude_input","native_id":native_id}),
+            Some("stdin_written"),
+        ),
+        InputEnd::Rejected => (
+            Reply::unsent(call_id, "unavailable"),
+            json!({"accepted":false,"reason":"native_rejected"}),
+            None,
+        ),
+        InputEnd::Unsent => (
+            Reply::unsent(call_id, "capacity"),
+            json!({"accepted":false,"reason":"backlog_pressure_unsent"}),
+            None,
+        ),
+        InputEnd::Unknown { reason } => (
+            Reply::unknown(call_id),
+            json!({"accepted":null,"reason":reason}),
+            None,
+        ),
+    };
+    let Some(command) = command else {
+        return Ok(reply);
+    };
+    match strength {
+        Some(strength) => {
+            process
+                .observing(store.observed_command_result(
+                    &record.id,
+                    command,
+                    &result,
+                    strength,
+                    worker_turn,
+                    fragments,
+                ))
+                .await?;
+        }
+        None => {
+            process
+                .observing(store.complete_command(&record.id, command, &result))
+                .await?;
+        }
+    }
+    Ok(reply)
+}
+
+/// Receipt of an instruction that may not be written now.
+fn write_reply(call_id: &str, over: &WriteStart) -> Reply {
+    match over {
+        WriteStart::Finished { result } => result_reply(call_id, result),
+        WriteStart::Refused { reason } => Reply::unsent(
+            call_id,
+            match reason {
+                WriteRefusal::ActorMismatch => "actor_mismatch",
+                WriteRefusal::InvalidRequest => "invalid_request",
+                WriteRefusal::Finished => "finished",
+                WriteRefusal::Cancelled => "cancelled",
+                WriteRefusal::Stale => "unavailable",
+            },
+        ),
+        WriteStart::Started { .. } | WriteStart::Interrupted { .. } => Reply::unknown(call_id),
+    }
+}
+
+/// Repeats the receipt that belongs to a stored command result.
+fn result_reply(call_id: &str, result: &Value) -> Reply {
+    if result["accepted"] == false {
+        let cancelled = result["reason"] == "cancelled";
+        return Reply::unsent(call_id, if cancelled { "cancelled" } else { "finished" });
+    }
+    let protocol = ["codex_turn", "claude_input", "opencode_input"]
+        .into_iter()
+        .find(|protocol| result["protocol"] == *protocol);
+    match (
+        result["evidence"].as_str(),
+        protocol,
+        result["native_id"].as_str(),
+    ) {
+        (Some("native_reply"), Some(protocol), Some(id)) => Reply::accepted(call_id, protocol, id),
+        (Some("stdin_written"), _, Some(id)) => Reply::written(call_id, id),
+        _ => Reply::unknown(call_id),
+    }
 }
 
 /// Extend the shared owner fence with the frozen managed role, this launch's
@@ -156,6 +426,7 @@ pub(crate) fn refusal_v2(
         session,
         &request.thread_id,
         deadline,
+        true,
         idle,
         closing,
     )? {
@@ -550,7 +821,6 @@ mod managed_tests {
         domain::{AgentId, StartRequest},
         owner_v2::{OutboxIntent, RequestV2, outbox_digest},
     };
-    use serde_json::json;
     use std::{collections::BTreeMap, time::Duration};
 
     /// The native pipe, writer fence, qualification and exact target all meet in

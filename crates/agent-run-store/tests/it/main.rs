@@ -83,6 +83,8 @@ mod transcript_blocks;
 mod unlimited_executions;
 #[path = "../worker_finish.rs"]
 mod worker_finish;
+#[path = "../worker_input.rs"]
+mod worker_input;
 #[path = "../worker_notifications.rs"]
 mod worker_notifications;
 #[path = "../writer_apply.rs"]

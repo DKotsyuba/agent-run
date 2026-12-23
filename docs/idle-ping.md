@@ -42,6 +42,7 @@ challenge. The existing adapter writes it to the same session. Cancellation,
 finish, attempt identity, new task activity and pending native work are rechecked
 before input. OpenCode additionally obtains fresh native idle/empty-inbox proof.
 Unknown delivery is never repeated under a new identity.
+A Bridge instruction open that long records `instruction_held_by_bridge`.
 
 The model receives the challenge id and calls private `health_reply` with that
 id and `working`, `waiting` or `blocked`. Authentication binds the reply to the

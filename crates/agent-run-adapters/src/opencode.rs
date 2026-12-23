@@ -109,7 +109,7 @@ pub fn model_ref(model: &str) -> Result<Value> {
     Ok(json!({"providerID":provider,"id":id}))
 }
 
-/// Binds an explicit Run effort to the same named variant in OpenCode 2.3.0.
+/// Binds an explicit Run effort to the same named OpenCode variant.
 /// Legacy providers retain their existing refusal. Startup verifies the
 /// selected variant against the live model inventory before sending input.
 pub fn model_with_effort(native_model: &str, mapped: bool, effort: Option<&str>) -> Result<Value> {
@@ -191,7 +191,7 @@ const EDIT_OUTSIDE_WORKDIR: [&str; 3] = ["/*", "..", "../*"];
 /// Builds ordered native tool permissions from a validated frozen role.
 /// `home` names its sealed skills. The native editor scope is the session
 /// directory, which the supervisor sets to the request workdir: OpenCode 2.3.0
-/// names a path inside the session (or detected project) directory by its
+/// and 2.6.6 name a path inside the session (or detected project) directory by its
 /// `/`-separated path relative to the session directory and any other path by
 /// its absolute form, and its patterns are anchored with `*` crossing `/`.
 /// Edits therefore allow every relative resource and deny absolute ones and
@@ -479,7 +479,7 @@ impl Client {
         Ok(serde_json::from_slice(&bytes)?)
     }
     /// Opens the volatile native event stream; its body has no lifetime deadline.
-    /// Standard v2 serve (2.0.28, 2.3.0) does not persist event payloads, so
+    /// Standard v2 serve (every qualified release) does not persist event payloads, so
     /// recovery uses messages.
     pub async fn subscribe(&self) -> Result<Log> {
         let route = "/api/event";

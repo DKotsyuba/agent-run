@@ -703,6 +703,9 @@ pub struct Restart {
     /// Resume a prepared operation after its manager definitively failed.
     #[arg(long, conflicts_with = "request_id")]
     pub recover: Option<i64>,
+    /// Restart although Agent Bridge is down and running workers get no notice.
+    #[arg(long, conflicts_with = "recover")]
+    pub force: bool,
 }
 
 /// Administrative account registry operations; references name existing
@@ -972,8 +975,8 @@ pub enum Hook {
 pub struct HookBind {
     #[command(flatten)]
     pub transport: HookTransport,
-    /// Bind exactly like the default hook but print `{}` instead of host
-    /// context; failures keep their stderr diagnostics and exit status.
+    /// Bind exactly like the default hook but tell the host session nothing:
+    /// print `{}`, exit 0 and record any failure in the Run log instead.
     #[arg(long)]
     pub quiet: bool,
 }
@@ -1869,12 +1872,23 @@ pub fn doctor_invocation(arguments: &[std::ffi::OsString]) -> bool {
     false
 }
 
-/// Identifies only the leading `hook context` command before Clap validation,
-/// ignoring global options. Extend this recognizer alongside any future global
-/// options. Task text, ordinary `context`, and `hook bind`
-/// never gain advisory handling. Parse failures of recognized context hooks
-/// remain validation failures in diagnostics, with a nonblocking process exit.
+/// Identifies only the leading `hook context` command before Clap validation.
+/// Task text, ordinary `context`, and `hook bind` never gain advisory handling.
+/// Parse failures of recognized context hooks remain validation failures in
+/// diagnostics, with a nonblocking process exit.
 pub fn context_hook_invocation(arguments: &[std::ffi::OsString]) -> bool {
+    leading_hook(arguments, "context")
+}
+
+/// Identifies `hook bind --quiet` before Clap validation, so that even a parse
+/// failure stays out of the host session. Without `--quiet` the hook is strict.
+pub fn quiet_bind_invocation(arguments: &[std::ffi::OsString]) -> bool {
+    leading_hook(arguments, "bind") && arguments.iter().any(|argument| argument == "--quiet")
+}
+
+/// Whether the leading command is `hook <name>`, ignoring global options.
+/// Extend this recognizer alongside any future global options.
+fn leading_hook(arguments: &[std::ffi::OsString], name: &str) -> bool {
     let mut arguments = arguments.iter().skip(1);
     let mut commands = Vec::new();
     while let Some(argument) = arguments.next() {
@@ -1890,7 +1904,7 @@ pub fn context_hook_invocation(arguments: &[std::ffi::OsString]) -> bool {
         } else {
             commands.push(argument);
             if commands.len() == 2 {
-                return commands[0] == "hook" && commands[1] == "context";
+                return commands[0] == "hook" && commands[1] == name;
             }
         }
     }
@@ -2580,10 +2594,17 @@ fn restart_hook_payload(payload: &Value, transport: &str) -> Result<Option<Value
 }
 
 /// Reports all batch diagnostics to the host on its blocking stderr channel.
-/// `quiet` drops the host context so only `{}` reaches stdout.
+/// With `quiet` the host gets `{}` and exit 0, and the log gets the failures;
+/// stderr gets only those the log dropped.
 fn emit_bind_output(mut value: Value, output: &CliOutput, quiet: bool) -> Result<i32> {
-    if quiet && let Some(object) = value.as_object_mut() {
-        object.remove("hookSpecificOutput");
+    if quiet {
+        for error in value["bindingErrors"].as_array().into_iter().flatten() {
+            hooks::bind::log_failure(&Error::Runtime(
+                error.as_str().unwrap_or_default().to_owned(),
+            ));
+        }
+        output(&json!({}))?;
+        return Ok(0);
     }
     if let Some(object) = value.as_object_mut()
         && let Some(errors) = object.remove("bindingErrors")
@@ -3738,8 +3759,8 @@ mod login_selection_tests {
         assert!(!safe.to_string().contains("private task"));
     }
 
-    /// `--quiet` exists only on `hook bind` and never prints host context,
-    /// while batch failures keep their blocking exit status.
+    /// `--quiet` exists only on `hook bind` and never reaches the host session,
+    /// while batch failures without it keep their blocking exit status.
     #[test]
     fn quiet_bind_is_bind_only_and_prints_no_context() {
         use clap::Parser;
@@ -3776,12 +3797,31 @@ mod login_selection_tests {
             super::emit_bind_output(bound.clone(), &output, true).unwrap(),
             0
         );
-        assert_eq!(super::emit_bind_output(failed, &output, true).unwrap(), 2);
+        assert_eq!(
+            super::emit_bind_output(failed.clone(), &output, true).unwrap(),
+            0
+        );
         assert_eq!(super::emit_bind_output(bound, &output, false).unwrap(), 0);
         let printed = printed.lock().unwrap();
         assert_eq!(printed[0], serde_json::json!({}));
         assert_eq!(printed[1], serde_json::json!({}));
         assert!(printed[2]["hookSpecificOutput"]["additionalContext"] == "bound");
+        drop(printed);
+        assert_eq!(super::emit_bind_output(failed, &output, false).unwrap(), 2);
+        let invocation = |args: &[&str]| {
+            super::quiet_bind_invocation(&args.iter().map(Into::into).collect::<Vec<_>>())
+        };
+        assert!(invocation(&[
+            "agent-run",
+            "--home",
+            "/h",
+            "hook",
+            "bind",
+            "--quiet",
+            "--bad"
+        ]));
+        assert!(!invocation(&["agent-run", "hook", "bind"]));
+        assert!(!invocation(&["agent-run", "start", "hook bind --quiet"]));
     }
 
     /// A provider label that is another binding's global ID is ambiguous;

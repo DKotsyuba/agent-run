@@ -110,6 +110,15 @@ Run as the worker, or confuse Run and Bridge peer and ancestry tests.
 | `AGENT_RUN_PROVIDER_TOKEN` (custom gateway) | Harness environment; excluded from tool shells | Not used | Not used |
 | `BRIDGE_NATIVE_OWNER_*` | Unchanged | Unchanged | Unchanged |
 
+`BRIDGE_NATIVE_OWNER_FEATURES` comes only from Agent Run. It drops any inherited
+value and sets `active_v1` beside `BRIDGE_NATIVE_OWNER_SOCKET` only for a launch
+that accepts Bridge input during an active turn: one whose recorded route is
+`bridge`. Selecting `delivery.bridge.worker_input = "bridge"` needs
+`BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in the harness
+environment; a launch without them records `direct_no_carrier` and keeps the
+supervisor's own writes. See
+[Instructions through Bridge](architecture.md#instructions-through-bridge).
+
 Before this change both harnesses inherited the worker capability in their own
 environment, and Claude Code passed it on to every Bash command. In system mode
 the supervisor's `AGENT_RUN_SYSTEM_WRITER_SOCKET` and
@@ -199,8 +208,11 @@ remain unsupported. Research and IPC-isolated roles receive no projection.
 Provider materialization derives explicit-finish eligibility from the admitted
 worker-MCP role, preserving the same rule as the compatibility path.
 
-The OpenCode Bridge plugin (qualified with OpenCode 2.0.28; not yet qualified with
-2.3.0) reports lifecycle only. Incoming Bridge messages
+The OpenCode Bridge plugin keeps its own list of accepted OpenCode versions,
+separate from Run's; Bridge 0.12.1 accepts 2.3.0 and 2.6.6 for injected input,
+and both passed Run's live Bridge-input check. Without
+`delivery.bridge.worker_input = "bridge"` the plugin reports lifecycle only and
+incoming Bridge messages
 use the supervisor's existing owner route and native queue admission, with one
 original deadline and no second input scheduler. Context injection and standalone
 OpenCode root return delivery are not qualified by this managed-worker path.

@@ -125,6 +125,29 @@ pub struct ProviderLaunchIdentity {
 }
 
 impl ProviderLaunchIdentity {
+    /// [`Self::read`] completed with the `[memory_brief]` keys that admission
+    /// stored beside the identity. Every reader that renders, launches or
+    /// continues from the frozen configuration needs them; the plain read
+    /// lacks who delivers the project brief and the hooks' Pull generation.
+    ///
+    /// # Errors
+    /// As [`Self::read`], or the stored keys cannot be read or applied.
+    pub fn read_launch(row: &Record, conn: &rusqlite::Connection) -> Result<Self> {
+        let mut identity = Self::read(row)?;
+        if let Some(Value::Object(kept)) =
+            agent_run_store::worker_input::brief_setting(conn, &row.id)?
+        {
+            let mut brief = serde_json::to_value(&identity.provider_config.memory_brief)?;
+            let table = brief
+                .as_object_mut()
+                .ok_or_else(|| invalid("frozen memory brief is not a table"))?;
+            table.extend(kept);
+            identity.provider_config.memory_brief = serde_json::from_value(brief)?;
+            identity.provider_config_snapshot = identity.provider_config.snapshot()?;
+        }
+        Ok(identity)
+    }
+
     /// Reads an explicit v2 identity, verifies its original immutable raw
     /// configuration/replay proofs, then projects retired clocks out in memory.
     /// Remaining grants and normalized settings remain exact; historical bytes
@@ -2000,7 +2023,10 @@ impl Service {
         restart_id: Option<i64>,
         recover_after_crash: bool,
     ) -> Result<Value> {
-        let frozen = ProviderLaunchIdentity::read(parent)?;
+        let row = parent.clone();
+        let frozen = self
+            .read(move |store| ProviderLaunchIdentity::read_launch(&row, store.conn()))
+            .await?;
         let mut request = frozen.provider_request.clone();
         scope.apply(&mut request);
         request.task = task;
@@ -2100,6 +2126,7 @@ impl Service {
                 parent.id
             )));
         }
+        crate::worker_input::retire_before(self, &parent.id).await?;
         let session = parent
             .runtime_session_id
             .as_deref()
@@ -2461,17 +2488,21 @@ impl Service {
                     false,
                 )
                 .await;
-            // Quota snapshots can expire, and a binding cooldown can clear.
-            // Capacity exhaustion remains a refusal: old slots are released
-            // when the parents stop, and current limits may have been lowered.
-            let retryable = matches!(
-                result,
+            // Quota snapshots can expire, a binding cooldown can clear and
+            // Agent Bridge can come back. Capacity exhaustion remains a
+            // refusal: old slots are released when the parents stop, and
+            // current limits may have been lowered.
+            let retryable = match &result {
                 Err(Error::QuotaAdmission(
                     QuotaAdmissionError::SelectionBusy { .. }
-                        | QuotaAdmissionError::QuotaDecisionStale
-                        | QuotaAdmissionError::BindingCooldown { .. }
-                ))
-            );
+                    | QuotaAdmissionError::QuotaDecisionStale
+                    | QuotaAdmissionError::BindingCooldown { .. },
+                )) => true,
+                Err(Error::Unsupported(message)) => {
+                    message == crate::worker_input::SCOPE_OPEN_REFUSAL
+                }
+                _ => false,
+            };
             let next = tokio::time::Instant::now() + delay + stagger;
             if !retryable || next >= deadline {
                 break result;
@@ -2579,11 +2610,17 @@ impl Service {
     }
     /// Enqueues one nonblank bounded steering message for an active agent.
     ///
-    /// `text` may contain arbitrary UTF-8 up to 256 KiB. The command is
+    /// `text` may contain arbitrary UTF-8 up to 256 KiB; the Bridge route takes
+    /// at most 64 KiB without control characters. The command is
     /// persisted before this method returns; unknown agents, invalid text, and
     /// storage failures are returned without contacting the runtime directly.
-    pub async fn steer(&self, id: &AgentId, text: &str) -> Result<Value> {
+    /// Repeating a `request_id` with the same text returns the first command's
+    /// current receipt instead of a second command; other text is a conflict.
+    pub async fn steer(&self, id: &AgentId, text: &str, request_id: Option<&str>) -> Result<Value> {
         crate::domain::nonblank("steer text", text)?;
+        if let Some(request_id) = request_id {
+            crate::domain::external_id("request_id", request_id)?;
+        }
         if text.len() > 256 * 1024 {
             return Err(invalid("steer text exceeds 256 KiB"));
         }
@@ -2592,7 +2629,10 @@ impl Service {
                 agent_run_store::ops::EnqueueCommand {
                     execution: id.clone(),
                     kind: "steer".into(),
-                    payload: json!({"text":text}),
+                    payload: match request_id {
+                        Some(request_id) => json!({"text":text,"request_id":request_id}),
+                        None => json!({"text":text}),
+                    },
                 },
                 crate::broker_writer::BROKER_BUDGET,
             )

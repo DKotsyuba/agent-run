@@ -21,7 +21,13 @@ of waiting out its retry loop; 0 disables, at most 100.
 `agent-memory brief` output to a worker's initial input at start and resume,
 and to its next steering or wake turn after a native compaction. A failed,
 slow or empty brief is skipped and never fails the run; each decision is a
-content-free `memory_brief_v1` event.
+content-free `memory_brief_v1` event. Legacy path; for Bridge delivery see
+`docs/memory-brief.md`.
+
+`[delivery.bridge] worker_input = "bridge"` hands `steer` to Agent Bridge
+(default `"direct"`). See `docs/architecture.md`; remove the key before a
+rollback. Change Bridge socket/token-file paths only when no instruction is
+held, else they wait until the paths return.
 
 ```toml
 schema_version = 2
@@ -136,11 +142,7 @@ requires workspace roots and retains the harness's normal approval policy.
 
 The broker checks configuration every 60 seconds and at request boundaries.
 Invalid revisions retain the last valid configuration. Existing runs keep their
-frozen settings; new runs receive the validated revision. Agent Quota owns quota
-collection; see its operator documentation to configure collection. Use
-Agent Quota (for example `agent-quota limits`) to inspect available quota and
-its completeness marker. The delegation guide can flag an eligible Codex
-paid-credit fallback.
-The old `agent-run capacity collect` and `capacity launchd` commands are no
-longer available. Existing scheduled jobs are not changed automatically;
-moving a macOS launchd job requires a separate migration.
+frozen settings; new runs receive the validated revision. Inspect quota and its
+completeness with `agent-quota limits`; the delegation guide can flag an eligible
+Codex paid-credit fallback. The old `agent-run capacity collect` and
+`capacity launchd` commands are gone.

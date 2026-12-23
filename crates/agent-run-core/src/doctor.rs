@@ -6,6 +6,7 @@ use crate::{
     state,
 };
 use agent_run_config::{
+    config::WorkerInput,
     profiles,
     provider_config::{HarnessConfig, ProviderConfig},
     role_plan,
@@ -612,6 +613,9 @@ pub fn run_with(home: &Path, dependencies: &Dependencies) -> Result<Report> {
             "codex_store": bridge.codex_store,
         })
     });
+    if let Some(v2) = &provider_config {
+        worker_input(v2, &mut report.findings);
+    }
     report.diagnostics.tools = diagnostic_tools(&config, provider_config.as_ref());
     configuration(
         &config,
@@ -935,6 +939,84 @@ fn providers(v2: &ProviderConfig, findings: &mut Vec<Finding>) -> Config {
         );
     }
     v2.shared()
+}
+
+/// Checks what Bridge delivery of worker instructions needs. Does nothing, and
+/// contacts nothing, unless `delivery.bridge.worker_input` selects it.
+pub(crate) fn worker_input(config: &ProviderConfig, findings: &mut Vec<Finding>) {
+    const COMPONENT: &str = "worker_input";
+    let Some(bridge) = config
+        .delivery
+        .bridge
+        .as_ref()
+        .filter(|bridge| bridge.worker_input == WorkerInput::Bridge)
+    else {
+        return;
+    };
+    match crate::delivery::bridge::input_gaps(bridge) {
+        Ok(gaps) if gaps.is_empty() => add(
+            findings,
+            "worker_input_bridge_release",
+            "info",
+            COMPONENT,
+            "Bridge does not report whether it can write into a running turn; confirm that its installed release supports active input",
+        ),
+        Ok(gaps) => add(
+            findings,
+            "worker_input_bridge_unsupported",
+            "error",
+            COMPONENT,
+            format!("Bridge or its producer grants lack: {}", gaps.join(", ")),
+        ),
+        Err(_) => add(
+            findings,
+            "worker_input_bridge_unavailable",
+            "error",
+            COMPONENT,
+            "Bridge did not answer with the configured credentials; instructions wait until it does",
+        ),
+    }
+    for (id, harness) in referenced_harnesses(config) {
+        let component = format!("harness:{}", id.as_str());
+        let variables = harness
+            .environment
+            .as_ref()
+            .and_then(|name| config.environments.get(name))
+            .map(|environment| &environment.variables);
+        if !agent_run_adapters::native_owner::SETTINGS
+            .iter()
+            .all(|key| variables.is_some_and(|variables| variables.contains_key(*key)))
+        {
+            add(
+                findings,
+                "worker_input_owner_unconfigured",
+                "warning",
+                &component,
+                "the environment lacks the native owner settings, so its workers stay on the direct route",
+            );
+        }
+        let registers = match id {
+            HarnessId::OpenCode => bridge.opencode_plugin.is_some(),
+            _ => harness
+                .hooks
+                .iter()
+                .flat_map(|hook| &hook.command)
+                .any(|part| {
+                    Path::new(part)
+                        .file_name()
+                        .is_some_and(|name| name == "bridge-hook")
+                }),
+        };
+        if !registers {
+            add(
+                findings,
+                "worker_input_hook_missing",
+                "warning",
+                &component,
+                "no bridge-hook is configured; workers that Bridge does not know keep their instructions pending",
+            );
+        }
+    }
 }
 
 /// Executes the provider-free detached-launch proof used by Python doctor.
