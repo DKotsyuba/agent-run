@@ -1136,30 +1136,9 @@ async fn run_inner(
         {
             let id = uuid::Uuid::new_v4().to_string();
             frame["uuid"] = json!(id);
-            // The admitted text is validated before the brief is appended; the
-            // proof then hashes the exact single text block sent.
+            // The proof hashes the exact single text block sent.
             let admitted = initial_text_sha256(&frame, record, logical_record);
-            let brief = if frame
-                .pointer("/message/content/0/text")
-                .is_some_and(Value::is_string)
-            {
-                crate::memory_brief::take(
-                    process,
-                    store,
-                    record,
-                    crate::memory_brief::initial_trigger(record),
-                )
-                .await
-            } else {
-                None
-            };
-            let admitted = match (brief, frame.pointer_mut("/message/content/0/text")) {
-                (Some(block), Some(Value::String(text))) => {
-                    *text = crate::memory_brief::append(text, &block);
-                    admitted.map(|_| crate::fs::sha256(text.as_bytes()))
-                }
-                _ => admitted,
-            };
+            crate::memory_brief::delegated(process, store, record).await;
             if let Some(digest) = admitted
                 && first_task_attempt(store, logical_record)?
             {
@@ -1297,7 +1276,6 @@ async fn run_inner(
         String,
         Option<crate::native_owner::Instruction>,
     )> = None;
-    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut native_pending_v2: Option<(agent_run_adapters::native_owner_v2::Call, String, String)> =
         None;
     let mut owner_frame_samples = 0;
@@ -1432,12 +1410,12 @@ async fn run_inner(
                         let end=InputEnd::Unknown{reason:"stdin_write_uncertain"};
                         let reply=finish_input(process,store,record,&id,command,end,None,Vec::new()).await?;
                         native_calls.finish(reply.clone());call.answer(reply);
-                        // A partly written instruction makes the final result uncertain, as on the direct route.
+                        // A partly written instruction makes the final result uncertain.
                         if active {inputs.uncertain_write=true;continue;}
                         native_owner.take();
                         return Err(agent_run_domain::Error::NativeOwnerInputUncertain);
                     };
-                    // Agent Run's own instruction becomes the task, as on the direct route.
+                    // Agent Run's own instruction becomes the task.
                     inputs.sent(input_id.clone(),own.is_some());
                     native_idle=false;
                     if active {
@@ -1481,13 +1459,8 @@ async fn run_inner(
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
-                let Some((cid, command, payload)) = process
-                    .observing(store.claim_command_for_turn(
-                        &record.id,
-                        // Bridge does the waiting for an idle worker.
-                        bridged || !record.request.explicit_finish || native_idle,
-                    ))
-                    .await?
+                let Some((cid, command, payload)) =
+                    process.observing(store.claim_command(&record.id)).await?
                 else {
                     break;
                 };
@@ -1536,49 +1509,11 @@ async fn run_inner(
                     continue;
                 }
                 if command == "steer" {
-                    if let (Some(text), true) = (commands::steer_text(&payload), bridged) {
+                    if let Some(text) = commands::steer_text(&payload) {
                         crate::worker_input::hand_over(
                             process, store, &record.id, cid, &payload, text,
                         )
                         .await?;
-                    } else if let Some(text) = commands::steer_text(&payload) {
-                        let id = uuid::Uuid::new_v4().to_string();
-                        let open = process.input.is_some();
-                        // A pending post-compaction brief rides on this turn;
-                        // the journaled user text stays the steering text.
-                        let sent =
-                            crate::memory_brief::with_pending(process, store, record, text).await;
-                        let accepted = send_user_text(process, &sent, &id, deadline).await;
-                        if accepted {
-                            native_idle = false;
-                            inputs.sent(id, true);
-                            // The bytes reached the engine: its observed result, the
-                            // worker-turn effect and the transcript row are ONE
-                            // atomic operation, never split and never replayed.
-                            let fragments =
-                                store.user_fragments(&record.id, &process.redact(text))?;
-                            process
-                                .observing(store.observed_command_result(
-                                    &record.id,
-                                    cid,
-                                    &json!({"accepted":true}),
-                                    "stdin_written",
-                                    Some(false),
-                                    fragments,
-                                ))
-                                .await?;
-                        } else {
-                            if open {
-                                inputs.uncertain_write = true;
-                            }
-                            process
-                                .observing(store.complete_command(
-                                    &record.id,
-                                    cid,
-                                    &json!({"accepted":false}),
-                                ))
-                                .await?;
-                        }
                     } else {
                         process
                             .observing(store.complete_command(
@@ -2651,20 +2586,6 @@ async fn write_owner_input(
 /// Builds the shared Claude input envelope for a fresh native correlation ID.
 fn user_text_frame(text: &str, id: &str) -> Value {
     json!({"type":"user","uuid":id,"message":{"role":"user","content":[{"type":"text","text":text}]}})
-}
-
-/// Writes one steering message before `deadline`. The fresh `id` correlates
-/// native frames. A partial write can return `false` even if the engine received input.
-async fn send_user_text(
-    process: &mut agent_run_adapters::io::Process,
-    text: &str,
-    id: &str,
-    deadline: tokio::time::Instant,
-) -> bool {
-    process
-        .send_before(&user_text_frame(text, id), deadline)
-        .await
-        .is_ok()
 }
 
 #[cfg(test)]

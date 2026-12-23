@@ -43,9 +43,8 @@ use std::{
 pub(crate) enum Setting {
     /// Bridge delivers them.
     Bridge,
-    /// The configuration asks Run to write them itself, which new runs no
-    /// longer may.
-    Direct,
+    /// The configuration does not set Bridge up to deliver them.
+    Unconfigured,
     /// The launch identity was frozen with a Run-delivered memory brief, which
     /// only input that Run writes carries, so Bridge cannot deliver it.
     FrozenBrief,
@@ -102,8 +101,15 @@ pub(crate) fn owner_configured(config: &ProviderConfig, harness: HarnessId) -> b
         .all(|key| variables.is_some_and(|variables| variables.contains_key(*key)))
 }
 
-/// Why a new run is refused on the `direct` setting.
-const DIRECT_REFUSAL: &str = "bridge_required: every run receives instructions (steer, restart warnings), and only Agent Bridge delivers them: configure [delivery.bridge] with observation_token_file and worker_input = \"bridge\" (\"direct\", also the default, no longer starts runs), and [memory_brief] delivery = \"bridge\" or enabled = false";
+/// Why a new run is refused without a Bridge deployment.
+const UNCONFIGURED_REFUSAL: &str = "bridge_required: every run receives instructions (steer, restart warnings), and only Agent Bridge delivers them: configure [delivery.bridge] with observation_token_file";
+
+/// Why an execution that an earlier release put on a direct route gets no worker.
+fn direct_route_refusal(execution: &AgentId) -> Error {
+    Error::Unsupported(format!(
+        "bridge_required: agent {execution} was launched by an earlier release that wrote its instructions itself, which Run no longer does; continue it with resume or start a new run that references it (its answer and transcript stay readable)"
+    ))
+}
 
 /// Refuses a new execution whose instructions Bridge could not deliver, before
 /// anything is admitted.
@@ -127,7 +133,7 @@ pub(crate) fn require_bridge(
         .as_ref()
         .is_none_or(|bridge| bridge.worker_input != WorkerInput::Bridge)
     {
-        return Err(Error::Unsupported(DIRECT_REFUSAL.into()));
+        return Err(Error::Unsupported(UNCONFIGURED_REFUSAL.into()));
     }
     let name = harness.as_str();
     if !owner_configured(launch, harness) {
@@ -180,7 +186,7 @@ pub(crate) fn setting(
     Ok(if bridge {
         Setting::Bridge
     } else {
-        Setting::Direct
+        Setting::Unconfigured
     })
 }
 
@@ -193,12 +199,12 @@ pub(crate) fn setting(
 /// ordinary carrier and takes the Bridge route when Bridge now offers to register
 /// its session; the caller then opens the owner after the spawn. The first launch
 /// records the route; a relaunch of the same execution keeps it whatever `setting`
-/// says and asks Bridge nothing, so an execution already on a direct route
-/// finishes there.
+/// says and asks Bridge nothing.
 ///
 /// # Errors
 /// A first launch whose instructions Bridge cannot deliver is refused, so that
-/// none is ever dropped.
+/// none is ever dropped. So is a relaunch of an execution that an earlier release
+/// recorded on a direct route.
 pub(crate) async fn fix_route(
     store: &mut Persist,
     execution: &AgentId,
@@ -213,11 +219,16 @@ pub(crate) async fn fix_route(
             .iter()
             .all(|key| environment.contains_key(*key) || withheld.contains_key(*key));
     let route = match route(&store.conn, execution)? {
-        Some(route) => route,
+        Some(Route::Bridge) => Route::Bridge,
+        Some(Route::Direct | Route::DirectNoCarrier) => {
+            return Err(direct_route_refusal(execution));
+        }
         None => {
             let route = match setting {
                 Setting::FrozenBrief => return Err(frozen_brief_refusal(execution)),
-                Setting::Direct => return Err(Error::Unsupported(DIRECT_REFUSAL.into())),
+                Setting::Unconfigured => {
+                    return Err(Error::Unsupported(UNCONFIGURED_REFUSAL.into()));
+                }
                 Setting::Bridge if carrier => Route::Bridge,
                 Setting::Bridge => match supervised {
                     Some(session) if session.offered().await => Route::Bridge,
@@ -240,7 +251,7 @@ pub(crate) async fn fix_route(
             route
         }
     };
-    if route == Route::Bridge && carrier {
+    if carrier {
         environment.extend(withheld);
         environment.insert(
             native_owner::FEATURES.into(),
@@ -250,14 +261,12 @@ pub(crate) async fn fix_route(
     Ok(route)
 }
 
-/// Whether Bridge delivers every instruction of this execution.
-pub(crate) fn bridged(store: &Persist, execution: &AgentId) -> Result<bool> {
-    Ok(route(&store.conn, execution)? == Some(Route::Bridge))
-}
-
 /// Hands one claimed instruction with its final text to Bridge delivery.
 ///
-/// From here only Bridge delivers it, through the owner socket or a hook. The
+/// This is the only way an instruction leaves a supervisor. Without the Bridge
+/// route the command ends as refused (`bridge_required`): Run writes none to a
+/// worker itself. Otherwise only Bridge delivers it from here, through the owner
+/// socket or a hook. The
 /// kind and expiry come from the command's `payload`. A text made by a service
 /// loses its control characters, which Bridge does not carry. An orchestrator's
 /// text is never changed; if Bridge cannot carry it, the command ends as refused.
@@ -269,6 +278,16 @@ pub(crate) async fn hand_over(
     payload: &Value,
     text: &str,
 ) -> Result<()> {
+    if route(&store.conn, execution)? != Some(Route::Bridge) {
+        process
+            .observing(store.complete_command(
+                execution,
+                command,
+                &json!({"accepted":false,"reason":"bridge_required"}),
+            ))
+            .await?;
+        return Ok(());
+    }
     let (kind, expires_at_ms) = subject(payload)?;
     let plain;
     let text = if kind == InputKind::Steer {

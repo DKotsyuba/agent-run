@@ -769,7 +769,8 @@ completed. An instruction Agent Bridge has not taken yet is `pending`; `waiting`
 then says why: `waiting_for_session` or `bridge_unavailable`. `route` is
 `bridge` when Agent Bridge delivers, which every new run does, and null until the
 launch has fixed it. Executions of earlier releases report `direct` or
-`direct_no_carrier`: their supervisor writes to the harness. The optional `request_id` makes the call safe to repeat: the same id
+`direct_no_carrier`, which receive no instruction any more. The optional
+`request_id` makes the call safe to repeat: the same id
 and text return the first command's current receipt, also after the worker ended
 or was resumed, and the same id with other text returns `RequestConflict`. This
 is also how a caller reads the outcome. Without `request_id` every call adds an
@@ -791,8 +792,8 @@ taken). On the `bridge` route `reason` also names an instruction that was not
 delivered (`expired`, `finish_accepted`, `cancelled`, `agent_terminal`,
 `refused`) and two unknown outcomes: `write_interrupted`, when the supervisor
 died during the write, and `bridge_outcome_unknown`. `write_interrupted` is also
-shown for a direct instruction whose supervisor died without a result. An
-unknown instruction is never sent again. On the `bridge` route Agent Bridge may
+shown for an instruction of a `direct` execution whose supervisor died without a
+result. An unknown instruction is never sent again. On the `bridge` route Agent Bridge may
 still hand the original over until it confirms that it closed the ended
 execution's delivery scope; until then the execution is not continued, and
 `resume` refuses with `continuation_unavailable`. Interleaved engine notifications are never dropped to make room for

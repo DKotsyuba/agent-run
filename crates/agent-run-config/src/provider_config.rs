@@ -750,15 +750,17 @@ impl WorkerWait {
 /// Default `agent-memory` executable for `[memory_brief] binary`.
 pub const DEFAULT_MEMORY_BRIEF_BINARY: &str = "/usr/local/bin/agent-memory";
 
-/// Which service hands the project memory brief to a worker.
+/// Which service hands the project memory brief to a worker. Only `bridge` can
+/// be configured.
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BriefDelivery {
-    /// Run fetches the brief and appends it to native input it sends (legacy).
+    /// What earlier releases did: Run appended the brief to input it sent. It
+    /// is still read from stored launch identities, which it marks as lineages
+    /// that cannot be continued; the configuration loader refuses it.
     #[default]
     Run,
-    /// Agent Bridge delivers it through the worker's `SessionStart` hook; Run
-    /// neither fetches nor appends one, even when Bridge delivers nothing.
+    /// Agent Bridge delivers it through the worker's `SessionStart` hook.
     Bridge,
 }
 
@@ -777,29 +779,31 @@ impl BriefDelivery {
     }
 }
 
-/// `[memory_brief]`: a compact project memory brief (`agent-memory brief`)
-/// that a worker receives when its session starts or resumes and again after
-/// the harness compacts its context. Omission keeps the defaults and the
-/// historical snapshot digests.
+/// `[memory_brief]`: a compact project memory brief that Agent Bridge gives a
+/// worker when its session starts or resumes and again after the harness
+/// compacts its context. A worker receives one while `pull_generation` is set.
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryBrief {
     /// Delivers the brief; `false` turns the feature off, including the Pull
     /// generation on worker hooks. Default true.
     pub enabled: bool,
-    /// Who delivers the brief; omitted from snapshots at the default `run`.
+    /// Who delivers the brief: only `bridge`, which the configuration loader
+    /// sets when the key is absent. The type keeps the earlier default, omitted
+    /// from snapshots, so that stored launch identities still verify.
     #[serde(skip_serializing_if = "BriefDelivery::is_run")]
     pub delivery: BriefDelivery,
     /// Bridge Pull generation rendered on the worker's `SessionStart` Bridge
-    /// hook. Required for `bridge`; with `run` it must be a generation that
-    /// Bridge lists as shadow, because Run still delivers the brief itself.
+    /// hook. Required when `delivery = "bridge"` is written out; without it
+    /// workers receive no brief.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_generation: Option<u64>,
-    /// Byte budget passed as `--budget`; 128..=16384, default 1800.
+    /// Accepted and unused: earlier releases passed it to their own
+    /// `agent-memory` call. Stored launch identities still carry it.
     pub budget_bytes: u32,
-    /// Absolute path of the `agent-memory` executable.
+    /// Accepted and unused, like `budget_bytes`.
     pub binary: PathBuf,
-    /// Bound of one brief invocation in milliseconds; 100..=10000, default 2000.
+    /// Accepted and unused, like `budget_bytes`.
     pub timeout_ms: u64,
 }
 
@@ -822,7 +826,7 @@ impl MemoryBrief {
         *self == Self::default()
     }
 
-    /// Whether Run itself adds a brief to a worker's input.
+    /// Whether a stored launch identity has Run add the brief to its input.
     pub fn run_delivers(&self) -> bool {
         self.enabled && self.delivery == BriefDelivery::Run
     }
@@ -857,28 +861,14 @@ impl MemoryBrief {
         )))
     }
 
-    /// Reject a relative executable, unbounded budgets or timeouts, Bridge
-    /// delivery without a generation, and a generation no worker hook can carry.
+    /// Reject a generation no worker hook can carry.
     fn validate(&self, harnesses: &BTreeMap<HarnessId, HarnessConfig>) -> Result<()> {
-        if self.delivery == BriefDelivery::Bridge && self.pull_generation.is_none() {
-            return Err(invalid(
-                "[memory_brief] delivery = \"bridge\" needs pull_generation",
-            ));
-        }
         if self.pull().is_some() {
             for (id, harness) in harnesses {
                 if *id != HarnessId::OpenCode {
                     Self::pull_hook(*id, &harness.hooks)?;
                 }
             }
-        }
-        if !self.binary.is_absolute()
-            || !(128..=16_384).contains(&self.budget_bytes)
-            || !(100..=10_000).contains(&self.timeout_ms)
-        {
-            return Err(invalid(
-                "[memory_brief] binary must be absolute, budget_bytes 128..16384 and timeout_ms 100..10000",
-            ));
         }
         Ok(())
     }
@@ -931,10 +921,51 @@ impl ProviderConfig {
     ///
     /// `home` supplies defaults for existing role/skill catalogs. Cross
     /// references to registered accounts are checked by `resolve_catalog`.
+    ///
+    /// Agent Bridge is the only delivery of worker instructions and the memory
+    /// brief: absent keys take the Bridge value, and a written-out `direct` or
+    /// `run` is refused as unsupported, which loaders that fall back
+    /// to the schema-1 reader keep instead of its error.
     pub fn parse(text: &str, home: &Path) -> Result<Self> {
-        let mut config: Self = toml::from_str(text)
-            .map_err(|_| invalid("invalid v2 configuration shape, type, or unknown field"))?;
+        let shape = |_| invalid("invalid v2 configuration shape, type, or unknown field");
+        let mut config: Self = toml::from_str(text).map_err(shape)?;
+        let written: toml::Table = toml::from_str(text).map_err(shape)?;
+        let key = |table: &str, key: &str| {
+            table
+                .split('.')
+                .try_fold(&written, |table, part| table.get(part)?.as_table())
+                .and_then(|table| table.get(key))
+        };
+        let worker_input = key("delivery.bridge", "worker_input").is_some();
+        if worker_input
+            && config
+                .delivery
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.worker_input == WorkerInput::Direct)
+        {
+            return Err(agent_run_domain::Error::Unsupported(
+                "delivery.bridge.worker_input = \"direct\" was removed: only Agent Bridge writes instructions into workers; delete the line or set it to \"bridge\"".into(),
+            ));
+        }
+        let brief = key("memory_brief", "delivery").is_some();
+        if brief && config.memory_brief.delivery == BriefDelivery::Run {
+            return Err(agent_run_domain::Error::Unsupported(
+                "[memory_brief] delivery = \"run\" was removed: only Agent Bridge delivers the brief; delete the line or set it to \"bridge\" with pull_generation".into(),
+            ));
+        }
+        if brief && config.memory_brief.pull_generation.is_none() {
+            return Err(invalid(
+                "[memory_brief] delivery = \"bridge\" needs pull_generation",
+            ));
+        }
         config.validate(home)?;
+        if let Some(bridge) = &mut config.delivery.bridge
+            && bridge.observation_token_file.is_some()
+        {
+            bridge.worker_input = WorkerInput::Bridge;
+        }
+        config.memory_brief.delivery = BriefDelivery::Bridge;
         Ok(config)
     }
 
@@ -983,17 +1014,6 @@ impl ProviderConfig {
     pub fn validate(&mut self, home: &Path) -> Result<()> {
         self.worker_wait.validate()?;
         self.memory_brief.validate(&self.harnesses)?;
-        if self.memory_brief.run_delivers()
-            && self
-                .delivery
-                .bridge
-                .as_ref()
-                .is_some_and(|bridge| bridge.worker_input == WorkerInput::Bridge)
-        {
-            return Err(invalid(
-                "delivery.bridge.worker_input = \"bridge\" needs [memory_brief] delivery = \"bridge\" or enabled = false, because Run adds its brief only to input it writes itself",
-            ));
-        }
         if self.stats.socket.as_ref().is_some_and(|socket| {
             !socket.is_absolute()
                 || socket
@@ -1987,7 +2007,11 @@ mod memory_brief_tests {
     fn memory_brief_section_defaults_bounds_and_omission() {
         let home = tempfile::tempdir().unwrap();
         let config = ProviderConfig::parse("schema_version=2\n", home.path()).unwrap();
-        assert_eq!(*config.memory_brief, MemoryBrief::default());
+        let default = MemoryBrief {
+            delivery: BriefDelivery::Bridge,
+            ..MemoryBrief::default()
+        };
+        assert_eq!(*config.memory_brief, default);
         assert!(config.memory_brief.enabled);
         assert_eq!(config.memory_brief.budget_bytes, 1800);
         assert_eq!(config.memory_brief.timeout_ms, 2000);
@@ -1995,10 +2019,11 @@ mod memory_brief_tests {
             config.memory_brief.binary,
             PathBuf::from("/usr/local/bin/agent-memory")
         );
+        // A stored launch identity omits the key at the value it had before.
         assert!(
-            serde_json::to_value(&config)
+            serde_json::to_value(MemoryBrief::default())
                 .unwrap()
-                .get("memory_brief")
+                .get("delivery")
                 .is_none()
         );
         let tuned = ProviderConfig::parse(
@@ -2013,37 +2038,54 @@ mod memory_brief_tests {
             serde_json::to_value(&tuned).unwrap()["memory_brief"]["enabled"],
             false
         );
-        for bad in [
-            "[memory_brief]\nbudget_bytes=0\n",
-            "[memory_brief]\nbudget_bytes=16385\n",
-            "[memory_brief]\ntimeout_ms=0\n",
-            "[memory_brief]\ntimeout_ms=10001\n",
-            "[memory_brief]\nbinary=\"agent-memory\"\n",
-            "[memory_brief]\nunknown=1\n",
-        ] {
-            let text = format!("schema_version=2\n{bad}");
-            assert!(ProviderConfig::parse(&text, home.path()).is_err(), "{bad}");
-        }
+        // The unused settings of the removed `run` delivery still load.
+        let unused = "schema_version=2\n[memory_brief]\nbudget_bytes=0\ntimeout_ms=0\nbinary=\"agent-memory\"\n";
+        ProviderConfig::parse(unused, home.path()).unwrap();
+        let unknown = "schema_version=2\n[memory_brief]\nunknown=1\n";
+        assert!(ProviderConfig::parse(unknown, home.path()).is_err());
     }
 
-    /// Run adds its own brief only to input it writes itself, so the Bridge route
-    /// needs a brief that Bridge delivers, or none.
+    /// Bridge is what absent keys mean on a Bridge host, and the removed
+    /// `direct` and `run` values are refused by name.
     #[test]
-    fn bridge_input_refuses_a_brief_from_run() {
+    fn removed_direct_and_run_values_are_refused_and_bridge_is_the_default() {
         let home = tempfile::tempdir().unwrap();
-        let bridge = "[delivery.bridge]\nregistration_socket='/b/r'\ncore_socket='/b/c'\ntoken_file='/b/t'\nobservation_token_file='/b/o'\nhost_id='local'\nworker_input='bridge'\n";
-        let refused = |brief: &str| {
-            let text = format!("schema_version=2\n{bridge}{brief}");
-            ProviderConfig::parse(&text, home.path())
-                .err()
-                .is_some_and(|error| error.to_string().contains("[memory_brief] delivery"))
+        let bridge = "[delivery.bridge]\nregistration_socket='/b/r'\ncore_socket='/b/c'\ntoken_file='/b/t'\nhost_id='local'\ncodex_store='codex-main'\n";
+        let token = "observation_token_file='/b/o'\n";
+        let load = |rest: &str| {
+            ProviderConfig::parse(&format!("schema_version=2\n{bridge}{rest}"), home.path())
         };
-        assert!(refused(""));
-        assert!(refused("[memory_brief]\ndelivery='run'\n"));
-        assert!(!refused("[memory_brief]\nenabled=false\n"));
-        assert!(!refused(
-            "[memory_brief]\ndelivery='bridge'\npull_generation=1\n"
-        ));
+        let input = |rest: &str| load(rest).unwrap().delivery.bridge.unwrap().worker_input;
+        assert_eq!(input(token), WorkerInput::Bridge);
+        assert_eq!(
+            input(&format!(
+                "{token}worker_input='bridge'\n[memory_brief]\ndelivery='bridge'\npull_generation=1\n"
+            )),
+            WorkerInput::Bridge
+        );
+        // Without the token Bridge cannot take input; a launch is refused then.
+        assert_eq!(input(""), WorkerInput::Direct);
+        for (rest, names) in [
+            (
+                "worker_input='direct'\n",
+                "worker_input = \"direct\" was removed",
+            ),
+            (
+                "[memory_brief]\ndelivery='run'\n",
+                "delivery = \"run\" was removed",
+            ),
+            (
+                "[memory_brief]\nenabled=false\ndelivery='run'\n",
+                "delivery = \"run\" was removed",
+            ),
+            (
+                "[memory_brief]\ndelivery='bridge'\n",
+                "needs pull_generation",
+            ),
+        ] {
+            let error = load(&format!("{token}{rest}")).unwrap_err().to_string();
+            assert!(error.contains(names), "{rest}: {error}");
+        }
     }
 
     /// Parses `[memory_brief]` values next to one Codex harness whose hooks
@@ -2057,31 +2099,6 @@ mod memory_brief_tests {
             ),
             home.path(),
         )
-    }
-
-    /// Delivery stays `run` and out of snapshots unless it is chosen, so other
-    /// tuned values keep the digests they had before the choice existed.
-    #[test]
-    fn delivery_choice_is_omitted_until_chosen() {
-        let hook = r#"{event="SessionStart",command=["/opt/bridge-hook","/run/b.sock","codex"]}"#;
-        let tuned = with_hooks("budget_bytes=900", hook).unwrap();
-        assert_eq!(tuned.memory_brief.delivery, BriefDelivery::Run);
-        assert_eq!(tuned.memory_brief.pull(), None);
-        assert_eq!(
-            serde_json::to_value(&tuned.memory_brief).unwrap(),
-            json!({"enabled":true,"budget_bytes":900,"binary":DEFAULT_MEMORY_BRIEF_BINARY,"timeout_ms":2000})
-        );
-        let bridge = with_hooks("delivery=\"bridge\"\npull_generation=8", hook).unwrap();
-        assert_eq!(bridge.memory_brief.pull(), Some(8));
-        let stored = serde_json::to_value(&bridge.memory_brief).unwrap();
-        assert_eq!(stored["delivery"], "bridge");
-        assert_eq!(stored["pull_generation"], 8);
-        assert_eq!(
-            serde_json::from_value::<MemoryBrief>(stored).unwrap(),
-            *bridge.memory_brief
-        );
-        let off = with_hooks("enabled=false\ndelivery=\"bridge\"\npull_generation=8", "").unwrap();
-        assert_eq!(off.memory_brief.pull(), None);
     }
 
     /// A generation needs exactly one plain, unmatched `SessionStart` Bridge

@@ -1039,7 +1039,6 @@ async fn run_native(
         .await?;
     let mut native_owner = process.native_owner.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
-    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut seen = BTreeMap::new();
     let mut seen_context = BTreeSet::new();
     let mut idle = false;
@@ -1142,9 +1141,8 @@ async fn run_native(
             {
                 break;
             }
-            let Some((id, kind, payload)) = process
-                .observing(store.claim_command_for_turn(&record.id, idle || bridged))
-                .await?
+            let Some((id, kind, payload)) =
+                process.observing(store.claim_command(&record.id)).await?
             else {
                 break;
             };
@@ -1179,7 +1177,7 @@ async fn run_native(
                 });
             }
             let text = if kind == "steer" {
-                commands::steer_text(&payload).map(str::to_owned)
+                commands::steer_text(&payload)
             } else {
                 None
             };
@@ -1193,69 +1191,7 @@ async fn run_native(
                     .await?;
                 continue;
             };
-            if bridged {
-                crate::worker_input::hand_over(process, store, &record.id, id, &payload, &text)
-                    .await?;
-                continue;
-            }
-            if payload.get("health_ping").is_some() {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                let ready = process
-                    .observing(async {
-                        Ok::<bool, crate::Error>(idle_now(&client, &session, deadline).await)
-                    })
-                    .await?;
-                if !ready
-                    || !store.health_command_current(
-                        &record.id,
-                        &payload,
-                        true,
-                        crate::domain::now(),
-                    )?
-                {
-                    process
-                        .observing(store.complete_command(
-                            &record.id,
-                            id,
-                            &json!({"accepted":false,"reason":"native_not_idle"}),
-                        ))
-                        .await?;
-                    idle = false;
-                    continue;
-                }
-            }
-            let message_id = format!(
-                "msg_{}",
-                &crate::fs::sha256(format!("{}:{id}", record.id).as_bytes())[..32]
-            );
-            process.observing(store.event(&record.id,"opencode_input_v1",&json!({"id":message_id,"sha256":crate::fs::sha256(text.as_bytes()),"command":id}))).await?;
-            process.observing(store.flush()).await?;
-            let sent = process
-                .observing(prompt(&client, &session, &message_id, &text))
-                .await;
-            let result = if sent.is_ok() {
-                json!({"accepted":true,"observation":"native_accepted"})
-            } else {
-                json!({"accepted":null,"reason":"native_delivery_uncertain"})
-            };
-            if sent.is_err() {
-                process
-                    .observing(store.complete_command(&record.id, id, &result))
-                    .await?;
-                return Err(invalid("OpenCode command admission is uncertain"));
-            }
-            process
-                .observing(store.observed_command_result(
-                    &record.id,
-                    id,
-                    &result,
-                    "native_accepted",
-                    Some(false),
-                    Vec::new(),
-                ))
-                .await?;
-            idle = false;
-            hint = true;
+            crate::worker_input::hand_over(process, store, &record.id, id, &payload, text).await?;
         }
         // ponytail: bounded native snapshot scan; use incremental projected-message cursors if long-session cost becomes material.
         if (hint && snapshot_at.elapsed() >= Duration::from_millis(200))

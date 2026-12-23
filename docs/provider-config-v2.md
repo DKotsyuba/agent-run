@@ -945,28 +945,26 @@ historical configuration digests are unchanged.
 ## Project memory brief
 
 The optional `[memory_brief]` section controls the compact project memory
-brief Run gives each Codex and Claude Code worker at start, at resume and
-after a native context compaction ([memory brief](memory-brief.md)):
+brief Agent Bridge gives each Codex and Claude Code worker at start, at resume
+and after a native context compaction ([memory brief](memory-brief.md)):
 
 ```toml
 [memory_brief]
 enabled = true                           # false turns the brief off
-budget_bytes = 1800                      # --budget passed to the tool, 128–16384
-binary = "/usr/local/bin/agent-memory"   # absolute path
-timeout_ms = 2000                        # bound of one invocation, 100–10000
-delivery = "run"                         # "run" (legacy direct path) or "bridge"
-# pull_generation = 7                    # --pull-gen of the SessionStart Bridge hook
+delivery = "bridge"                      # the only value and the default
+pull_generation = 7                      # --pull-gen of the SessionStart Bridge hook
 ```
 
-`delivery = "bridge"` requires `pull_generation`. With `delivery = "run"` a
-generation renders a shadow pull while Run keeps delivering. Either way every
+Without `pull_generation` workers receive no brief; a written `delivery =
+"bridge"` requires it, and `delivery = "run"` is refused. With a generation every
 Codex and Claude Code harness needs exactly one plain `SessionStart` Bridge
-hook; [Bridge delivery](memory-brief.md#bridge-delivery) has the hook form,
-the switch order and the behaviour of existing lineages.
+hook; [Bridge delivery](memory-brief.md#bridge-delivery) has the hook form and
+the behaviour of existing lineages.
 
-All other values default to those shown. A default section, and `delivery`
-and `pull_generation` at their defaults, are omitted from snapshots, so
-historical configuration digests are unchanged.
+`budget_bytes`, `binary` and `timeout_ms` of earlier releases are still accepted
+and have no effect. A default section, and `delivery` and `pull_generation` when
+unset, are omitted from snapshots, so historical configuration digests are
+unchanged.
 
 ## Process observation
 

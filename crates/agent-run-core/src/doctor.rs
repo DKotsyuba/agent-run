@@ -582,13 +582,18 @@ pub fn run_with(home: &Path, dependencies: &Dependencies) -> Result<Report> {
     ) {
         (Ok((v2, _)), _) => (providers(&v2, &mut report.findings), Some(v2)),
         (_, Ok(config)) => (config, None),
-        (Err(_), Err(_)) => {
+        (Err(error), Err(_)) => {
+            // Only the removed-setting refusal is safe and useful to repeat.
+            let detail = match &error {
+                agent_run_domain::Error::Unsupported(message) => message.as_str(),
+                _ => "ValidationError",
+            };
             add(
                 &mut report.findings,
                 "config_invalid",
                 "error",
                 "config",
-                "ValidationError",
+                detail,
             );
             report.diagnostics.config = check(
                 "config",
@@ -943,7 +948,7 @@ fn providers(v2: &ProviderConfig, findings: &mut Vec<Finding>) -> Config {
 
 /// Checks what Bridge delivery of worker instructions needs, without which no
 /// run starts. Does nothing without a provider, and contacts Bridge only when
-/// `delivery.bridge.worker_input` selects it.
+/// `delivery.bridge` has an `observation_token_file`.
 pub(crate) fn worker_input(config: &ProviderConfig, findings: &mut Vec<Finding>) {
     const COMPONENT: &str = "worker_input";
     if config.providers.is_empty() {
@@ -960,7 +965,7 @@ pub(crate) fn worker_input(config: &ProviderConfig, findings: &mut Vec<Finding>)
             "worker_input_bridge_required",
             "error",
             COMPONENT,
-            "new runs are refused: only Agent Bridge delivers worker instructions; configure [delivery.bridge] with worker_input = \"bridge\"",
+            "new runs are refused: only Agent Bridge delivers worker instructions; configure [delivery.bridge] with observation_token_file",
         );
         return;
     };

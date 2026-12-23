@@ -1318,17 +1318,8 @@ async fn run_inner(
         .await?;
     // The exact wire input (role preamble included) is what native history
     // must later show under this turn's id.
-    let mut input = format!("{}\n\n{}", role.body, record.request.task);
-    if let Some(block) = crate::memory_brief::take(
-        process,
-        store,
-        record,
-        crate::memory_brief::initial_trigger(record),
-    )
-    .await
-    {
-        input = crate::memory_brief::append(&input, &block);
-    }
+    let input = format!("{}\n\n{}", role.body, record.request.task);
+    crate::memory_brief::delegated(process, store, record).await;
     let input_sha256 = crate::fs::sha256(input.as_bytes());
     let mut turn_params = json!({"threadId":tid,"input":[{"type":"text","text":input}]});
     if let Some(effort) = &record.request.effort {
@@ -1391,7 +1382,6 @@ async fn run_inner(
     let mut native_owner = process.native_owner.take();
     let mut native_owner_v2 = process.native_owner_v2.take();
     let mut native_calls = agent_run_adapters::native_owner::Calls::default();
-    let bridged = crate::worker_input::bridged(store, &record.id)?;
     let mut idle = false;
     let mut closing_at: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -1552,13 +1542,8 @@ async fn run_inner(
                 if started.elapsed() >= Duration::from_secs_f64(commands::COMMAND_PAGE_SECONDS) {
                     break;
                 }
-                let Some((cid, kind, payload)) = process
-                    .observing(store.claim_command_for_turn(
-                        &record.id,
-                        // Bridge does the waiting for an idle worker.
-                        bridged || !record.request.explicit_finish || idle,
-                    ))
-                    .await?
+                let Some((cid, kind, payload)) =
+                    process.observing(store.claim_command(&record.id)).await?
                 else {
                     break;
                 };
@@ -1642,9 +1627,7 @@ async fn run_inner(
                 if kind == "steer" {
                     let notice;
                     let text = if let Some(watch_id) = payload["process_watch_id"].as_str() {
-                        let completion = if let Some(attempt) =
-                            store.bound_attempt().filter(|_| idle || bridged)
-                        {
+                        let completion = if let Some(attempt) = store.bound_attempt() {
                             agent_run_store::process_watches::claimed_completion(
                                 store.conn(),
                                 record.id.as_str(),
@@ -1687,11 +1670,9 @@ async fn run_inner(
                                     rendered.push_str("\nLabel: ");
                                     rendered.push_str(&process.screen_process_text(&label, 1, 128));
                                 }
-                                if let Some((path, mut tail)) = projection.output {
-                                    if bridged {
-                                        // Otherwise the screen hides every colored line.
-                                        tail = agent_run_adapters::redact::plain_text(&tail);
-                                    }
+                                if let Some((path, tail)) = projection.output {
+                                    // Otherwise the screen hides every colored line.
+                                    let tail = agent_run_adapters::redact::plain_text(&tail);
                                     rendered = rendered.replacen("\nOutput: unavailable", "", 1);
                                     rendered.push_str("\nLog: ");
                                     rendered.push_str(&process.screen_process_text(&path, 1, 1024));
@@ -1735,93 +1716,11 @@ async fn run_inner(
                     } else {
                         commands::steer_text(&payload)
                     };
-                    if let (Some(text), true) = (text, bridged) {
+                    if let Some(text) = text {
                         crate::worker_input::hand_over(
                             process, store, &record.id, cid, &payload, text,
                         )
                         .await?;
-                    } else if let Some(text) = text {
-                        // A pending post-compaction brief rides on this turn;
-                        // the journaled user text stays the steering text.
-                        let sent =
-                            crate::memory_brief::with_pending(process, store, record, text).await;
-                        let exchange = turn_input(
-                            process,
-                            &mut session,
-                            &tid,
-                            &mut turn_id,
-                            &mut idle,
-                            &sent,
-                            record.request.effort.as_deref(),
-                            tokio::time::Instant::now() + Duration::from_secs(30),
-                        )
-                        .await;
-                        // Only a correlated native reply proves delivery in
-                        // either direction: a rejection proves the engine
-                        // refused it, and an unsent exchange proves nothing
-                        // was written. Every bounded end after a possible
-                        // write is explicitly unknown — the request may have
-                        // been taken — never a guessed rejection.
-                        let mut native_accepted = false;
-                        let result = match exchange {
-                            Ok(agent_run_adapters::io::RpcDisposition::Replied(_)) => {
-                                native_accepted = true;
-                                json!({"accepted":true})
-                            }
-                            Ok(agent_run_adapters::io::RpcDisposition::Rejected { .. }) => {
-                                json!({"accepted":false,"reason":"native_rejected"})
-                            }
-                            Ok(agent_run_adapters::io::RpcDisposition::UnsentPressure) => {
-                                json!({"accepted":false,"reason":"backlog_pressure_unsent"})
-                            }
-                            Ok(agent_run_adapters::io::RpcDisposition::Uncertain(reason)) => {
-                                if let agent_run_adapters::io::RpcUncertain::Transport(kind) =
-                                    reason
-                                {
-                                    process
-                                        .observing(store.event(
-                                            &record.id,
-                                            "rpc_transport_failure",
-                                            &json!({"failure_kind":kind}),
-                                        ))
-                                        .await?;
-                                }
-                                process
-                                    .observing(store.event(
-                                        &record.id,
-                                        "steer_uncertain",
-                                        &json!({"reason":reason.reason()}),
-                                    ))
-                                    .await?;
-                                json!({"accepted":null,"reason":reason.reason()})
-                            }
-                            // Only pre-send validation can return Err.
-                            Err(error) => Err(error)?,
-                        };
-                        if native_accepted {
-                            // A correlated native reply: the observed result, the
-                            // worker-turn effect and the transcript row are ONE
-                            // atomic operation, never split and never replayed.
-                            let fragments = if payload["process_watch_id"].is_string() {
-                                Vec::new()
-                            } else {
-                                store.user_fragments(&record.id, text)?
-                            };
-                            process
-                                .observing(store.observed_command_result(
-                                    &record.id,
-                                    cid,
-                                    &result,
-                                    "native_accepted",
-                                    Some(false),
-                                    fragments,
-                                ))
-                                .await?;
-                        } else {
-                            process
-                                .observing(store.complete_command(&record.id, cid, &result))
-                                .await?;
-                        }
                     } else {
                         process
                             .observing(store.complete_command(
@@ -1952,8 +1851,8 @@ async fn run_inner(
         };
         let p = v.get("params").unwrap_or(&Value::Null);
         // A context compaction of this thread (the `contextCompaction` item or
-        // the older `thread/compacted` notice): the brief is offered again
-        // with the next turn Run sends.
+        // the older `thread/compacted` notice): Bridge's hook offers the brief
+        // again; Run only records that.
         if p.get("threadId").and_then(Value::as_str) == Some(tid.as_str())
             && (method == "thread/compacted"
                 || (method == "item/completed"

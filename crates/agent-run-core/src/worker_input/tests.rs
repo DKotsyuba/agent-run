@@ -1477,7 +1477,12 @@ fn launch_fixes_one_route_or_is_refused() {
     for (setting, managed, owner, expected) in [
         (Setting::Bridge, false, true, Ok(Route::Bridge)),
         (Setting::FrozenBrief, false, true, Err("delivery = \"run\"")),
-        (Setting::Direct, false, true, Err("worker_input")),
+        (
+            Setting::Unconfigured,
+            false,
+            true,
+            Err("observation_token_file"),
+        ),
         (
             Setting::Bridge,
             false,
@@ -1512,7 +1517,7 @@ fn launch_fixes_one_route_or_is_refused() {
             let writer = Harness::start(home);
             let mut persist = writer.supervisor(home, prep, &fixture.id).await;
             let other = match setting {
-                Setting::Bridge => Setting::Direct,
+                Setting::Bridge => Setting::Unconfigured,
                 _ => Setting::Bridge,
             };
             let relaunch = expected.is_ok().then_some(other);
@@ -1555,20 +1560,16 @@ fn launch_fixes_one_route_or_is_refused() {
 
 /// A research-only or managed launch takes the Bridge route only when Bridge now
 /// offers to register its session, and is refused otherwise. A recorded route,
-/// also one an older release left direct, stays without another question. The
-/// environment gets nothing either way.
+/// stays without another question; one an older release left direct is refused.
+/// The environment gets nothing either way.
 #[test]
 fn a_supervised_launch_needs_an_offer_only_once() {
     for (recorded, offer, expected) in [
         (None, true, Ok(Route::Bridge)),
         (None, false, Err("did not offer")),
         (Some(Route::Bridge), false, Ok(Route::Bridge)),
-        (Some(Route::Direct), false, Ok(Route::Direct)),
-        (
-            Some(Route::DirectNoCarrier),
-            false,
-            Ok(Route::DirectNoCarrier),
-        ),
+        (Some(Route::Direct), false, Err("earlier release")),
+        (Some(Route::DirectNoCarrier), true, Err("earlier release")),
     ] {
         let fixture = Fixture::new();
         let mut store = fixture.store();
@@ -1634,8 +1635,8 @@ fn a_supervised_launch_needs_an_offer_only_once() {
 }
 
 /// The owner settings withheld from a launch without an explicit finish return to
-/// it only with the Bridge route. An execution that already recorded another route
-/// keeps it and gets none of them.
+/// it only with the Bridge route. An execution that an earlier release recorded on
+/// another route is refused and gets none of them.
 #[test]
 fn withheld_owner_settings_return_only_with_the_bridge_route() {
     let settings: BTreeMap<String, String> = native_owner::SETTINGS
@@ -1648,18 +1649,13 @@ fn withheld_owner_settings_return_only_with_the_bridge_route() {
     );
     let none = BTreeMap::new();
     for (recorded, setting, expected, environment) in [
-        (None, Setting::Bridge, Route::Bridge, &bridged),
-        (Some(Route::Direct), Setting::Bridge, Route::Direct, &none),
-        (
-            Some(Route::DirectNoCarrier),
-            Setting::Bridge,
-            Route::DirectNoCarrier,
-            &none,
-        ),
+        (None, Setting::Bridge, Some(Route::Bridge), &bridged),
+        (Some(Route::Direct), Setting::Bridge, None, &none),
+        (Some(Route::DirectNoCarrier), Setting::Bridge, None, &none),
         (
             Some(Route::Bridge),
-            Setting::Direct,
-            Route::Bridge,
+            Setting::Unconfigured,
+            Some(Route::Bridge),
             &bridged,
         ),
     ] {
@@ -1693,9 +1689,16 @@ fn withheld_owner_settings_return_only_with_the_bridge_route() {
                 None,
                 &mut launch,
             )
-            .await
-            .unwrap();
-            assert_eq!(route, expected);
+            .await;
+            match (route, expected) {
+                (Ok(route), Some(expected)) => assert_eq!(route, expected),
+                (Err(error), None) => {
+                    let error = error.to_string();
+                    assert!(error.contains("bridge_required"), "{error}");
+                    assert!(error.contains(fixture.id.as_str()), "{error}");
+                }
+                (route, expected) => panic!("{route:?} instead of {expected:?}"),
+            }
             assert_eq!(&launch, environment, "{recorded:?} {setting:?}");
         });
     }
@@ -1721,8 +1724,10 @@ fn frozen_run_brief_is_not_a_bridge_setting() {
         .unwrap()
     };
     let claude = HarnessId::ClaudeCode;
+    // What a lineage launched with a Run-delivered brief has stored.
+    frozen.memory_brief.delivery = agent_run_config::provider_config::BriefDelivery::Run;
     frozen.memory_brief.enabled = false;
-    assert_eq!(chosen(&frozen, claude), Setting::Direct);
+    assert_eq!(chosen(&frozen, claude), Setting::Unconfigured);
     store
         .event(&home.id, "worker_input_setting", &json!({}))
         .unwrap();
@@ -1746,9 +1751,9 @@ fn each_launch_class_is_carried_or_refused() {
     }
     let text = |harness: HarnessId, lacks: Lacks| {
         let name = harness.as_str();
-        let mut bridge = "[delivery.bridge]\nregistration_socket='/b/r'\ncore_socket='/b/c'\ntoken_file='/b/t'\nobservation_token_file='/b/o'\nhost_id='local'\ncodex_store='codex-main'\n".to_owned();
+        let mut bridge = "[delivery.bridge]\nregistration_socket='/b/r'\ncore_socket='/b/c'\ntoken_file='/b/t'\nhost_id='local'\ncodex_store='codex-main'\n".to_owned();
         if lacks != Lacks::Setting {
-            bridge.push_str("worker_input='bridge'\n");
+            bridge.push_str("observation_token_file='/b/o'\nworker_input='bridge'\n");
         }
         if harness == HarnessId::OpenCode && lacks != Lacks::Registration {
             bridge.push_str(
@@ -1773,7 +1778,11 @@ fn each_launch_class_is_carried_or_refused() {
     for harness in HarnessId::ALL {
         for (lacks, refused_hooked, refused_supervised) in [
             (Lacks::Nothing, None, None),
-            (Lacks::Setting, Some("worker_input"), Some("worker_input")),
+            (
+                Lacks::Setting,
+                Some("observation_token_file"),
+                Some("observation_token_file"),
+            ),
             (
                 Lacks::Owner,
                 Some("BRIDGE_NATIVE_OWNER"),
@@ -1910,6 +1919,7 @@ fn doctor_names_what_refuses_a_launch() {
             .map(|(code, _)| code.clone())
             .collect::<Vec<_>>()
     };
+    config.delivery.bridge.as_mut().unwrap().worker_input = WorkerInput::Direct;
     assert_eq!(names(&codes(&config)), ["worker_input_bridge_required"]);
 
     config.delivery.bridge.as_mut().unwrap().worker_input = WorkerInput::Bridge;
@@ -1930,17 +1940,4 @@ fn doctor_names_what_refuses_a_launch() {
         assert!(detail.contains(gap), "{detail}");
     }
     assert!(!detail.contains("delivery scopes"), "{detail}");
-
-    // A brief that Run adds to its own writes would never reach a Bridge worker.
-    let path = home.join("config.toml");
-    let text = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("{text}worker_input='bridge'\n")).unwrap();
-    let error = ProviderConfig::load(home).unwrap_err().to_string();
-    assert!(error.contains("[memory_brief]"), "{error}");
-    fs::write(
-        &path,
-        format!("{text}worker_input='bridge'\n[memory_brief]\nenabled=false\n"),
-    )
-    .unwrap();
-    ProviderConfig::load(home).unwrap();
 }

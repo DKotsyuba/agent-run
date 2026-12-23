@@ -523,7 +523,7 @@ async fn every_harness_takes_each_instruction_once() {
 
 /// A run without an explicit finish takes a steer and a restart warning once each
 /// during its only turn, and nothing that another producer sends or that waits for
-/// an idle worker. The run then ends with its turn as on the direct route.
+/// an idle worker. The run then ends with its turn.
 #[tokio::test]
 async fn legacy_completion_takes_only_own_instructions_once() {
     for host in [Host::Claude, Host::Codex] {
@@ -594,6 +594,35 @@ async fn legacy_completion_takes_only_own_instructions_once() {
         assert_eq!(result.outcome.status, Status::Succeeded, "{host:?}");
         rig.stop().await;
     }
+}
+
+/// A control write after Claude closed stdin may have arrived in part, so even a
+/// successful terminal result of that run cannot certify the changed task.
+#[tokio::test]
+async fn closed_stdin_control_cannot_certify_success() {
+    let mut rig = Rig::start_mode(Host::Claude, false).await;
+    let result = rig
+        .run(false, async |bridge| {
+            bridge.working().await;
+            let steer = bridge.steer("changed task").await;
+            bridge.fault("closed");
+            bridge
+                .until("closed stdin", || bridge.home.join("closed").exists())
+                .await;
+            let receipt = bridge.deliver("a", steer, false).await;
+            assert_eq!(receipt["state"], "unknown", "{receipt}");
+            std::fs::write(bridge.home.join("end-1"), "").unwrap();
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.outcome.status, Status::Failed);
+    assert_eq!(
+        result.outcome.failure_kind.as_deref(),
+        Some("uncertain_input")
+    );
+    assert!(result.answer.is_none());
+    rig.stop().await;
 }
 
 /// A steer that Claude never confirms delays the idle state but does not prevent it.

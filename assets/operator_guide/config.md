@@ -16,12 +16,12 @@ service and transport operation timeouts remain separate.
 identical consecutive provider server errors reported by Claude Code instead
 of waiting out its retry loop; 0 disables, at most 100.
 
-A new run needs `[delivery.bridge] worker_input = "bridge"` with
-`observation_token_file`, both `BRIDGE_NATIVE_OWNER_*` settings and a
-`bridge-hook` (OpenCode: Bridge plugin); else it refuses `bridge_required`.
-`[memory_brief]` needs `delivery = "bridge"` or `enabled = false`. See
-`docs/architecture.md`. Remove `worker_input` before a rollback. Change Bridge
-paths only when no instruction is held.
+A new run needs `[delivery.bridge]` with `observation_token_file`, both
+`BRIDGE_NATIVE_OWNER_*` settings and a `bridge-hook` (OpenCode: Bridge plugin);
+else it refuses `bridge_required`. Delete `worker_input = "direct"` and
+`[memory_brief] delivery = "run"`: they no longer load. Workers get the memory
+brief only with `[memory_brief] pull_generation`. Change Bridge paths only when
+no instruction is held. See `docs/architecture.md`.
 
 ```toml
 schema_version = 2

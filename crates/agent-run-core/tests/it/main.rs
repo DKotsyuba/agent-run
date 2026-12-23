@@ -11,8 +11,6 @@ mod capacity_service;
 mod claude_contract;
 #[path = "../claude_initial_proof.rs"]
 mod claude_initial_proof;
-#[path = "../claude_result_native.rs"]
-mod claude_result_native;
 #[path = "../claude_stream_identity.rs"]
 mod claude_stream_identity;
 #[path = "../claude_subagents.rs"]

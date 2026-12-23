@@ -137,7 +137,12 @@ def claude():
         if fault() == "closed":
             os.close(0)
             open("closed", "w").close()
-            threading.Event().wait()
+            # Stays for the turn it is in and exits once its result is out.
+            while True:
+                time.sleep(0.01)
+                with lock:
+                    if not active:
+                        os._exit(0)
         if not select.select([0], [], [], 0.01)[0]:
             continue
         chunk = os.read(0, 65536)

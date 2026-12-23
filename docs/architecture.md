@@ -278,15 +278,14 @@ restart warnings are published as urgent. The task itself (the supervisor's
 first turn), interrupts and cancellation are not instructions of this kind; Run
 still writes them.
 
-`delivery.bridge.worker_input` must therefore be `"bridge"`. `"direct"`, which is
-also the default when the key or `[delivery.bridge]` is absent, is still read but
-starts no new execution. A new execution needs:
+`delivery.bridge.worker_input` therefore has one value, `"bridge"`, and it is the
+default once `[delivery.bridge]` has `observation_token_file`: a host with Bridge
+configured needs no extra setting. A written `worker_input = "direct"` or
+`[memory_brief] delivery = "run"` is refused when the configuration loads, and the
+message says to delete the line. A new execution needs:
 
-- `worker_input = "bridge"` with `observation_token_file`, which looks up the
-  worker's session. Configuration without that file is refused;
-- a project memory brief that Bridge delivers, or none: `[memory_brief]
-  delivery = "bridge"` or `enabled = false`. Configuration with a Run-delivered
-  brief (the `[memory_brief]` default) and `worker_input = "bridge"` is refused;
+- `[delivery.bridge]` with `observation_token_file`, which looks up the worker's
+  session;
 - both native owner settings, `BRIDGE_NATIVE_OWNER_CHANNEL` and
   `BRIDGE_NATIVE_OWNER_DIRECTORY`, in the environment of the harness;
 - except for research-only roles and managed attempts, the `bridge-hook`
@@ -296,6 +295,10 @@ starts no new execution. A new execution needs:
 - a Bridge release that writes into a running turn, with producer grants for
   urgent publication, delivery scopes, 64 KiB messages to an address and every
   `agent-run.*` instruction kind.
+
+The project memory brief is not a condition: a worker gets one through Bridge
+while `[memory_brief] pull_generation` is set, and none otherwise (see
+[memory brief](memory-brief.md)).
 
 ### Where a launch is refused
 
@@ -322,52 +325,55 @@ is not configured for an event that Bridge needs, leaves the session unknown:
 instructions then stay `pending` with `waiting_for_session` and are not written
 another way.
 
-### Routes by launch class
+### Launch classes
 
-"Before" is the behaviour up to this change. Every listed instruction kind is one
-that Bridge carries: the instructions through the supervisor's owner socket, the
-memory brief through the `SessionStart` hook. The classes differ only in how
-Bridge learns the session and the socket.
+Every listed instruction kind is one that Bridge carries: the instructions through
+the supervisor's owner socket, the memory brief through the `SessionStart` hook.
+The classes differ only in how Bridge learns the session and the socket.
 
-| Launch class | Harnesses | Instructions it receives | Before, `direct` | Before, `bridge` | Now |
-| --- | --- | --- | --- | --- | --- |
-| Explicit finish | Claude Code, Codex, OpenCode | steer, restart, health, wait; process and native job notices on Codex; brief (not OpenCode) | written by Run | Bridge | Bridge, else refused |
-| Without an explicit finish | Claude Code, Codex (OpenCode requires one) | steer, restart, brief | written by Run | Bridge | Bridge, else refused |
-| Research-only | Claude Code, Codex (OpenCode research is not qualified) | steer, restart, health; native job on Codex; brief | written by Run | Bridge if it registers the session, else written by Run | Bridge, else refused |
-| Managed attempt | Claude Code, Codex (Linux) | steer, restart, health; process and native job on Codex; brief | written by Run | as research-only | Bridge, else refused |
-| IPC-isolated | none: no harness declares the isolation | none | no such launch | no such launch | refused |
-| Harness environment without owner settings | all | as its role | written by Run | written by Run (`direct_no_carrier`) | refused |
-| Run-delivered memory brief, new run | Claude Code, Codex | as its role | written by Run | configuration refused | refused |
-| Run-delivered memory brief, continuation | Claude Code, Codex | as its role | written by Run | written by Run | refused; start a new run |
-| Continuation of a schema-1 run | Claude Code, Codex | steer, restart | written by Run | written by Run | refused; migrate and start a new run |
+| Launch class | Harnesses | Instructions it receives |
+| --- | --- | --- |
+| Explicit finish | Claude Code, Codex, OpenCode | steer, restart, health, wait; process and native job notices on Codex; brief (not OpenCode) |
+| Without an explicit finish | Claude Code, Codex (OpenCode requires one) | steer, restart, brief |
+| Research-only | Claude Code, Codex (OpenCode research is not qualified) | steer, restart, health; native job on Codex; brief |
+| Managed attempt | Claude Code, Codex (Linux) | steer, restart, health; process and native job on Codex; brief |
+| IPC-isolated | none: no harness declares the isolation | refused |
+| Harness environment without owner settings | all | refused |
 
-### Existing executions, continuations and migration
+### Executions and lineages of earlier releases
 
-An execution keeps the route it recorded. One that an earlier release left on
-`direct` or `direct_no_carrier`, or launched without recording a route, is still
-served by its supervisor, which writes its remaining instructions itself,
-also after a relaunch of the same execution (an automatic account switch).
+Earlier releases could write instructions into a worker themselves (route
+`direct` or `direct_no_carrier`, or no recorded route) and append the memory
+brief to its input. That code is gone. The release is meant to be installed while
+no agent is active. An execution that is nevertheless still recorded that way
+when it runs under this release receives no instruction: a relaunch of it (an
+automatic account switch) is refused with `bridge_required`, and a command queued
+for it completes with `accepted:false`, `bridge_required`. Its stored rows,
+answer and transcript stay readable.
 
-A continuation is a new execution and never inherits that route. It takes the
+A continuation is a new execution and never inherits a route. It takes the
 Bridge route or is refused under the rules above. A lineage whose frozen settings
 let Run add the memory brief cannot be continued at all: its sealed home has no
 way for Bridge to deliver the brief. The refusal writes nothing, the parent's
 answer, transcript and workdir stay readable, and the caller starts a new run
-whose task references the previous agent id. A schema-1 run is refused likewise.
-A planned restart (`agent-run restart`) resumes workers through the same
-admission, so it cannot bring back a worker of either kind: let such runs finish
-first.
+whose task references the previous agent id. A schema-1 run on a schema-1 home
+is refused likewise. A planned restart (`agent-run restart`) resumes workers
+through the same admission, so it cannot bring back a worker of either kind: let
+such runs finish first.
 
-To migrate a host, configure `[delivery.bridge]` with `observation_token_file`
-and `worker_input = "bridge"`, set `[memory_brief]` to `delivery = "bridge"` or
-`enabled = false`, add the owner settings and `bridge-hook` to every harness, and
-run `agent-run doctor`. `agent-run init` writes none of this.
+To migrate a host, configure `[delivery.bridge]` with `observation_token_file`,
+delete any `worker_input = "direct"` or `delivery = "run"` line, set
+`[memory_brief] pull_generation` if workers are to get the brief, add the owner
+settings and `bridge-hook` to every harness, and run `agent-run doctor`.
+`agent-run init` writes none of this.
 
-An older Run release refuses a configuration that contains the `worker_input`
-key: remove it before a rollback. The setting is not part of an execution's
-frozen identity, so the older release still reads and resumes executions admitted
-with it. That release closes no delivery scope, so Bridge can still hand an
-instruction it holds to an execution the release continues.
+A rollback to a release before this one needs `worker_input = "bridge"` and
+`delivery = "bridge"` written out where that release supports them, because its
+defaults differ. A release that does not know the `worker_input` key refuses a
+configuration that contains it. The setting is not part of an execution's frozen
+identity, so such a release still reads and resumes executions admitted with it.
+It closes no delivery scope, so Bridge can still hand an instruction it holds to
+an execution that release continues.
 
 ### Delivery
 
@@ -384,8 +390,8 @@ a launch that cannot read it, use the setting of the admission, which
 `worker_input_route` event, and a relaunch of the same execution keeps it.
 `direct` and `direct_no_carrier` appear only in events of earlier releases.
 
-On the `bridge` input route the supervisor never writes a claimed instruction
-itself, also while Bridge is down. It freezes the event in the command's
+The supervisor never writes a claimed instruction itself, also while Bridge is
+down. It freezes the event in the command's
 `payload_json.bridge`: the identity `agent-run.input:<execution>:<command>`, the
 scope `agent-run:input:<execution>`, the kind, the text and an optional expiry.
 

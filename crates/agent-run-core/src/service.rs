@@ -643,10 +643,14 @@ impl Service {
                 Ok(None) => return Ok(false),
                 Ok(Some((value, revision))) => Ok((CachedConfigValue::Legacy(value), revision)),
                 Err(legacy_error) => Err(
-                    if matches!(
-                        cache.as_ref().map(|entry| &entry.value),
-                        Some(CachedConfigValue::Providers(_))
-                    ) {
+                    // A removed setting of a schema-2 file is named, not
+                    // hidden behind the schema-1 reader's shape error.
+                    if matches!(provider_error, Error::Unsupported(_))
+                        || matches!(
+                            cache.as_ref().map(|entry| &entry.value),
+                            Some(CachedConfigValue::Providers(_))
+                        )
+                    {
                         provider_error
                     } else {
                         legacy_error

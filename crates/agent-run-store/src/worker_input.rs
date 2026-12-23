@@ -30,16 +30,17 @@ pub const SCOPE_RETIRED_EVENT: &str = "worker_input_scope_retired";
 /// Largest instruction Agent Bridge accepts, in UTF-8 bytes.
 pub const BRIDGE_TEXT_BYTES: usize = 64 * 1024;
 
-/// Way instructions reach one execution, fixed when its worker is launched.
+/// Way instructions reach one execution, fixed when its worker is launched. Only
+/// the Bridge route delivers; the others are read from stored executions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// The supervisor writes to the harness itself. Only executions of earlier
-    /// releases, and launches that record no route, have it.
+    /// Earlier releases wrote to the harness themselves. Also the reading of an
+    /// execution whose launch records no route; it receives no instruction.
     Direct,
     /// Agent Bridge delivers through the supervisor's owner socket.
     Bridge,
     /// Recorded by earlier releases for a launch without a session Bridge
-    /// could address: the supervisor writes to the harness itself.
+    /// could address.
     DirectNoCarrier,
 }
 
@@ -67,7 +68,7 @@ impl Route {
 /// Returns the route of an execution, or `None` while its launch has not fixed one.
 ///
 /// A launched worker without a recorded route predates the setting or uses a
-/// launch path without one; its supervisor always writes directly.
+/// launch path without one; its supervisor refuses instructions.
 pub fn route(conn: &Connection, execution: &AgentId) -> Result<Option<Route>> {
     let recorded: Option<String> = conn
         .query_row(
@@ -1038,8 +1039,8 @@ impl crate::Store<'_> {
 
     /// Whether the fact a service-made instruction reports still holds for `attempt`.
     ///
-    /// The direct route checks the same when it takes the command. Bridge may hold
-    /// the event long after that, so its carrier checks again before the write.
+    /// The claim checks the same when the supervisor takes the command. Bridge may
+    /// hold the event long after that, so its carrier checks again before the write.
     fn still_true(
         &self,
         execution: &AgentId,

@@ -1,52 +1,18 @@
-//! Project memory brief delivery through the real Claude stream runner, the
-//! writer and finite shell engines with a fake `agent-memory` binary.
+//! Project memory brief records and the input of a real Claude stream runner,
+//! with the writer and finite shell engines.
 
 use crate::common;
 
-use agent_run_adapters::{
-    LaunchPlan,
-    io::Process,
-    memory_brief::{BLOCK_FOOTER, BLOCK_HEADER, State},
-};
-use agent_run_config::provider_config::{BriefDelivery, MemoryBrief};
+use agent_run_adapters::{LaunchPlan, io::Process, memory_brief::State};
+use agent_run_config::provider_config::MemoryBrief;
 use agent_run_core::{domain::Status, stream};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
-/// Fake brief text; its first line carries the digest.
-pub(crate) const BRIEF: &str = "Project memory digest 0011223344556677\n- fixture fact";
-
-/// Writes an executable fake `agent-memory` into `dir` running `body`.
-pub(crate) fn fake_binary(dir: &Path, body: &str) -> PathBuf {
-    let path = dir.join("fake-agent-memory");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
-/// Brief state for a fake binary printing [`BRIEF`].
-pub(crate) fn printing_state(dir: &Path) -> State {
-    let binary = fake_binary(
-        dir,
-        &format!("printf '%s\\n' '{}'", BRIEF.replace('\n', "' '")),
-    );
+/// State of an attempt whose brief Bridge delivers; nothing in the fixture
+/// plays Bridge.
+pub(crate) fn bridge_state() -> State {
     State::new(Some(&MemoryBrief {
-        binary,
-        ..MemoryBrief::default()
-    }))
-}
-
-/// State of an attempt whose brief Bridge delivers. The configured tool would
-/// leave `ran` in `dir`; nothing in the fixture plays Bridge.
-pub(crate) fn bridge_state(dir: &Path) -> State {
-    State::new(Some(&MemoryBrief {
-        binary: fake_binary(dir, &format!("touch '{}'", dir.join("ran").display())),
-        delivery: BriefDelivery::Bridge,
         pull_generation: Some(8),
         ..MemoryBrief::default()
     }))
@@ -60,11 +26,6 @@ pub(crate) fn bridge_events() -> Vec<Value> {
                 "outcome":"delegated","bytes":0,"pull_generation":8})
         })
         .to_vec()
-}
-
-/// The exact block the worker receives for [`BRIEF`].
-pub(crate) fn block() -> String {
-    format!("{BLOCK_HEADER}\n{BRIEF}\n{BLOCK_FOOTER}")
 }
 
 /// Content-free brief events of the agent, in order.
@@ -86,7 +47,7 @@ pub(crate) fn brief_events(store: &agent_run_core::state::Store, id: &str) -> Ve
 async fn run(
     state: State,
     engine: &str,
-    steer_on_pending: bool,
+    steer_after_compaction: bool,
 ) -> (Status, Vec<Value>, Vec<Value>, common::Home) {
     let home = common::Home::new();
     let mut store = home.store();
@@ -94,7 +55,7 @@ async fn run(
     let (id, _) = store
         .admit(&request, &home.config, &json!({}), None)
         .unwrap();
-    if steer_on_pending {
+    if steer_after_compaction {
         // The steer appears only after both compactions were observed, like an
         // operator message or native wake arriving later. The engine's last
         // frame before it reads marks that point.
@@ -159,140 +120,79 @@ fn sent_text(path: &Path) -> String {
         .to_owned()
 }
 
-/// A fresh session receives the task followed by the delimited block; the
-/// initial-turn proof hashes the exact text sent; the event holds no content.
+/// Run sends the exact task, records the delegated start and hashes the bytes
+/// sent, although no Bridge exists here.
 #[tokio::test]
-async fn start_appends_block_to_initial_input() {
-    let dir = tempfile::tempdir().unwrap();
-    let (status, events, turns, home) = run(printing_state(dir.path()), ONE_TURN, false).await;
+async fn start_sends_the_task_alone_and_records_the_delegated_brief() {
+    let (status, events, turns, home) = run(bridge_state(), ONE_TURN, false).await;
     assert_eq!(status, Status::Succeeded);
-    let text = sent_text(&home.path.join("received"));
-    assert_eq!(text, format!("fixture task\n\n{}", block()));
+    assert_eq!(sent_text(&home.path.join("received")), "fixture task");
     assert_eq!(turns.len(), 1);
     assert_eq!(
         turns[0]["input_sha256"],
-        agent_run_core::fs::sha256(text.as_bytes())
+        agent_run_core::fs::sha256(b"fixture task")
     );
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0],
-        json!({"version":1,"delivery":"run","trigger":"start","outcome":"delivered",
-            "digest":"0011223344556677","bytes":BRIEF.len()})
-    );
-    assert!(!events[0].to_string().contains("fixture fact"));
+    assert_eq!(events, bridge_events()[..1]);
 }
 
-/// A failing or slow binary and a disabled configuration leave the input
-/// unchanged and the run successful, with the skip recorded.
+/// A disabled brief leaves the input unchanged and is recorded as skipped;
+/// unconfigured launches record nothing.
 #[tokio::test]
-async fn failed_timeout_and_disabled_brief_never_block_the_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let failing = State::new(Some(&MemoryBrief {
-        binary: fake_binary(dir.path(), "echo 'digest 0011223344556677'; exit 1"),
-        ..MemoryBrief::default()
-    }));
-    let slow_dir = tempfile::tempdir().unwrap();
-    let slow = State::new(Some(&MemoryBrief {
-        binary: fake_binary(slow_dir.path(), "sleep 10"),
-        timeout_ms: 300,
-        ..MemoryBrief::default()
-    }));
+async fn disabled_and_unconfigured_briefs_leave_the_input_alone() {
     let disabled = State::new(Some(&MemoryBrief {
         enabled: false,
         ..MemoryBrief::default()
     }));
-    for (state, reason) in [
-        (failing, "failed"),
-        (slow, "timeout"),
-        (disabled, "disabled"),
-    ] {
-        let started = std::time::Instant::now();
-        let (status, events, turns, home) = run(state, ONE_TURN, false).await;
-        assert_eq!(status, Status::Succeeded, "{reason}");
-        assert!(started.elapsed() < Duration::from_secs(10), "{reason}");
+    let skipped = json!({"version":1,"delivery":"bridge","trigger":"start","outcome":"skipped",
+        "bytes":0,"reason":"disabled"});
+    for (state, expected) in [(disabled, vec![skipped]), (State::default(), vec![])] {
+        let (status, events, _, home) = run(state, ONE_TURN, false).await;
+        assert_eq!(status, Status::Succeeded);
         assert_eq!(sent_text(&home.path.join("received")), "fixture task");
-        assert_eq!(turns.len(), 1);
-        assert_eq!(
-            events,
-            vec![
-                json!({"version":1,"delivery":"run","trigger":"start","outcome":"skipped","bytes":0,"reason":reason})
-            ]
-        );
+        assert_eq!(events, expected);
     }
-    // Unconfigured launches (legacy, fixtures) record nothing.
-    let (status, events, _, home) = run(State::default(), ONE_TURN, false).await;
-    assert_eq!(status, Status::Succeeded);
-    assert_eq!(sent_text(&home.path.join("received")), "fixture task");
-    assert!(events.is_empty());
 }
 
-/// Engine that reports two compactions during its turn, then takes one steer.
+/// Engine that reports one compaction twice, waits a moment for further input
+/// and succeeds.
 const COMPACTING: &str = "IFS= read -r input || exit 0; printf '%s' \"$input\" > received; \
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fixture\"}'; \
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"session_id\":\"fixture\",\"compact_metadata\":{\"trigger\":\"auto\",\"pre_tokens\":9}}'; \
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"session_id\":\"fixture\",\"compact_metadata\":{\"trigger\":\"auto\",\"pre_tokens\":9}}'; \
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"fixture\",\"session_id\":\"fixture\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"<task-id>bg</task-id>\"}}'; \
-        IFS= read -r steer || exit 0; printf '%s' \"$steer\" > steered; \
-        uuid=$(printf '%s' \"$steer\" | sed 's/.*\"uuid\":\"\\([^\"]*\\)\".*/\\1/'); \
-        printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"fixture\",\"result\":\"done\",\"user_message_uuid\":\"%s\"}\\n' \"$uuid\"";
+        timeout 2 head -n 1 > steered; \
+        printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"fixture\",\"result\":\"done\"}'";
 
-/// Two compaction boundaries before the next turn yield one pending mark and
-/// one injection, appended to the next steering input even though the digest
-/// is unchanged; the journaled user message stays the steering text.
+/// A compaction is recorded once, and Run writes nothing after it. A steer to
+/// this execution, which has no Bridge route, ends refused and never reaches
+/// the engine.
 #[tokio::test]
-async fn compaction_injects_once_with_the_next_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let (status, events, _, home) = run(printing_state(dir.path()), COMPACTING, true).await;
-    assert_eq!(status, Status::Succeeded);
-    assert_eq!(
-        sent_text(&home.path.join("received")),
-        format!("fixture task\n\n{}", block())
-    );
-    assert_eq!(
-        sent_text(&home.path.join("steered")),
-        format!("fixture steer\n\n{}", block())
-    );
-    let outcomes: Vec<_> = events
-        .iter()
-        .map(|event| {
-            (
-                event["trigger"].as_str().unwrap(),
-                event["outcome"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        outcomes,
-        [
-            ("start", "delivered"),
-            ("compaction", "pending"),
-            ("compaction", "delivered")
-        ]
-    );
-    assert_eq!(events[2]["digest"], "0011223344556677");
-    let store = home.store();
-    let journaled: Vec<String> = store
-        .conn
-        .prepare("SELECT content FROM messages WHERE content LIKE '%fixture steer%'")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(!journaled.is_empty());
-    assert!(journaled.iter().all(|text| !text.contains("fixture fact")));
-}
-
-/// With Bridge delivery Run sends the exact task and steering text, never
-/// starts the brief tool and records both triggers as delegated, although no
-/// Bridge exists here.
-#[tokio::test]
-async fn bridge_delivery_leaves_every_input_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
-    let (status, events, _, home) = run(bridge_state(dir.path()), COMPACTING, true).await;
+async fn compaction_is_recorded_and_a_steer_without_bridge_is_refused() {
+    let (status, events, _, home) = run(bridge_state(), COMPACTING, true).await;
     assert_eq!(status, Status::Succeeded);
     assert_eq!(sent_text(&home.path.join("received")), "fixture task");
-    assert_eq!(sent_text(&home.path.join("steered")), "fixture steer");
+    assert_eq!(std::fs::read(home.path.join("steered")).unwrap(), b"");
     assert_eq!(events, bridge_events());
-    assert!(!dir.path().join("ran").exists());
+    let store = home.store();
+    let result: String = store
+        .conn
+        .query_row(
+            "SELECT result_json FROM commands WHERE kind='steer' AND state='completed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap(),
+        json!({"accepted":false,"reason":"bridge_required"})
+    );
+    let journaled: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE content LIKE '%fixture steer%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(journaled, 0);
 }

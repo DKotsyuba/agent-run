@@ -1650,61 +1650,8 @@ async fn codex_command_deltas_fallback_safely_without_duplicate_results() {
     process.reap().await;
 }
 
-/// One steer-exchange script: line 6 answers the steer request with `mode`
-/// (`result` or `error`), optionally flooding 65 notifications first so the
-/// bounded exchange ends in pressure before the late correlated reply.
-fn steer_plan(mode: &str, flood: bool) -> LaunchPlan {
-    let mut script = String::from(
-        r#"n=0; while IFS= read -r line; do n=$((n+1)); case "$n" in
-            1) printf '%s
-' '{"id":1,"result":{}}' ;;
-            3) printf '%s
-' '{"id":2,"result":{"data":[{"id":"fixture"}]}}' ;;
-            4) case "$line" in *'"permissions"'*) printf '%s
-' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","runtimeWorkspaceRoots":["/private/tmp"],"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never","activePermissionProfile":{"id":":read-only"},"threadId":"thread"}}' ;; *) printf '%s
-' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","roots":["/private/tmp"],"writableRoots":[],"sandbox":"read-only","approvalPolicy":"never","threadId":"thread"}}' ;; esac ;;
-            5) printf '%s
-' '{"id":4,"result":{"turn":{"id":"turn"}}}'; sleep 0.4 ;;
-            6) "#,
-    );
-    if flood {
-        for n in 1..=65u64 {
-            script.push_str(&format!(
-                "printf '%s\\n' '{{\"method\":\"item/agentMessage/delta\",\"params\":{{\"threadId\":\"thread\",\"turnId\":\"turn\",\"itemId\":\"flood\",\"delta\":\"{n}\"}}}}'; "
-            ));
-        }
-        script.push_str("sleep 0.4; printf '%s\\n' '{\"id\":5,\"result\":{\"ok\":true}}'; ");
-    } else if mode == "error" {
-        script.push_str(
-            "printf '%s\\n' '{\"id\":5,\"error\":{\"code\":\"ExpectedTurnMismatch\"}}'; ",
-        );
-    } else {
-        script.push_str("printf '%s\\n' '{\"id\":5,\"result\":{\"ok\":true}}'; ");
-    }
-    script.push_str(
-        r#"printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}' ;;
-        esac; done"#,
-    );
-    let mut plan = fake_plan();
-    plan.args[1] = script.replace("/private/tmp", &scratch());
-    plan
-}
-
-/// Admits one fixture row with a pending steer command and runs it to
+/// Admits one fixture row with the commands `enqueue` adds and runs it to
 /// completion against `plan`, returning the agent id.
-async fn run_with_steer(
-    home: &std::path::Path,
-    plan: LaunchPlan,
-) -> agent_run_domain::domain::AgentId {
-    run_with_command(home, plan, |store, id| {
-        store
-            .enqueue(id, "steer", &json!({"text":"fixture:steer-text"}))
-            .unwrap();
-    })
-    .await
-}
-
-/// [`run_with_steer`] with the caller choosing which commands to enqueue.
 async fn run_with_command(
     home: &std::path::Path,
     plan: LaunchPlan,
@@ -1779,90 +1726,25 @@ fn steer_rows(home: &std::path::Path, id: &agent_run_domain::domain::AgentId) ->
         .unwrap()
 }
 
-/// Backlog pressure after the steer write is explicitly unknown: the command
-/// result records `accepted:null` with the bounded reason, no user row is
-/// journaled for an unproven delivery, the late correlated reply lands as
-/// metadata only, and the terminal completion still arrives in order.
+/// Commands left in the queue of an execution without the Bridge route are never
+/// written to the native session: a historical `pool` command ends as
+/// unsupported and a steer is refused with `bridge_required`.
 #[tokio::test]
-async fn steer_pressure_is_uncertain_and_late_reply_is_metadata() {
+async fn commands_without_the_bridge_route_are_refused_unwritten() {
     let fixture = common::Home::new();
-    let id = run_with_steer(&fixture.path, steer_plan("result", true)).await;
-    let result = command_result(&fixture.path, &id);
-    assert_eq!(
-        result,
-        json!({"accepted":null,"reason":"uncertain_backlog_pressure"}),
-        "pressure after a possible write is unknown, not a guessed rejection"
-    );
-    assert_eq!(
-        steer_rows(&fixture.path, &id),
-        0,
-        "unproven text is not journaled"
-    );
-    let store = agent_run_store::fixture::open(&fixture.path).unwrap();
-    let uncertain: i64 = store
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE agent_id=? AND kind='steer_uncertain'",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(uncertain, 1);
-    let late: serde_json::Value = store
-        .conn
-        .query_row(
-            "SELECT data_json FROM events WHERE agent_id=? AND kind='late_rpc_reply'",
-            [id.as_str()],
-            |row| row.get::<_, String>(0),
-        )
-        .map(|raw| serde_json::from_str(&raw).unwrap())
-        .unwrap();
-    assert_eq!(late, json!({"id":5}), "the late reply is id-only metadata");
-    let malformed: i64 = store
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE agent_id=? AND kind='malformed_event'",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(malformed, 0, "a late reply is not a malformed event");
-}
-
-/// A correlated native rejection proves the steer was not accepted and no
-/// user row is journaled; the turn still completes.
-#[tokio::test]
-async fn steer_rejection_is_proven_false() {
-    let fixture = common::Home::new();
-    let id = run_with_steer(&fixture.path, steer_plan("error", false)).await;
-    assert_eq!(
-        command_result(&fixture.path, &id),
-        json!({"accepted":false,"reason":"native_rejected"})
-    );
-    assert_eq!(steer_rows(&fixture.path, &id), 0);
-}
-
-/// A correlated successful reply proves native acceptance only, and the
-/// journaled user row keeps the delivered text.
-#[tokio::test]
-async fn steer_reply_journals_the_delivered_text() {
-    let fixture = common::Home::new();
-    let id = run_with_steer(&fixture.path, steer_plan("result", false)).await;
-    // The atomic observed-result operation stamps its evidence strength.
-    assert_eq!(
-        command_result(&fixture.path, &id),
-        json!({"accepted":true,"observation":"native_accepted"})
-    );
-    assert_eq!(steer_rows(&fixture.path, &id), 1);
-}
-
-/// A historical legacy `pool` command left in the queue is never pushed into
-/// the native session: it ends as an unsupported command (or stays inert),
-/// while an ordinary steer in the same queue is still delivered.
-#[tokio::test]
-async fn historical_pool_command_is_never_pushed() {
-    let fixture = common::Home::new();
-    let id = run_with_command(&fixture.path, steer_plan("result", false), |store, id| {
+    let captured = fixture.path.join("captured");
+    // The engine reads whatever arrives for a moment after it started the turn.
+    let script = r#"n=0; while IFS= read -r line; do n=$((n+1)); case "$n" in
+            1) printf '%s\n' '{"id":1,"result":{}}' ;;
+            3) printf '%s\n' '{"id":2,"result":{"data":[{"id":"fixture"}]}}' ;;
+            4) case "$line" in *'"permissions"'*) printf '%s\n' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","runtimeWorkspaceRoots":["/private/tmp"],"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never","activePermissionProfile":{"id":":read-only"},"threadId":"thread"}}' ;; *) printf '%s\n' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","roots":["/private/tmp"],"writableRoots":[],"sandbox":"read-only","approvalPolicy":"never","threadId":"thread"}}' ;; esac ;;
+            5) printf '%s\n' '{"id":4,"result":{"turn":{"id":"turn"}}}'; timeout 2 head -n 1 > CAPTURED; printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}' ;;
+        esac; done"#;
+    let mut plan = fake_plan();
+    plan.args[1] = script
+        .replace("/private/tmp", &scratch())
+        .replace("CAPTURED", &captured.display().to_string());
+    let id = run_with_command(&fixture.path, plan, |store, id| {
         store
             .conn
             .execute(
@@ -1875,7 +1757,12 @@ async fn historical_pool_command_is_never_pushed() {
             .unwrap();
     })
     .await;
-    assert_eq!(steer_rows(&fixture.path, &id), 1);
+    assert_eq!(std::fs::read(&captured).unwrap(), b"");
+    assert_eq!(
+        command_result(&fixture.path, &id),
+        json!({"accepted":false,"reason":"bridge_required"})
+    );
+    assert_eq!(steer_rows(&fixture.path, &id), 0);
     let store = agent_run_store::fixture::open(&fixture.path).unwrap();
     let result: Option<String> = store
         .conn
@@ -1893,12 +1780,11 @@ async fn historical_pool_command_is_never_pushed() {
     }
 }
 
-/// Runs one Codex start whose turn reports one compaction twice and then takes a
-/// steer. Returns the start and steer texts Run sent, the recorded
-/// initial-turn digest and the brief events.
+/// Runs one Codex start whose turn reports one compaction twice. Returns the
+/// start text Run sent, the recorded initial-turn digest and the brief events.
 async fn compacting_codex_run(
     brief: agent_run_adapters::memory_brief::State,
-) -> (String, String, String, Vec<serde_json::Value>) {
+) -> (String, String, Vec<serde_json::Value>) {
     let fixture = common::Home::new();
     let home = fixture.path.as_path();
     let captured = home.join("captured");
@@ -1915,9 +1801,7 @@ async fn compacting_codex_run(
             5) printf '%s' "$line" > CAPTURED/start; printf '%s
 ' '{"id":4,"result":{"turn":{"id":"turn"}}}'; printf '%s
 ' '{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"contextCompaction","id":"compact"}}}'; printf '%s
-' '{"method":"thread/compacted","params":{"threadId":"thread","turnId":"turn"}}' ;;
-            6) printf '%s' "$line" > CAPTURED/steer; printf '%s
-' '{"id":5,"result":{"turnId":"turn"}}'; printf '%s
+' '{"method":"thread/compacted","params":{"threadId":"thread","turnId":"turn"}}'; printf '%s
 ' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}' ;;
         esac; done"#,
     );
@@ -1935,16 +1819,6 @@ async fn compacting_codex_run(
     request.validate().unwrap();
     let mut store = agent_run_store::fixture::open(home).unwrap();
     let (id, _) = store.admit(&request, &config, &json!({}), None).unwrap();
-    // The steer appears once both reports of the compaction were handled.
-    store
-        .conn
-        .execute_batch(
-            "CREATE TRIGGER steer_after_compaction AFTER INSERT ON events \
-             WHEN NEW.kind='thread/compacted' BEGIN \
-             INSERT INTO commands(agent_id,kind,payload_json,state,created_at) \
-             VALUES(NEW.agent_id,'steer','{\"text\":\"fixture steer\"}','pending',1.0); END;",
-        )
-        .unwrap();
     let record = store.get(&id).unwrap();
     let prep = common::writer::prepare_supervisor(&mut store, &id);
     let harness = common::writer::Harness::start(home);
@@ -1997,63 +1871,21 @@ async fn compacting_codex_run(
     let events = crate::memory_brief::brief_events(&store, id.as_str());
     (
         text("start"),
-        text("steer"),
         turn["input_sha256"].as_str().unwrap().to_owned(),
         events,
     )
 }
 
-/// The memory brief rides on Codex `turn/start` at start, and a native
-/// compaction (`contextCompaction` item plus the older `thread/compacted`
-/// notice) injects it once into the next steering turn. Only content-free
-/// events are recorded.
+/// Codex input carries no brief. The start and a native compaction, reported
+/// twice (`contextCompaction` item plus the older `thread/compacted` notice), are
+/// each recorded once as delegated, although no Bridge exists here.
 #[tokio::test]
-async fn memory_brief_rides_on_start_and_post_compaction_steer() {
-    let brief_dir = tempfile::tempdir().unwrap();
-    let (start, steer, input_sha256, events) =
-        compacting_codex_run(crate::memory_brief::printing_state(brief_dir.path())).await;
-    let block = crate::memory_brief::block();
-    assert_eq!(
-        start,
-        format!("Review the fixture.\n\nfixture task\n\n{block}")
-    );
-    assert_eq!(steer, format!("fixture steer\n\n{block}"));
-    assert_eq!(input_sha256, fs::sha256(start.as_bytes()));
-    let outcomes: Vec<_> = events
-        .iter()
-        .map(|event| {
-            (
-                event["trigger"].as_str().unwrap(),
-                event["outcome"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        outcomes,
-        [
-            ("start", "delivered"),
-            ("compaction", "pending"),
-            ("compaction", "delivered")
-        ]
-    );
-    assert!(
-        events
-            .iter()
-            .all(|event| !event.to_string().contains("fixture fact"))
-    );
-}
-
-/// With Bridge delivery Codex input carries no brief and both triggers are
-/// recorded as delegated, although no Bridge exists here.
-#[tokio::test]
-async fn bridge_delivery_leaves_codex_input_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
-    let (start, steer, _, events) =
-        compacting_codex_run(crate::memory_brief::bridge_state(dir.path())).await;
+async fn codex_input_carries_no_brief_and_records_the_delegated_path() {
+    let (start, input_sha256, events) =
+        compacting_codex_run(crate::memory_brief::bridge_state()).await;
     assert_eq!(start, "Review the fixture.\n\nfixture task");
-    assert_eq!(steer, "fixture steer");
+    assert_eq!(input_sha256, fs::sha256(start.as_bytes()));
     assert_eq!(events, crate::memory_brief::bridge_events());
-    assert!(!dir.path().join("ran").exists());
 }
 
 /// An ordinary home that carries the brief's hook reads the effective native
@@ -2092,8 +1924,7 @@ async fn disabled_hooks_of_an_ordinary_home_are_recorded() {
         let reply = json!({"id":2,"result":{"config":{"features":{
             "plugins":false,"apps":false,"hooks":hooks}}}});
         let mut process = Process::spawn(&config_read_plan(&reply)).unwrap();
-        let brief_dir = tempfile::tempdir().unwrap();
-        process.memory_brief = crate::memory_brief::bridge_state(brief_dir.path());
+        process.memory_brief = crate::memory_brief::bridge_state();
         let runtime_home = fixture.path.join("runtime");
         fs::private_dir(&runtime_home).unwrap();
         let result = tokio::time::timeout(

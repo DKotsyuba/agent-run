@@ -412,6 +412,32 @@ async fn service_restart_retries_until_bridge_drops_a_held_instruction() {
     service_restart_fake_workers(true, false, true).await;
 }
 
+/// Plays Bridge's delivery of the restart warnings: waits until each worker's
+/// supervisor has handed its warning over and leaves the text where the fixture
+/// engine of that session reads it.
+async fn deliver_restart_warnings(home: &Path, ids: &[AgentId]) {
+    for id in ids {
+        let (session, text) = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let found = store_of(home).conn.query_row(
+                    "SELECT a.runtime_session_id,json_extract(c.payload_json,'$.bridge.text') \
+                     FROM commands c JOIN agents a ON a.id=c.agent_id WHERE c.agent_id=? \
+                     AND json_extract(c.payload_json,'$.bridge.kind')='restart'",
+                    [id.as_str()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                );
+                if let Ok(found) = found {
+                    break found;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("restart warning was not handed to Bridge");
+        fs::write(home.join(format!("restart-warning-{session}")), text).unwrap();
+    }
+}
+
 /// Exercise both manager outcomes using only a local fake provider. The busy
 /// batch also includes a permanent refusal that must finish before the retry
 /// budget. With `held`, the worker leaves an instruction whose Bridge answers
@@ -421,17 +447,6 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool, he
     let socket_root = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP")
         .unwrap_or_else(|| std::env::temp_dir().into_os_string());
     let (_temp, home) = home_in(socket_root, "[core]\nmax_active_agents = 16\n", &[]);
-    // The workers of this restart started under an earlier release, which
-    // recorded them as direct: their warnings still arrive, and their
-    // continuations take the Bridge route.
-    store_of(&home)
-        .conn
-        .execute_batch(
-            "CREATE TRIGGER fixture_direct_route AFTER INSERT ON agents WHEN NEW.parent_agent_id IS NULL \
-             BEGIN INSERT INTO events(agent_id,at,kind,data_json) \
-             VALUES(NEW.id,0,'worker_input_route','{\"route\":\"direct\"}'); END",
-        )
-        .unwrap();
     let mut broker = resident_broker(&home);
     broker_ready(&home, &mut broker).await;
     let mut ids = Vec::new();
@@ -485,10 +500,13 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool, he
     let started = socket::client(
         &home,
         "_service_restart_begin",
-        serde_json::json!({"request_id":"restart-fixture"}),
+        // No Bridge runs here; that an unforced restart then is refused is
+        // covered beside the broker's Bridge pass.
+        serde_json::json!({"request_id":"restart-fixture","force":true}),
     )
     .await
     .unwrap();
+    deliver_restart_warnings(&home, &ids).await;
     let restart = started["restart_id"].as_i64().unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1244,9 +1262,6 @@ async fn claude_result_selection_requires_correlated_task_completion() {
         ("fixture:answer", None, 1, 1),
         ("fixture:empty-result", Some("empty_result"), 1, 1),
         ("fixture:empty-then-result", Some("ambiguous_result"), 2, 1),
-        ("fixture:steer-grouped", None, 1, 1),
-        ("fixture:steer-two-results", None, 2, 2),
-        ("fixture:legacy-after-steer", Some("ambiguous_result"), 1, 1),
         ("fixture:error", Some("runtime_failed"), 1, 1),
         ("fixture:result-then-error", Some("runtime_failed"), 2, 2),
         ("fixture:ambiguous-then-error", Some("runtime_failed"), 2, 2),
@@ -1263,21 +1278,6 @@ async fn claude_result_selection_requires_correlated_task_completion() {
             .await
             .unwrap();
         let id: AgentId = serde_json::from_value(admitted["agent_id"].clone()).unwrap();
-        let mut store = agent_run_store::fixture::open(&home).unwrap();
-        if matches!(
-            task,
-            "fixture:steer-grouped" | "fixture:steer-two-results" | "fixture:legacy-after-steer"
-        ) {
-            store
-                .enqueue(
-                    &id,
-                    "steer",
-                    &serde_json::json!({"text":"finish revised task"}),
-                )
-                .unwrap();
-        }
-        drop(store);
-        recorded_direct(&home, &id);
         run_to_end(&home, &id).await;
         let store = agent_run_store::fixture::open(&home).unwrap();
         let row = store.get(&id).unwrap();
@@ -1578,7 +1578,7 @@ async fn provider_admission_refuses_a_launch_bridge_cannot_serve() {
             .remove("hooks");
     };
     for (edit, missing) in [
-        (direct, "worker_input = \"bridge\""),
+        (direct, "worker_input = \"direct\" was removed"),
         (unowned, "BRIDGE_NATIVE_OWNER_CHANNEL"),
         (unhooked, "bridge-hook"),
     ] {
@@ -1594,7 +1594,8 @@ async fn provider_admission_refuses_a_launch_bridge_cannot_serve() {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("bridge_required: ") && error.contains(missing),
+                (missing.contains("removed") || error.contains("bridge_required: "))
+                    && error.contains(missing),
                 "{missing}: {error}"
             );
         }
@@ -1795,18 +1796,6 @@ async fn the_supervisor_registers_a_research_only_session() {
         // Only the scripted channel is left.
         assert_eq!(fs::read_dir(&sockets).unwrap().count(), 1);
     }
-}
-
-/// Records `id` as an execution that an earlier release left on the direct
-/// route: its supervisor keeps writing to the harness itself.
-fn recorded_direct(home: &Path, id: &AgentId) {
-    store_of(home)
-        .event(
-            id,
-            "worker_input_route",
-            &serde_json::json!({"route":"direct"}),
-        )
-        .unwrap();
 }
 
 /// Opens a separate fixture connection to `home`.
@@ -7674,6 +7663,12 @@ async fn provider_owner_eligibility_is_applied_before_native_spawn() {
             config
                 .environments
                 .insert("owner-fixture".into(), environment);
+            // Written back without the `delivery` key the loader filled in, which
+            // only a configuration with a Pull generation may spell out.
+            *config.memory_brief = agent_run_config::provider_config::MemoryBrief {
+                enabled: false,
+                ..Default::default()
+            };
             fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
             let service = fixture_service(home.clone()).await;
             let mut input = if codex {
@@ -8593,7 +8588,7 @@ async fn resume_of_a_direct_lineage_takes_the_bridge_route_or_is_refused() {
         });
         let error = resume("no-carrier").await.unwrap_err().to_string();
         assert!(
-            error.contains("bridge_required: ") && error.contains("worker_input"),
+            error.contains("worker_input = \"direct\" was removed"),
             "{recorded:?}: {error}"
         );
         assert_eq!(rows(&home), (1, 1), "{recorded:?}");

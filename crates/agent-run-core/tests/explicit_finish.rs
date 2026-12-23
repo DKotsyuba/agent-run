@@ -93,7 +93,7 @@ async fn native_success_without_callback_is_not_completion() {
 /// steering input wakes it, and an observed finish receipt fixes the answer.
 /// Later native text never replaces summary; owned cleanup is verified.
 #[tokio::test]
-async fn idle_wake_and_private_finish_keep_one_run_and_exact_summary() {
+async fn a_second_turn_and_private_finish_keep_one_run_and_exact_summary() {
     let home = common::Home::new();
     let mut req = home.request();
     req.explicit_finish = true;
@@ -129,7 +129,7 @@ async fn idle_wake_and_private_finish_keep_one_run_and_exact_summary() {
     let script = format!(
         r#"read initial
 printf '%s\n' '{TURN}'
-read wake
+while test ! -f wake; do sleep 0.01; done
 printf '%s\n' '{{"type":"assistant","session_id":"s","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"finish-call","name":"mcp__agent_run_worker__finish","input":{{"summary":"FINAL"}}}}]}}}}'
 for i in $(seq 1 500); do test -f receipt && break; sleep 0.01; done
 read digest < receipt
@@ -144,9 +144,8 @@ sleep 1
     let driver = async {
         phase(&control, &id, "idle").await;
         assert_eq!(control.get(&id).unwrap().status, Status::Running);
-        control
-            .enqueue(&id, "steer", &json!({"text":"wake"}))
-            .unwrap();
+        // The engine starts its next turn by itself, as after a delivery.
+        std::fs::write(home.path.join("wake"), "").unwrap();
         phase(&control, &id, "running").await;
         let receipt = control
             .accept_worker_finish(

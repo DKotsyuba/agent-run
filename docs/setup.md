@@ -100,7 +100,7 @@ unavailable, Run treats capacity as unknown and the provider may still refuse
 a launch.
 
 A job also needs Agent Bridge, which alone delivers instructions to a running
-worker: without `[delivery.bridge] worker_input = "bridge"` and the settings it
+worker: without `[delivery.bridge] observation_token_file` and the settings it
 requires, `start` refuses with `bridge_required`. See
 [Instructions through Bridge](architecture.md#instructions-through-bridge) and
 check the result with `agent-run doctor`.

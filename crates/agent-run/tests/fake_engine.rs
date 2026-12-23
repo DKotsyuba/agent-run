@@ -207,11 +207,6 @@ async fn wait_engine_ready(home: &Path, id: &AgentId, timeout: Duration) {
     }
 }
 
-/// Wait until the fixture records that the supervisor returned to engine polling.
-async fn wait_engine_poll_marker(home: &Path, id: &AgentId) {
-    wait_journaled_text(home, id, "fixture poll marker").await;
-}
-
 /// Waits, bounded to ten seconds, until an engine-streamed text containing
 /// `needle` is durable in the agent's journal, which proves the supervisor
 /// processed that frame.
@@ -846,106 +841,11 @@ async fn cancellation_stops_a_hanging_engine_and_records_terminal_state() {
     assert_eq!(cleanup["confirmed"], json!(true));
 }
 
-/// Mirrors `tests/test_supervisor.py::SupervisorTests::test_command_flood_yields_to_engine_poll_after_one_bounded_page`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn command_flood_yields_after_one_bounded_page() {
-    let (_tmp, home) = home();
-    let id = admit(&home, "fixture:command-flood");
-    let mut store = agent_run_store::fixture::open(&home).unwrap();
-    for index in 0..40 {
-        store
-            .enqueue(&id, "steer", &json!({"text": format!("steer {index}")}))
-            .unwrap();
-    }
-    drop(store);
-    let mut child = spawn_supervisor(&home, &id).await;
-    wait_engine_ready(&home, &id, Duration::from_secs(10)).await;
-    wait_engine_poll_marker(&home, &id).await;
-    let store = agent_run_store::fixture::open(&home).unwrap();
-    let marker_at: f64 = store
-        .conn
-        .query_row(
-            "SELECT MIN(at) FROM messages WHERE agent_id=? AND content LIKE '%fixture poll marker%'",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let accepted: i64 = store
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM commands WHERE agent_id=? AND completed_at<=? AND json_extract(result_json,'$.accepted')=1",
-            rusqlite::params![id.as_str(), marker_at],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(agent_run_core::commands::COMMAND_PAGE_LIMIT, 16);
-    assert!(
-        (1..=16).contains(&accepted),
-        "one command page stops at either the count ceiling or its time ceiling: {accepted}"
-    );
-    drop(store);
-    fixture_service(home.clone())
-        .await
-        .cancel(&id)
-        .await
-        .unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
-        .await
-        .expect("supervisor timed out")
-        .expect("wait on supervisor");
-    assert!(status.success());
-}
-
-/// Mirrors `tests/test_supervisor.py::SupervisorTests::test_command_time_budget_yields_before_the_count_limit`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn command_page_deadline_bounds_blocked_engine_writes() {
-    let (_tmp, home) = home();
-    let id = admit(&home, "fixture:command-flood");
-    let mut store = agent_run_store::fixture::open(&home).unwrap();
-    let text = "x".repeat(512 * 1024);
-    for _ in 0..16 {
-        store.enqueue(&id, "steer", &json!({"text": text})).unwrap();
-    }
-    drop(store);
-    let mut child = spawn_supervisor(&home, &id).await;
-    wait_engine_ready(&home, &id, Duration::from_secs(10)).await;
-    let all_completed = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let completed: i64 = agent_run_store::fixture::open(&home)
-                .unwrap()
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM commands WHERE agent_id=? AND state='completed'",
-                    [id.as_str()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            if completed == 16 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .is_ok();
-    assert!(!all_completed, "one command page ignored its deadline");
-    fixture_service(home.clone())
-        .await
-        .cancel(&id)
-        .await
-        .unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
-        .await
-        .expect("supervisor timed out")
-        .expect("wait on supervisor");
-    assert!(status.success());
-}
-
 /// Mirrors `tests/test_supervisor.py::SupervisorTests::test_steer_commands_are_durably_answered_by_capability`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steer_commands_are_answered_by_the_runtime_capability() {
+async fn steer_without_the_bridge_route_is_refused_by_the_supervisor() {
     let (_tmp, home) = home();
-    let id = admit(&home, "fixture:command-flood");
+    let id = admit(&home, "fixture:hang");
     let mut store = agent_run_store::fixture::open(&home).unwrap();
     store
         .enqueue(&id, "steer", &json!({"text":"focus"}))
@@ -970,7 +870,10 @@ async fn steer_commands_are_answered_by_the_runtime_capability() {
         assert!(Instant::now() < deadline, "steer was not answered");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(result.contains("\"accepted\":true"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+        json!({"accepted":false,"reason":"bridge_required"})
+    );
     fixture_service(home.clone())
         .await
         .cancel(&id)
