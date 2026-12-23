@@ -2,8 +2,9 @@
 //!
 //! Agent Bridge hands over the brief through the worker's `SessionStart` hook.
 //! Run never fetches or sends one. The state only records which triggers were
-//! left to Bridge, and [`check_pull_support`] refuses a hook that would ignore
-//! the request.
+//! left to Bridge, and
+//! [`check_pull_support`](crate::memory_brief::check_pull_support) refuses a
+//! hook that would ignore the request.
 
 use agent_run_config::provider_config::MemoryBrief;
 use agent_run_domain::{HarnessId, Result as DomainResult, error::invalid};
