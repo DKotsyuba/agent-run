@@ -6,11 +6,17 @@ starts from the project's recorded facts, decisions and gotchas.
 
 `[memory_brief] delivery` selects who delivers it:
 
+- `bridge`: Agent Bridge delivers it; see [Bridge delivery](#bridge-delivery).
 - `run` (default, **legacy**): Run appends the brief to the worker's input, as
   described under [Source](#source) and
-  [Triggers and delivery](#triggers-and-delivery). This direct path will be
-  removed after the cutover to Bridge.
-- `bridge`: Agent Bridge delivers it; see [Bridge delivery](#bridge-delivery).
+  [Triggers and delivery](#triggers-and-delivery). **No new run uses it**: a new
+  execution needs `delivery.bridge.worker_input = "bridge"`, and configuration
+  with that setting and a Run-delivered brief is refused. A lineage launched with
+  `run` cannot be continued; the refusal asks for a new run that references the
+  previous agent id. Only an execution already on a direct route still gets it.
+
+So every new run needs `delivery = "bridge"` or `enabled = false`; see
+[Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 ## Source
 
@@ -102,6 +108,9 @@ Run path.
 2. **Deliver.** Activate a **new** generation as deliver in Bridge first, then
    set `delivery = "bridge"` with that generation.
 
+Shadow mode needs runs under `delivery = "run"`, which no longer start, so a
+new deployment activates a deliver generation directly.
+
 Never move a generation from shadow to deliver: lineages started in shadow
 keep its number and Run's own delivery, so they would get two briefs. Run
 cannot see which list a generation is on; a generation Bridge does not know, or
@@ -109,8 +118,8 @@ knows only as shadow, delivers nothing.
 
 The delivery choice, the generation and the rendered hook are frozen with the
 lineage's provider configuration and native home. Resumes and automatic
-continuations keep them after the current configuration changes, in either
-direction. A lineage from before the switch keeps the Run path until it ends.
+continuations keep them after the current configuration changes. A lineage from
+before the switch is not resumed: start a new run.
 Releases up to 0.40.0 know neither `delivery` nor `pull_generation`. Admission
 therefore keeps both out of the stored launch identity, in one
 `memory_brief_setting` event, so those releases still read such executions. They
@@ -145,10 +154,6 @@ launch. OpenCode workers receive no brief on either path.
 Managed homes render this hook with a 10 second timeout, so that a hanging
 hook ends inside the 30 second managed preflight, MCP servers included. Other
 hooks, and this hook in ordinary and research homes, keep 600 seconds.
-
-`delivery.bridge.worker_input = "bridge"` requires this delivery or
-`enabled = false`; see
-[Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 ### A hook that does not run
 

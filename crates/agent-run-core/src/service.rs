@@ -559,12 +559,20 @@ impl Service {
             .map_err(|_| Error::Runtime("worker access preflight did not complete".into()))?
     }
 
-    /// Reuse the prepared provider route and role for all new starts.
+    /// Reuse the prepared provider route and role for all new starts, and refuse
+    /// one whose instructions Bridge could not deliver.
     async fn check_prepared_scope(
         &self,
         config: &ProviderConfig,
         job: &Prepared,
     ) -> Result<Vec<String>> {
+        let role = role_plan::ResolvedRolePlan::from_payload(&job.authority.role_payload)?;
+        crate::worker_input::require_bridge(
+            config,
+            config,
+            job.authority.harness,
+            role.research_tools_only() || adapters::managed_role::selects(config, &role),
+        )?;
         let route = job
             .identity
             .get("system_route")
@@ -1740,15 +1748,16 @@ impl Service {
     /// Admits one native continuation after proving terminal lineage and snapshot identity.
     ///
     /// The parent must be terminal with a native session and a sealed Rust launch
-    /// identity. Snapshot continuations retain the parent's immutable revision;
-    /// legacy revisions remain pending until their supervisor rematerializes them.
-    /// On a schema-2 home a schema-1 run refuses with
-    /// `legacy_continuation_unavailable` and writes nothing; a provider run
-    /// continues through [`Self::admit_provider_resume`]. `display_name` inherits
-    /// when absent and otherwise replaces the label after normalization; it
-    /// participates in request-id replay. The supplied task becomes the next
-    /// native turn without a lifetime limit; binding overrides stay validated.
-    /// Admission is durable before supervisor handoff; replay launches nothing.
+    /// identity. A provider run continues through [`Self::admit_provider_resume`].
+    /// A schema-1 run is never continued: on a schema-2 home it refuses with
+    /// `legacy_continuation_unavailable`, and on a schema-1 home with
+    /// `bridge_required`, because Agent Bridge has no route to it; both write
+    /// nothing, and a replay of an already admitted continuation still returns it.
+    /// `display_name` inherits when absent and otherwise replaces the label after
+    /// normalization; it participates in request-id replay. The supplied task
+    /// becomes the next native turn without a lifetime limit; binding overrides
+    /// stay validated. Admission is durable before supervisor handoff; replay
+    /// launches nothing.
     pub async fn resume(
         &self,
         id: &AgentId,
@@ -1887,8 +1896,7 @@ impl Service {
                 "legacy_continuation_unavailable: a schema-1 run cannot be continued under schema 2; its history remains readable".into(),
             ));
         }
-        let mut identity = LaunchIdentity::read(&parent)?;
-        identity.replay_request_sha256 = Some(intent_hash);
+        let identity = LaunchIdentity::read(&parent)?;
         let runtime_home = identity
             .runtime_home
             .as_deref()
@@ -1919,50 +1927,15 @@ impl Service {
         if display_name.is_some() {
             request.display_name = display_name;
         }
-        let mut service = self.clone();
         if orchestrator.is_some() {
             request.orchestrator = orchestrator;
-        } else {
-            service.peer_uid = None;
         }
         request.validate()?;
-        let config_revision: String = Store::open(&self.home)?.conn.query_row(
-            "SELECT config_revision FROM agents WHERE id=?",
-            [id.as_str()],
-            |row| row.get(0),
-        )?;
-        let child_revision = if config_revision.starts_with("snapshot:v1:") {
-            config_revision.as_str()
-        } else {
-            "pending:materialization"
-        };
-        match service
-            .admit(
-                request,
-                &current,
-                identity,
-                Some(&parent),
-                child_revision,
-                restart_id,
-            )
-            .await
-        {
-            Ok(value) => Ok(value),
-            Err(Error::Conflict) => {
-                let winner: Option<String> = Store::open(&self.home)?.conn.query_row(
-                    "SELECT id FROM agents WHERE parent_agent_id=? ORDER BY sequence DESC LIMIT 1",
-                    [id.as_str()],
-                    |row| row.get(0),
-                ).optional()?;
-                match winner {
-                    Some(winner) => Err(invalid(format!(
-                        "agent {id} has already been resumed by {winner}"
-                    ))),
-                    None => Err(Error::Conflict),
-                }
-            }
-            Err(error) => Err(error),
-        }
+        // A schema-1 launch records no route and its supervisor writes to the
+        // harness itself, so it gets no new continuation.
+        Err(Error::Unsupported(
+            "bridge_required: a schema-1 run has no Agent Bridge route, so its continuation could not receive instructions; its history remains readable; migrate with `agent-run config migrate` and start a new run".into(),
+        ))
     }
     /// Admits an explicit resume of a terminal provider run as a new logical
     /// child, without launching it; [`Self::resume`] hands a created child
@@ -2125,6 +2098,21 @@ impl Service {
                 "agent {} has already been resumed by {child}",
                 parent.id
             )));
+        }
+        // The child is a new execution, so Bridge must be able to deliver all it
+        // receives. Refused before anything is written or started.
+        if crate::worker_input::frozen_brief(&frozen.provider_config, frozen.authority.harness) {
+            return Err(crate::worker_input::frozen_brief_refusal(&parent.id));
+        }
+        {
+            let role = role_plan::ResolvedRolePlan::from_payload(&frozen.authority.role_payload)?;
+            crate::worker_input::require_bridge(
+                &self.current_provider_config()?.0,
+                &frozen.provider_config,
+                frozen.authority.harness,
+                role.research_tools_only()
+                    || adapters::managed_role::selects(&frozen.provider_config, &role),
+            )?;
         }
         crate::worker_input::retire_before(self, &parent.id).await?;
         let session = parent

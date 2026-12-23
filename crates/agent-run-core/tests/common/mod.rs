@@ -30,11 +30,10 @@ pub fn role_payload() -> serde_json::Value {
     payload
 }
 
-/// A valid provider-v2 Codex identity whose replay proof names exactly
-/// `task`, with a frozen process-observation policy of `watch`. The home,
-/// snapshot digest and asset digest stay unsealed.
-pub fn provider_identity(app_home: &Path, task: &str, watch: bool) -> serde_json::Value {
-    let config_text = format!(
+/// The configuration [`provider_identity`] freezes, with what a new run needs
+/// from Bridge. A test that resumes such a row writes it as the current one.
+pub fn provider_config_text(app_home: &Path, watch: bool) -> String {
+    let text = format!(
         "schema_version = 2\n\
          [process_observation]\n\
          watch_enabled = {watch}\n\
@@ -58,6 +57,14 @@ pub fn provider_identity(app_home: &Path, task: &str, watch: bool) -> serde_json
         codex = app_home.join("codex").display(),
         claude = app_home.join("claude").display(),
     );
+    bridged_config::bridged(&text)
+}
+
+/// A valid provider-v2 Codex identity whose replay proof names exactly
+/// `task`, with a frozen process-observation policy of `watch`. The home,
+/// snapshot digest and asset digest stay unsealed.
+pub fn provider_identity(app_home: &Path, task: &str, watch: bool) -> serde_json::Value {
+    let config_text = provider_config_text(app_home, watch);
     let config =
         agent_run_config::provider_config::ProviderConfig::parse(&config_text, app_home).unwrap();
     let provider_request: agent_run_domain::provider_start::ProviderStartRequest =
@@ -304,4 +311,5 @@ pub fn curated_shape_small(pack_bytes: u64) -> CuratedShape {
 
 /// Synthetic harness hosts.
 pub mod active_host;
+pub mod bridged_config;
 pub mod writer;

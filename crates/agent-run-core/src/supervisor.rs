@@ -2332,6 +2332,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             id,
             home,
             &identity.provider_config,
+            identity.authority.harness,
             identity.system_route.is_some(),
         )?;
         let input_route = crate::worker_input::fix_route(

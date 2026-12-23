@@ -129,9 +129,9 @@ For a legacy integration, use `--legacy-completion` (equivalently
 Legacy mode keeps native-result/EOF completion and the original five-tool
 private catalog. Explicit mode adds `finish`; restricted research also retains
 its confined `save_report`, without gaining shell or arbitrary writes.
-On the `bridge` input route a legacy run takes `steer` and restart warnings from
-Agent Bridge like other runs, but no message of another producer; see
-[Launches without a carrier](architecture.md#launches-without-a-carrier).
+A legacy run takes `steer` and restart warnings from Agent Bridge like other
+runs, but no message of another producer; see
+[Launches without an ordinary carrier](architecture.md#launches-without-an-ordinary-carrier).
 
 Schema 29 adds attempt lifecycle/intent and native-wake deduplication tables.
 The migration preserves historical request JSON and answer/ownership evidence.

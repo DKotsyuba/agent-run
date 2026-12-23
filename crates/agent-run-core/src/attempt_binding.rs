@@ -1771,7 +1771,7 @@ mod tests {
         );
         let run_store = sid.to_string();
         let config = move |enabled: bool, tool: &str| {
-            format!(
+            crate::bridged_config::bridged(&format!(
                 "schema_version=2\n[core]\nmax_active_agents=4\n[managed_attempt_binding]\nenabled={enabled}\nrole_name='managed'\npool_server='pool'\npool_executable_sha256='{frontend_sha}'\nbridge_hook_sha256='{hook_sha}'\nhost_id='host'\npool_resident_executable='/usr/bin/printf'\npool_resident_sha256='{}'\n[managed_attempt_binding.transport]\nrun_route={{component_store_id='{run_store}',route_id='run',worker_uid={uid}}}\npool_route={{component_store_id='{}',route_id='pool',worker_uid={uid}}}\nbridge_route={{component_store_id='{}',route_id='bridge',worker_uid={uid}}}\nproducer='pool'\npool_socket='{}/pool.sock'\nbridge_socket='{}/bridge.sock'\nbridge_executable='/usr/bin/cat'\nbridge_executable_sha256='{}'\nbridge_reader_credential_file='{}/reader'\nbridge_reader_credential_sha256='{}'\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}/codex'\nhooks=[{{event='PreToolUse',command=['{}'],matcher='mcp__pool__.*'}}]\n[mcp.pool]\ntransport='stdio'\ncommand='{}'\nargs=['mcp','--config','{}/pool.toml']\nenv_from=[]\napproval_mode='approve'\nallowed_tools=['{tool}']\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",
                 "b".repeat(64),
                 pool_store,
@@ -1785,7 +1785,7 @@ mod tests {
                 hook.display(),
                 frontend.display(),
                 root.display()
-            ).replace("[mcp.pool]", &format!("[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}/claude'\n[mcp.pool]", root.display()))
+            ).replace("[mcp.pool]", &format!("[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}/claude'\n[mcp.pool]", root.display())))
         };
         drop(store);
         P3Home {

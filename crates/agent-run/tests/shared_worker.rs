@@ -137,8 +137,13 @@ async fn shared_worker_runs_a_real_supervisor_with_a_fake_engine() {
     fs::create_dir(state.join("profiles")).unwrap();
     fs::write(state.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview safely.\n").unwrap();
     let fixture = env!("CARGO_BIN_EXE_agent-run-fixture");
-    fs::write(state.join("config.toml"), format!(
-        "schema_version=2\n[harnesses.codex]\nbinary='{fixture}'\nhome='{0}/codex'\n[harnesses.claude-code]\nbinary='{fixture}'\nhome='{0}/claude'\n[providers.claude]\nharness='claude-code'\nconnection={{kind='custom',endpoint='https://fixture.invalid',protocol='messages',auth_header='x_api_key'}}\nauth_family='anthropic'\nlimits_source='none'\nordered_accounts=true\n[[providers.claude.models]]\nid='fixture'\n[[providers.claude.bindings]]\nlabel='fixture'\naccount='fixture-account'\n[[providers.claude.bindings]]\nlabel='reserve'\naccount='fixture-sub'\npriority_multiplier=0.5\nconnection={{kind='native'}}\n[environments.retention_fixture.variables]\nRETAIN='{0}/claude/runs/ag-20200101-000000-0000000002/keep'\n", private.display())).unwrap();
+    crate::bridged_config::write_bridged(
+        &state,
+        &format!(
+            "schema_version=2\n[harnesses.codex]\nbinary='{fixture}'\nhome='{0}/codex'\n[harnesses.claude-code]\nbinary='{fixture}'\nhome='{0}/claude'\n[providers.claude]\nharness='claude-code'\nconnection={{kind='custom',endpoint='https://fixture.invalid',protocol='messages',auth_header='x_api_key'}}\nauth_family='anthropic'\nlimits_source='none'\nordered_accounts=true\n[[providers.claude.models]]\nid='fixture'\n[[providers.claude.bindings]]\nlabel='fixture'\naccount='fixture-account'\n[[providers.claude.bindings]]\nlabel='reserve'\naccount='fixture-sub'\npriority_multiplier=0.5\nconnection={{kind='native'}}\n[environments.retention_fixture.variables]\nRETAIN='{0}/claude/runs/ag-20200101-000000-0000000002/keep'\n",
+            private.display()
+        ),
+    );
     let orphan = private.join("claude/runs/ag-20200101-000000-0000000001");
     let retained = private.join("claude/runs/ag-20200101-000000-0000000002");
     for dir in [&orphan, &retained] {

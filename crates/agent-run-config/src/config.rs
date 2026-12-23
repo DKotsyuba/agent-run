@@ -252,17 +252,18 @@ pub struct BridgeDelivery {
     /// Operator-selected first-party native-context ABI 2 component, sealed into each eligible home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_plugin: Option<OpenCodeBridgePlugin>,
-    /// Who writes instructions into live workers of new launches. The default is
-    /// not serialized, which keeps earlier snapshot digests.
+    /// Who writes instructions into live workers. A new run needs `bridge`; the
+    /// default is still read and not serialized, which keeps earlier snapshot
+    /// digests.
     #[serde(default, skip_serializing_if = "WorkerInput::is_direct")]
     pub worker_input: WorkerInput,
 }
 
-/// Way new launches receive instructions such as `steer`.
+/// The configured way launches receive instructions such as `steer`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerInput {
-    /// The supervisor writes to the harness itself.
+    /// The supervisor writes to the harness itself. No new run starts with it.
     #[default]
     Direct,
     /// Agent Bridge delivers through the supervisor's owner socket.

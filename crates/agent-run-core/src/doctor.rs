@@ -941,16 +941,27 @@ fn providers(v2: &ProviderConfig, findings: &mut Vec<Finding>) -> Config {
     v2.shared()
 }
 
-/// Checks what Bridge delivery of worker instructions needs. Does nothing, and
-/// contacts nothing, unless `delivery.bridge.worker_input` selects it.
+/// Checks what Bridge delivery of worker instructions needs, without which no
+/// run starts. Does nothing without a provider, and contacts Bridge only when
+/// `delivery.bridge.worker_input` selects it.
 pub(crate) fn worker_input(config: &ProviderConfig, findings: &mut Vec<Finding>) {
     const COMPONENT: &str = "worker_input";
+    if config.providers.is_empty() {
+        return;
+    }
     let Some(bridge) = config
         .delivery
         .bridge
         .as_ref()
         .filter(|bridge| bridge.worker_input == WorkerInput::Bridge)
     else {
+        add(
+            findings,
+            "worker_input_bridge_required",
+            "error",
+            COMPONENT,
+            "new runs are refused: only Agent Bridge delivers worker instructions; configure [delivery.bridge] with worker_input = \"bridge\"",
+        );
         return;
     };
     match crate::delivery::bridge::input_gaps(bridge) {
@@ -959,7 +970,7 @@ pub(crate) fn worker_input(config: &ProviderConfig, findings: &mut Vec<Finding>)
             "worker_input_bridge_release",
             "info",
             COMPONENT,
-            "Bridge does not report whether it can write into a running turn; confirm that its installed release supports active input",
+            "Bridge does not report whether it can write into a running turn or register supervised sessions; confirm that its installed release does both",
         ),
         Ok(gaps) => add(
             findings,
@@ -976,44 +987,24 @@ pub(crate) fn worker_input(config: &ProviderConfig, findings: &mut Vec<Finding>)
             "Bridge did not answer with the configured credentials; instructions wait until it does",
         ),
     }
-    for (id, harness) in referenced_harnesses(config) {
+    for (id, _) in referenced_harnesses(config) {
         let component = format!("harness:{}", id.as_str());
-        let variables = harness
-            .environment
-            .as_ref()
-            .and_then(|name| config.environments.get(name))
-            .map(|environment| &environment.variables);
-        if !agent_run_adapters::native_owner::SETTINGS
-            .iter()
-            .all(|key| variables.is_some_and(|variables| variables.contains_key(*key)))
-        {
+        if !crate::worker_input::owner_configured(config, *id) {
             add(
                 findings,
                 "worker_input_owner_unconfigured",
-                "warning",
+                "error",
                 &component,
-                "the environment lacks the native owner settings, so its workers stay on the direct route",
+                "new runs are refused: the environment lacks the native owner settings",
             );
         }
-        let registers = match id {
-            HarnessId::OpenCode => bridge.opencode_plugin.is_some(),
-            _ => harness
-                .hooks
-                .iter()
-                .flat_map(|hook| &hook.command)
-                .any(|part| {
-                    Path::new(part)
-                        .file_name()
-                        .is_some_and(|name| name == "bridge-hook")
-                }),
-        };
-        if !registers {
+        if !crate::worker_input::registers_session(config, *id) {
             add(
                 findings,
                 "worker_input_hook_missing",
-                "warning",
+                "error",
                 &component,
-                "no bridge-hook is configured; workers that Bridge does not know keep their instructions pending",
+                "new runs are refused, except research-only and managed ones: no bridge-hook tells Bridge the worker's session",
             );
         }
     }

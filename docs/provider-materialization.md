@@ -113,10 +113,9 @@ Run as the worker, or confuse Run and Bridge peer and ancestry tests.
 `BRIDGE_NATIVE_OWNER_FEATURES` comes only from Agent Run. It drops any inherited
 value and sets `active_v1` beside `BRIDGE_NATIVE_OWNER_SOCKET` only for a launch
 that accepts Bridge input during an active turn: one whose recorded route is
-`bridge`. Selecting `delivery.bridge.worker_input = "bridge"` needs
+`bridge`. A new run needs `delivery.bridge.worker_input = "bridge"` and
 `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in the harness
-environment; a launch without them records `direct_no_carrier` and keeps the
-supervisor's own writes. A launch without an explicit finish has these variables
+environment; admission refuses a launch without them. A launch without an explicit finish has these variables
 only on the `bridge` route. A research-only launch never has them, and a managed
 one only its v2 socket: there the supervisor registers the session itself. See
 [Instructions through Bridge](architecture.md#instructions-through-bridge).

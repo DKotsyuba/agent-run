@@ -62,6 +62,10 @@ mod worker_temp;
 pub mod predecessor {
     pub use sqlite_access::lease::{PREDECESSOR_SETTLE, SETTLE_POLL};
 }
+/// Bridge requirements of test configurations, shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/common/bridged_config.rs"]
+pub(crate) mod bridged_config;
 /// Authenticated, read-only snapshots from the independent quota service.
 pub mod quota_client;
 /// Authenticated workdir-confined report writes for restricted research.

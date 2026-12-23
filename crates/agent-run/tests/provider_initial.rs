@@ -49,7 +49,10 @@ mod sqlite_busy;
 #[path = "provider_initial/quota_synthetic.rs"]
 mod quota_synthetic;
 
-use crate::test_broker;
+use crate::{
+    bridged_config::{bridge_directory, write_bridged},
+    test_broker,
+};
 
 /// Starts the ordinary agent-run supervisor executable under an in-process
 /// writer broker, authenticated with a launch capability, with one synthetic
@@ -418,6 +421,17 @@ async fn service_restart_fake_workers(replace_broker: bool, busy_batch: bool, he
     let socket_root = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP")
         .unwrap_or_else(|| std::env::temp_dir().into_os_string());
     let (_temp, home) = home_in(socket_root, "[core]\nmax_active_agents = 16\n", &[]);
+    // The workers of this restart started under an earlier release, which
+    // recorded them as direct: their warnings still arrive, and their
+    // continuations take the Bridge route.
+    store_of(&home)
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fixture_direct_route AFTER INSERT ON agents WHEN NEW.parent_agent_id IS NULL \
+             BEGIN INSERT INTO events(agent_id,at,kind,data_json) \
+             VALUES(NEW.id,0,'worker_input_route','{\"route\":\"direct\"}'); END",
+        )
+        .unwrap();
     let mut broker = resident_broker(&home);
     broker_ready(&home, &mut broker).await;
     let mut ids = Vec::new();
@@ -1130,9 +1144,9 @@ fn home_in(
     fs::write(root.join("profiles/review.md"),
         "+++\nrevision = \"1\"\nwrite = false\nnetwork = false\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = []\n+++\nReview safely.\n").unwrap();
     let binary = env!("CARGO_BIN_EXE_agent-run-fixture");
-    fs::write(
-        root.join("config.toml"),
-        format!(
+    write_bridged(
+        &root,
+        &format!(
             r#"
 schema_version = 2
 [harnesses.codex]
@@ -1155,8 +1169,7 @@ account = "acct-work"
 {extra}"#,
             root = root.display()
         ),
-    )
-    .unwrap();
+    );
     let mut store = agent_run_store::fixture::open(&root).unwrap();
     for (index, id) in std::iter::once("acct-work")
         .chain(accounts.iter().copied())
@@ -1264,6 +1277,7 @@ async fn claude_result_selection_requires_correlated_task_completion() {
                 .unwrap();
         }
         drop(store);
+        recorded_direct(&home, &id);
         run_to_end(&home, &id).await;
         let store = agent_run_store::fixture::open(&home).unwrap();
         let row = store.get(&id).unwrap();
@@ -1349,7 +1363,21 @@ async fn provider_start_completes_one_owned_fake_engine_attempt() {
         .to_string();
     assert!(!stored_identity.contains("synthetic-token"));
     assert!(!stored_identity.contains("env:FAKE_TOKEN"));
-    fs::write(home.join("config.toml"), "schema_version=2\n").unwrap();
+    // The supervisor runs from the frozen configuration; the current one only
+    // has to keep the Bridge route.
+    edit_config(&home, |config| {
+        let delivery = config["delivery"].clone();
+        *config = toml::toml! {
+            schema_version = 2
+            [memory_brief]
+            enabled = false
+        }
+        .into();
+        config
+            .as_table_mut()
+            .unwrap()
+            .insert("delivery".into(), delivery);
+    });
     fs::write(home.join("fixture-pause-terminal-1"), "pause").unwrap();
     let mut child = supervisor(&home, &id).await;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1452,46 +1480,13 @@ async fn provider_start_completes_one_owned_fake_engine_attempt() {
     assert_eq!(replay["agent_id"], admitted["agent_id"]);
 }
 
-/// The supervisor fixes the input route at launch. A Bridge launch hands a steer
-/// over instead of writing it, and a launch without an owner socket, or with the
-/// default setting, writes it itself. A run without an explicit finish follows the
-/// same rule.
+/// The supervisor records the Bridge route at launch and hands a steer over
+/// instead of writing it, with or without an explicit finish.
 #[tokio::test]
 async fn provider_supervisor_fixes_the_worker_input_route() {
-    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-    for (setting, owner, explicit_finish, route) in [
-        ("direct", true, true, "direct"),
-        ("bridge", false, true, "direct_no_carrier"),
-        ("bridge", true, true, "bridge"),
-        ("direct", true, false, "direct"),
-        ("bridge", false, false, "direct_no_carrier"),
-        ("bridge", true, false, "bridge"),
-    ] {
+    for explicit_finish in [true, false] {
         let (_temp, home) = home();
-        let bridge = home.join("b");
-        agent_run::fs::private_dir(&bridge).unwrap();
-        let channel = bridge.join("c.sock");
-        let _listener = UnixListener::bind(&channel).unwrap();
-        fs::set_permissions(&channel, fs::Permissions::from_mode(0o600)).unwrap();
-        let owners = bridge.join("o");
-        agent_run::fs::private_dir(&owners).unwrap();
-        let mut config = fs::read_to_string(home.join("config.toml")).unwrap();
-        if owner {
-            config = config.replace(
-                "[harnesses.claude-code]\n",
-                "[harnesses.claude-code]\nenvironment = \"owner\"\n",
-            );
-            config.push_str(&format!(
-                "[environments.owner.variables]\nBRIDGE_NATIVE_OWNER_CHANNEL={channel:?}\nBRIDGE_NATIVE_OWNER_DIRECTORY={owners:?}\n"
-            ));
-        }
-        // No daemon answers these sockets: the hand-over does not need one.
-        let absent = bridge.join("absent.sock");
-        let observer = bridge.join("observer.token");
-        config.push_str(&format!(
-            "[memory_brief]\nenabled=false\n[delivery.bridge]\nregistration_socket={absent:?}\ncore_socket={absent:?}\ntoken_file={absent:?}\nobservation_token_file={observer:?}\nhost_id='local'\nclaude_store='parent'\nworker_input='{setting}'\n"
-        ));
-        fs::write(home.join("config.toml"), config).unwrap();
+        let owners = bridge_directory(&home).join("o");
         let _cleanup = ServiceProcesses(home.clone());
         let service = fixture_service(home.clone()).await;
         let mut request = request(&home);
@@ -1521,47 +1516,36 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("{route}: no result for {sql}"))
+            .unwrap_or_else(|_| panic!("{explicit_finish}: no result for {sql}"))
         };
         let recorded = read(
             "SELECT json_extract(data_json,'$.route') FROM events WHERE agent_id=? AND kind='worker_input_route'",
         )
         .await;
-        assert_eq!(recorded, route);
+        assert_eq!(recorded, "bridge");
         // Release 0.40.0 refuses unknown keys in a frozen identity, so the route
         // setting must not be one of them.
         let frozen = store.get(&id).unwrap().identity.unwrap();
         assert_eq!(
             frozen.pointer("/provider_config/delivery/bridge/worker_input"),
-            None,
-            "{setting}"
+            None
         );
         read("SELECT status FROM agents WHERE id=? AND status='running'").await;
-        // The default route binds an owner socket only for explicit-finish runs.
         assert_eq!(
             fs::read_dir(&owners).unwrap().count(),
-            usize::from(owner && (explicit_finish || route == "bridge")),
-            "{setting} {explicit_finish}"
+            1,
+            "{explicit_finish}"
         );
         store_of(&home)
             .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
             .unwrap();
-        if route == "bridge" {
-            let text = read(
-                "SELECT json_extract(payload_json,'$.bridge.text') FROM commands WHERE agent_id=? AND kind='steer'",
-            )
-            .await;
-            assert_eq!(text, "go on");
-            let state = read("SELECT state FROM commands WHERE agent_id=? AND kind='steer'").await;
-            assert_eq!(state, "claimed", "nothing was written for Bridge");
-        } else {
-            read("SELECT result_json FROM commands WHERE agent_id=? AND kind='steer' AND state='completed'").await;
-            let handed = read(
-                "SELECT COALESCE(json_type(payload_json,'$.bridge'),'none') FROM commands WHERE agent_id=? AND kind='steer'",
-            )
-            .await;
-            assert_eq!(handed, "none", "{route}");
-        }
+        let text = read(
+            "SELECT json_extract(payload_json,'$.bridge.text') FROM commands WHERE agent_id=? AND kind='steer'",
+        )
+        .await;
+        assert_eq!(text, "go on");
+        let state = read("SELECT state FROM commands WHERE agent_id=? AND kind='steer'").await;
+        assert_eq!(state, "claimed", "nothing was written for Bridge");
         store_of(&home)
             .enqueue(&id, "cancel", &serde_json::json!({}))
             .unwrap();
@@ -1569,6 +1553,56 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+/// A launch whose instructions Bridge could not deliver admits nothing and names
+/// what is missing: the `direct` setting, the owner settings of the harness, or
+/// the hook that tells Bridge the session.
+#[tokio::test]
+async fn provider_admission_refuses_a_launch_bridge_cannot_serve() {
+    type Edit = fn(&mut toml::Value);
+    let direct: Edit = |config| {
+        config["delivery"]["bridge"]["worker_input"] = "direct".into();
+    };
+    let unowned: Edit = |config| {
+        config["environments"]["bridge-owner"]["variables"]
+            .as_table_mut()
+            .unwrap()
+            .remove("BRIDGE_NATIVE_OWNER_CHANNEL");
+    };
+    let unhooked: Edit = |config| {
+        config["harnesses"]["claude-code"]
+            .as_table_mut()
+            .unwrap()
+            .remove("hooks");
+    };
+    for (edit, missing) in [
+        (direct, "worker_input = \"bridge\""),
+        (unowned, "BRIDGE_NATIVE_OWNER_CHANNEL"),
+        (unhooked, "bridge-hook"),
+    ] {
+        let (_temp, home) = home();
+        edit_config(&home, edit);
+        let service = fixture_service(home.clone()).await;
+        for explicit_finish in [true, false] {
+            let mut request = request(&home);
+            request.explicit_finish = explicit_finish;
+            let error = service
+                .admit_provider_trusted(request, candidates(committed(&home)))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("bridge_required: ") && error.contains(missing),
+                "{missing}: {error}"
+            );
+        }
+        let admitted: i64 = store_of(&home)
+            .conn
+            .query_row("SELECT COUNT(*) FROM agents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(admitted, 0, "{missing}");
     }
 }
 
@@ -1626,7 +1660,8 @@ fn scripted_bridge(
 
 /// The supervisor of a research-only worker registers the session with a Bridge
 /// that offers it and gives the harness nothing; a steer then waits for Bridge. An
-/// older Bridge refuses the offer, and the supervisor writes the steer itself.
+/// older Bridge refuses the offer, and the supervisor ends the run before it
+/// spawns the harness.
 ///
 /// `AGENT_RUN_JOINT_SOCKETS` may name a private directory for the sockets when the
 /// temporary directory is too long for them.
@@ -1634,7 +1669,7 @@ fn scripted_bridge(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_supervisor_registers_a_research_only_session() {
     use std::os::unix::fs::MetadataExt;
-    for (offers, route) in [(true, "bridge"), (false, "direct_no_carrier")] {
+    for offers in [true, false] {
         let (_temp, home) = home();
         let short = tempfile::Builder::new().prefix("b").tempdir().unwrap();
         let sockets = std::env::var_os("AGENT_RUN_JOINT_SOCKETS")
@@ -1648,22 +1683,11 @@ async fn the_supervisor_registers_a_research_only_session() {
             "+++\nrevision = \"1\"\nwrite = false\nnetwork = true\nallow_external_read_roots = false\nskills = []\nmcp = []\nrequired_constraints = [\"research_tools_only\"]\n+++\nResearch.\n",
         )
         .unwrap();
-        let absent = home.join("absent.sock");
-        let config = fs::read_to_string(home.join("config.toml"))
-            .unwrap()
-            .replace(
-                "[harnesses.claude-code]\n",
-                "[harnesses.claude-code]\nenvironment = \"owner\"\n",
-            );
-        fs::write(
-            home.join("config.toml"),
-            format!(
-                "{config}[environments.owner.variables]\nBRIDGE_NATIVE_OWNER_CHANNEL={channel:?}\nBRIDGE_NATIVE_OWNER_DIRECTORY={sockets:?}\n\
-                 [memory_brief]\nenabled=false\n[delivery.bridge]\nregistration_socket={absent:?}\ncore_socket={absent:?}\ntoken_file={absent:?}\nobservation_token_file={observer:?}\nhost_id='local'\nclaude_store='parent'\nworker_input='bridge'\n",
-                observer = home.join("observer.token"),
-            ),
-        )
-        .unwrap();
+        edit_config(&home, |config| {
+            let variables = &mut config["environments"]["bridge-owner"]["variables"];
+            variables["BRIDGE_NATIVE_OWNER_CHANNEL"] = channel.to_str().unwrap().into();
+            variables["BRIDGE_NATIVE_OWNER_DIRECTORY"] = sockets.to_str().unwrap().into();
+        });
         let _cleanup = ServiceProcesses(home.clone());
         let service = fixture_service(home.clone()).await;
         let mut request = request(&home);
@@ -1684,6 +1708,23 @@ async fn the_supervisor_registers_a_research_only_session() {
             serde_json::json!({"op":"session_offer","v":1,"harness":"ClaudeCode","producer_uid":uid,"producers":["agent-run"]})
         );
         assert_eq!(next(), None);
+        if !offers {
+            tokio::time::timeout(Duration::from_secs(20), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            let row = store_of(&home).get(&id).unwrap();
+            assert_eq!(row.status, Status::Failed);
+            let failure = row.failure_text.unwrap_or_default();
+            assert!(
+                failure.contains("bridge_required: Agent Bridge did not offer"),
+                "{failure}"
+            );
+            assert_eq!(row.process_group_id, None, "no harness was spawned");
+            // Only the scripted channel is left.
+            assert_eq!(fs::read_dir(&sockets).unwrap().count(), 1);
+            continue;
+        }
         let store = store_of(&home);
         // Waits for one value of the running execution.
         let read = async |sql: &str| {
@@ -1702,11 +1743,11 @@ async fn the_supervisor_registers_a_research_only_session() {
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("{route}: no result for {sql}"))
+            .unwrap_or_else(|_| panic!("no result for {sql}"))
         };
         assert_eq!(
             read("SELECT json_extract(data_json,'$.route') FROM events WHERE agent_id=? AND kind='worker_input_route'").await,
-            route
+            "bridge"
         );
         let pid = read(
             "SELECT CAST(process_group_id AS TEXT) FROM agents WHERE id=? AND status='running'",
@@ -1722,31 +1763,27 @@ async fn the_supervisor_registers_a_research_only_session() {
         store_of(&home)
             .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
             .unwrap();
-        if offers {
-            // The refused registration is journaled, then the one that Bridge takes.
-            let refused = next().unwrap();
-            assert_eq!(refused["op"], "session_register");
-            assert_eq!(next(), None);
-            let line = next().unwrap();
-            assert_eq!(line["op"], "session_register");
-            let events = read("SELECT CASE COUNT(*) WHEN 2 THEN GROUP_CONCAT(data_json) END FROM (SELECT data_json FROM events WHERE agent_id=? AND attempt_id IS NOT NULL AND kind='worker_input_session_v1' ORDER BY seq)").await;
-            let events: serde_json::Value = serde_json::from_str(&format!("[{events}]")).unwrap();
-            assert_eq!(
-                events,
-                serde_json::json!([
-                    {"state":"refused","class":"not_evidence","detail":"malformed channel request"},
-                    {"state":"registered"},
-                ])
-            );
-            assert_eq!(line["native_pid"].to_string(), pid);
-            assert_eq!(line["producers"], serde_json::json!(["agent-run"]));
-            assert_eq!(line["turn"], "running");
-            assert!(Path::new(line["owner_socket"].as_str().unwrap()).exists());
-            let text = read("SELECT json_extract(payload_json,'$.bridge.text') FROM commands WHERE agent_id=? AND kind='steer'").await;
-            assert_eq!(text, "go on");
-        } else {
-            read("SELECT result_json FROM commands WHERE agent_id=? AND kind='steer' AND state='completed'").await;
-        }
+        // The refused registration is journaled, then the one that Bridge takes.
+        let refused = next().unwrap();
+        assert_eq!(refused["op"], "session_register");
+        assert_eq!(next(), None);
+        let line = next().unwrap();
+        assert_eq!(line["op"], "session_register");
+        let events = read("SELECT CASE COUNT(*) WHEN 2 THEN GROUP_CONCAT(data_json) END FROM (SELECT data_json FROM events WHERE agent_id=? AND attempt_id IS NOT NULL AND kind='worker_input_session_v1' ORDER BY seq)").await;
+        let events: serde_json::Value = serde_json::from_str(&format!("[{events}]")).unwrap();
+        assert_eq!(
+            events,
+            serde_json::json!([
+                {"state":"refused","class":"not_evidence","detail":"malformed channel request"},
+                {"state":"registered"},
+            ])
+        );
+        assert_eq!(line["native_pid"].to_string(), pid);
+        assert_eq!(line["producers"], serde_json::json!(["agent-run"]));
+        assert_eq!(line["turn"], "running");
+        assert!(Path::new(line["owner_socket"].as_str().unwrap()).exists());
+        let text = read("SELECT json_extract(payload_json,'$.bridge.text') FROM commands WHERE agent_id=? AND kind='steer'").await;
+        assert_eq!(text, "go on");
         store_of(&home)
             .enqueue(&id, "cancel", &serde_json::json!({}))
             .unwrap();
@@ -1754,12 +1791,22 @@ async fn the_supervisor_registers_a_research_only_session() {
             .await
             .unwrap()
             .unwrap();
-        if offers {
-            assert_eq!(next(), None, "the registration ends with the worker");
-        }
+        assert_eq!(next(), None, "the registration ends with the worker");
         // Only the scripted channel is left.
         assert_eq!(fs::read_dir(&sockets).unwrap().count(), 1);
     }
+}
+
+/// Records `id` as an execution that an earlier release left on the direct
+/// route: its supervisor keeps writing to the harness itself.
+fn recorded_direct(home: &Path, id: &AgentId) {
+    store_of(home)
+        .event(
+            id,
+            "worker_input_route",
+            &serde_json::json!({"route":"direct"}),
+        )
+        .unwrap();
 }
 
 /// Opens a separate fixture connection to `home`.
@@ -4658,20 +4705,12 @@ async fn codex_late_temporary_root_refusal_releases_the_attempt() {
     let (_temp, home) = codex_home_with_in(&["ok"], base);
     let child_tmp = home.join("child-tmp");
     fs::create_dir(&child_tmp).unwrap();
-    let mut config = agent_run_config::provider_config::ProviderConfig::load(&home)
-        .unwrap()
-        .0;
-    config
-        .harnesses
-        .get_mut(&agent_run_domain::HarnessId::Codex)
-        .unwrap()
-        .environment = Some("child-temp".into());
-    let mut environment = agent_run_config::config::Environment::default();
-    environment
-        .variables
-        .insert("TMPDIR".into(), child_tmp.display().to_string());
-    config.environments.insert("child-temp".into(), environment);
-    fs::write(home.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+    edit_config(&home, |config| {
+        config["environments"]["bridge-owner"]["variables"]
+            .as_table_mut()
+            .unwrap()
+            .insert("TMPDIR".into(), child_tmp.to_str().unwrap().into());
+    });
 
     let service = fixture_service(home.clone()).await;
     let account: AccountId = "acct-cx-a".parse().unwrap();
@@ -7600,8 +7639,8 @@ async fn private_launch_creates_the_store_before_the_first_publication() {
     );
 }
 
-/// Real v2 supervisor launches strip owner settings for one-shot Codex/Claude,
-/// while explicit supported launches retain opt-in and refuse an unavailable channel before spawn.
+/// A real v2 launch, with or without an explicit finish, refuses an unavailable
+/// owner channel before spawn: Bridge would have no way to the worker.
 #[tokio::test]
 async fn provider_owner_eligibility_is_applied_before_native_spawn() {
     for codex in [true, false] {
@@ -7653,26 +7692,11 @@ async fn provider_owner_eligibility_is_applied_before_native_spawn() {
             let store = agent_run_store::fixture::open(&home).unwrap();
             let row = store.get(&id).unwrap();
             let spawned:i64=store.conn.query_row("SELECT count(*) FROM attempts WHERE agent_id=? AND process_identity IS NOT NULL",[id.as_str()],|r|r.get(0)).unwrap();
-            if explicit {
-                assert_eq!(
-                    row.status,
-                    Status::Failed,
-                    "explicit opt-in must not be silently stripped"
-                );
-                assert_eq!(
-                    spawned, 0,
-                    "invalid owner channel must refuse before native effect"
-                );
-            } else {
-                assert_eq!(row.status, Status::Succeeded, "{:?}", row.failure_text);
-                assert_eq!(
-                    spawned, 1,
-                    "ordinary one-shot launch must keep native parity"
-                );
-            }
-            drop(store);
-            drop(service);
-            test_broker::stop_broker(&home).await;
+            assert_eq!(row.status, Status::Failed, "{:?}", row.failure_text);
+            assert_eq!(
+                spawned, 0,
+                "invalid owner channel must refuse before native effect"
+            );
         }
     }
 }
@@ -7785,9 +7809,8 @@ async fn managed_claude_supervisor_qualifies_with_catalog_complement() {
         .tempdir_in(base)
         .unwrap();
     fs::set_permissions(ipc.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let channel = ipc.path().join("bridge.sock");
-    let _bridge = std::os::unix::net::UnixListener::bind(&channel).unwrap();
-    fs::set_permissions(&channel, fs::Permissions::from_mode(0o600)).unwrap();
+    // Bridge registers the managed session, or the launch would be refused.
+    let (channel, _received) = scripted_bridge(ipc.path(), true);
     let owner = ipc.path().join("o");
     fs::create_dir(&owner).unwrap();
     fs::set_permissions(&owner, fs::Permissions::from_mode(0o700)).unwrap();
@@ -8060,9 +8083,8 @@ async fn managed_resume_after_bridge_upgrade_verifies_current_component_builds()
         .unwrap();
     fs::set_permissions(ipc.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let dir = ipc.path().canonicalize().unwrap();
-    let channel = dir.join("bridge.sock");
-    let _bridge = std::os::unix::net::UnixListener::bind(&channel).unwrap();
-    fs::set_permissions(&channel, fs::Permissions::from_mode(0o600)).unwrap();
+    // Bridge registers the managed session, or the launch would be refused.
+    let (channel, _received) = scripted_bridge(&dir, true);
     let owner = dir.join("o");
     fs::create_dir(&owner).unwrap();
     fs::set_permissions(&owner, fs::Permissions::from_mode(0o700)).unwrap();
@@ -8522,6 +8544,70 @@ async fn historical_provider_identity_verifies_retired_policy_before_projection(
     ));
 }
 
+/// A continuation is a new execution: whatever route an earlier release recorded
+/// for its parent, or if it recorded none, it takes the Bridge route, and is
+/// refused when Bridge cannot serve it.
+#[tokio::test]
+async fn resume_of_a_direct_lineage_takes_the_bridge_route_or_is_refused() {
+    for recorded in [Some("direct"), Some("direct_no_carrier"), None] {
+        let (_temp, home) = home();
+        let service = fixture_service(home.clone()).await;
+        let parent = completed_parent(&home, &service, "direct-parent").await;
+        let store = store_of(&home);
+        let route = |id: &AgentId| {
+            store
+                .conn
+                .query_row(
+                    "SELECT json_extract(data_json,'$.route') FROM events WHERE agent_id=? AND kind='worker_input_route'",
+                    [id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let changed = match recorded {
+            Some(name) => store.conn.execute(
+                "UPDATE events SET data_json=json_object('route',?2) WHERE agent_id=?1 AND kind='worker_input_route'",
+                [parent.as_str(), name],
+            ),
+            None => store.conn.execute(
+                "DELETE FROM events WHERE agent_id=? AND kind='worker_input_route'",
+                [parent.as_str()],
+            ),
+        };
+        assert_eq!(changed.unwrap(), 1);
+        let row = store_of(&home).get(&parent).unwrap();
+        let resume = |key: &str| {
+            service.admit_provider_resume(
+                &row,
+                "fixture:answer".into(),
+                Some(key.into()),
+                None,
+                None,
+            )
+        };
+
+        let original = fs::read_to_string(home.join("config.toml")).unwrap();
+        edit_config(&home, |config| {
+            config["delivery"]["bridge"]["worker_input"] = "direct".into();
+        });
+        let error = resume("no-carrier").await.unwrap_err().to_string();
+        assert!(
+            error.contains("bridge_required: ") && error.contains("worker_input"),
+            "{recorded:?}: {error}"
+        );
+        assert_eq!(rows(&home), (1, 1), "{recorded:?}");
+        fs::write(home.join("config.toml"), original).unwrap();
+
+        let admitted = resume("carried").await.unwrap();
+        let child: AgentId = serde_json::from_value(admitted["agent_id"].clone()).unwrap();
+        run_to_end(&home, &child).await;
+        assert_eq!(route(&child).as_deref(), Some("bridge"), "{recorded:?}");
+        // The stored parent value stays readable.
+        assert_eq!(route(&parent).as_deref(), recorded);
+    }
+}
+
 /// Repeated native continuations preserve one stable lineage with no lifetime
 /// policy, inherited allowance or independent resume-count gate.
 #[tokio::test]
@@ -8578,11 +8664,10 @@ async fn fixture_service(home: std::path::PathBuf) -> Service {
     Service::new(home).with_writer(broker.writer())
 }
 
-/// The delivery choice and the rendered Pull generation are frozen per
-/// lineage: a lineage admitted under Run delivery keeps getting the brief from
-/// Run, one admitted under Bridge delivery never does, whatever the current
-/// configuration says. A Bridge hook without Pull support refuses only the
-/// Bridge lineage, before its engine starts.
+/// The rendered Pull generation is frozen per lineage, and Run never writes the
+/// brief of a new one. A lineage frozen with a Run-delivered brief gets no
+/// continuation: the refusal writes nothing, names the run to refer to and
+/// leaves its answer and transcript readable.
 async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, account: &str) {
     use std::os::unix::fs::PermissionsExt;
     let script = |name: &str, body: &str| {
@@ -8591,22 +8676,13 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
     };
-    let memory = script(
-        "fake-agent-memory",
-        "echo run >> \"${0%/*}/brief-runs\"; echo 'brief digest 0011223344556677'",
-    );
+    let memory = script("fake-agent-memory", "echo run >> \"${0%/*}/brief-runs\"");
     let hook = script("bridge-hook", "echo \"ignored a malformed $3 value\" >&2");
-    let runs = || {
-        fs::read_to_string(home.join("brief-runs"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    let choose = |delivery: &str, generation: i64| {
+    let choose = |generation: i64| {
         edit_config(home, |config| {
             config.as_table_mut().unwrap().insert(
                 "memory_brief".into(),
-                toml::toml! { binary = (memory.clone()) delivery = delivery pull_generation = generation }
+                toml::toml! { binary = (memory.clone()) delivery = "bridge" pull_generation = generation }
                     .into(),
             );
             for name in ["codex", "claude-code"] {
@@ -8644,8 +8720,8 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
             .unwrap();
         serde_json::from_value(admitted["agent_id"].clone()).unwrap()
     };
-    let resume = async |parent: &AgentId, request_id: &str| -> AgentId {
-        let admitted = service
+    let admit_resume = async |parent: &AgentId, request_id: &str| {
+        service
             .admit_provider_resume(
                 &row(parent),
                 "fixture:answer".into(),
@@ -8654,7 +8730,9 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
                 None,
             )
             .await
-            .unwrap();
+    };
+    let resume = async |parent: &AgentId, request_id: &str| -> AgentId {
+        let admitted = admit_resume(parent, request_id).await.unwrap();
         serde_json::from_value(admitted["agent_id"].clone()).unwrap()
     };
     let rendered = |id: &AgentId| {
@@ -8666,44 +8744,27 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
         };
         fs::read_to_string(Path::new(runtime.as_str().unwrap()).join(file)).unwrap()
     };
-    let delivered = |trigger: &str| {
-        serde_json::json!({"version":1,"delivery":"run","trigger":trigger,
-            "outcome":"delivered","digest":"0011223344556677","bytes":29,"pull_generation":7})
-    };
     let delegated = |trigger: &str| {
         serde_json::json!({"version":1,"delivery":"bridge","trigger":trigger,
             "outcome":"delegated","bytes":0,"pull_generation":8})
     };
 
-    choose("run", 7);
-    let old = start("old").await;
-    run_to_end(home, &old).await;
-    assert_eq!(event(&old), delivered("start"));
-    assert!(rendered(&old).contains(&format!("{harness} --pull-gen 7")));
-    assert_eq!(runs(), 1);
-
-    choose("bridge", 8);
-    let old_child = resume(&old, "old-child").await;
-    run_to_end(home, &old_child).await;
-    assert_eq!(event(&old_child), delivered("resume"));
-    assert!(rendered(&old_child).contains("--pull-gen 7"));
-    assert_eq!(runs(), 2);
+    choose(8);
     let new = start("new").await;
     run_to_end(home, &new).await;
     assert_eq!(event(&new), delegated("start"));
     assert!(rendered(&new).contains(&format!("{harness} --pull-gen 8")));
 
-    choose("run", 7);
-    let new_child = resume(&new, "new-child").await;
-    run_to_end(home, &new_child).await;
-    assert_eq!(event(&new_child), delegated("resume"));
-    assert!(rendered(&new_child).contains("--pull-gen 8"));
-    assert_eq!(runs(), 2, "Run never fetches for a Bridge lineage");
+    choose(9);
+    let child = resume(&new, "new-child").await;
+    run_to_end(home, &child).await;
+    assert_eq!(event(&child), delegated("resume"));
+    assert!(rendered(&child).contains("--pull-gen 8"));
 
     script("bridge-hook", "echo 'not a JSON object' >&2");
-    let refused = resume(&new_child, "new-refused").await;
-    let mut child = supervisor(home, &refused).await;
-    tokio::time::timeout(Duration::from_secs(20), child.wait())
+    let refused = resume(&child, "new-refused").await;
+    let mut process = supervisor(home, &refused).await;
+    tokio::time::timeout(Duration::from_secs(20), process.wait())
         .await
         .unwrap()
         .unwrap();
@@ -8711,15 +8772,11 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
     assert_eq!(refused.status, Status::Failed);
     let text = refused.failure_text.unwrap_or_default();
     assert!(text.contains("does not support --pull-gen"), "{text}");
-    let old_grandchild = resume(&old_child, "old-grandchild").await;
-    run_to_end(home, &old_grandchild).await;
-    assert_eq!(event(&old_grandchild), delivered("resume"));
-    assert_eq!(runs(), 3);
 
     // Release 0.40.0 knows four `[memory_brief]` keys and refuses any other.
     let stored =
         |id: &AgentId| row(id).identity.unwrap()["provider_config"]["memory_brief"].clone();
-    for id in [&old, &old_child, &new, &new_child, &old_grandchild] {
+    for id in [&new, &child] {
         let kept = stored(id);
         let keys: Vec<&str> = kept
             .as_object()
@@ -8747,6 +8804,54 @@ async fn brief_delivery_is_frozen(home: &Path, harness: &str, provider: &str, ac
         assert_eq!(event(id), delegated(trigger));
         assert!(rendered(id).contains("--pull-gen 8"));
     }
+
+    // A lineage frozen before Bridge delivered the brief: its identity has no
+    // delivery key, which means Run.
+    let store = store_of(home);
+    let dropped = store
+        .conn
+        .execute(
+            "DELETE FROM events WHERE agent_id=? AND kind='memory_brief_setting'",
+            [plain_child.as_str()],
+        )
+        .unwrap();
+    assert_eq!(dropped, 1);
+    let state = || {
+        store
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM agents)||' '||(SELECT COUNT(*) FROM events)||' '||\
+                 (SELECT COUNT(*) FROM commands)||' '||(SELECT COUNT(*) FROM attempts)",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let before = state();
+    let readable = |id: &AgentId| {
+        (
+            service.answer(id).unwrap(),
+            service.transcript(id, 0, 100).unwrap(),
+        )
+    };
+    let history = readable(&plain_child);
+    let error = admit_resume(&plain_child, "run-brief")
+        .await
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "bridge_required: ".to_owned(),
+        "delivery = \"run\"".to_owned(),
+        format!("start a new run whose task references agent {plain_child}"),
+    ] {
+        assert!(error.contains(&part), "{error}");
+    }
+    assert_eq!(state(), before, "the refusal wrote nothing");
+    assert_eq!(readable(&plain_child), history);
+    assert!(
+        !home.join("brief-runs").exists(),
+        "Run never fetched a brief"
+    );
 }
 
 /// Claude Code start and resume across the delivery switch.
@@ -8819,12 +8924,16 @@ fn held_instruction(home: &Path, id: &AgentId) -> std::path::PathBuf {
     let token = bridge.join("publisher");
     fs::write(&token, "synthetic-publisher-only").unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    let config = fs::read_to_string(home.join("config.toml")).unwrap();
-    fs::write(
-        home.join("config.toml"),
-        format!("{config}\n[delivery.bridge]\nregistration_socket={socket:?}\ncore_socket={socket:?}\ntoken_file={token:?}\nhost_id='local'\nclaude_store='parent'\n"),
-    )
-    .unwrap();
+    edit_config(home, |config| {
+        let deployment = &mut config["delivery"]["bridge"];
+        for (key, path) in [
+            ("registration_socket", &socket),
+            ("core_socket", &socket),
+            ("token_file", &token),
+        ] {
+            deployment[key] = path.to_str().unwrap().into();
+        }
+    });
     let payload = serde_json::json!({"text":"old instruction","bridge":{
         "event_id": format!("agent-run.input:{id}:1"),
         "scope": format!("agent-run:input:{id}"),
@@ -8847,7 +8956,7 @@ fn held_instruction(home: &Path, id: &AgentId) -> std::path::PathBuf {
 }
 
 /// An execution whose instruction Bridge may still hold is continued only
-/// after Bridge confirms that it dropped it, also on the direct route. A
+/// after Bridge confirms that it dropped it. A
 /// lineage without such an instruction does not need Bridge at all.
 #[tokio::test]
 async fn provider_resume_waits_until_bridge_drops_earlier_instructions() {

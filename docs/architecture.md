@@ -270,41 +270,106 @@ acknowledgement or its evidence.
 
 ## Instructions through Bridge
 
-`delivery.bridge.worker_input` selects who writes instructions into live workers.
-`"direct"`, the default, keeps the supervisor's own writes. With `"bridge"`,
-Agent Bridge delivers the instructions of new launches: `steer`, restart
-warnings, wait results, process and native job notices, and health pings.
-`steer` and restart warnings are published as urgent. A changed setting never
-moves an existing execution.
+Agent Bridge is the only component that writes instructions into the live worker
+of a new run: `steer`, restart warnings, wait results, process and native job
+notices, health pings and the project memory brief. There is no fallback. A
+launch whose instructions Bridge could not deliver is refused. `steer` and
+restart warnings are published as urgent. The task itself (the supervisor's
+first turn), interrupts and cancellation are not instructions of this kind; Run
+still writes them.
 
-`"bridge"` needs:
+`delivery.bridge.worker_input` must therefore be `"bridge"`. `"direct"`, which is
+also the default when the key or `[delivery.bridge]` is absent, is still read but
+starts no new execution. A new execution needs:
 
-- `observation_token_file`, which looks up the worker's session. Configuration
-  without it is refused;
+- `worker_input = "bridge"` with `observation_token_file`, which looks up the
+  worker's session. Configuration without that file is refused;
 - a project memory brief that Bridge delivers, or none: `[memory_brief]
-  delivery = "bridge"` or `enabled = false`. Run adds its own brief only to
-  input it writes itself, so configuration with a Run-delivered brief is
-  refused, and a resumed lineage whose frozen brief is Run-delivered stays on
-  the direct route;
+  delivery = "bridge"` or `enabled = false`. Configuration with a Run-delivered
+  brief (the `[memory_brief]` default) and `worker_input = "bridge"` is refused;
+- both native owner settings, `BRIDGE_NATIVE_OWNER_CHANNEL` and
+  `BRIDGE_NATIVE_OWNER_DIRECTORY`, in the environment of the harness;
+- except for research-only roles and managed attempts, the `bridge-hook`
+  (OpenCode: the Bridge lifecycle plugin) that registers the worker's session;
+- for research-only roles and managed attempts, a running Bridge that registers
+  [supervised sessions](#supervised-sessions);
 - a Bridge release that writes into a running turn, with producer grants for
   urgent publication, delivery scopes, 64 KiB messages to an address and every
-  `agent-run.*` instruction kind;
-- the native owner settings in each harness environment, and the `bridge-hook`
-  (OpenCode: the Bridge lifecycle plugin) that registers the worker's session.
+  `agent-run.*` instruction kind.
 
-`agent-run doctor` checks a selected `"bridge"` setting: its `worker_input_*`
-findings name missing Bridge features and grants, harness environments without
-native owner settings and harnesses without a `bridge-hook`. It cannot see
-whether the installed Bridge release writes into a running turn, so confirm that
-release yourself.
-The ignored test `bridge_delivers_instructions_into_a_real_harness`
-(`crates/agent-run/tests/bridge_input_live.rs`) checks this with a real harness,
-model and Bridge release in a disposable home; its module documentation lists the
-variables. An older Run release refuses a configuration that contains the
-`worker_input` key: remove it before a rollback. The setting is not part of an
-execution's frozen identity, so the older release still reads and resumes
-executions admitted with it. That release closes no delivery scope, so Bridge can
-still hand an instruction it holds to an execution the release continues.
+### Where a launch is refused
+
+Every refusal is `bridge_required: …` and names what is missing.
+
+- **Admission** (`start`, batch and managed enrollment, `resume`) checks the
+  setting, the owner settings and the hook or plugin, and refuses a lineage with
+  a Run-delivered brief. Nothing is stored and no process starts.
+- **The supervisor, before the spawn**, asks Bridge to register a research-only
+  or managed session. Without that offer the execution fails before the harness
+  starts. It also repeats the setting and owner checks, for an execution whose
+  configuration changed after admission.
+- **`agent-run doctor`** reports `worker_input_bridge_required`,
+  `worker_input_owner_unconfigured` and `worker_input_hook_missing` as errors,
+  and names missing Bridge features and grants.
+
+Run cannot check two things. Whether the installed Bridge release writes into a
+running turn is for the operator to confirm: the ignored test
+`bridge_delivers_instructions_into_a_real_harness`
+(`crates/agent-run/tests/bridge_input_live.rs`) checks it with a real harness,
+model and Bridge release in a disposable home. And a hook that is configured but
+does not run, for example in a Codex checkout that turns `features.hooks` off, or
+is not configured for an event that Bridge needs, leaves the session unknown:
+instructions then stay `pending` with `waiting_for_session` and are not written
+another way.
+
+### Routes by launch class
+
+"Before" is the behaviour up to this change. Every listed instruction kind is one
+that Bridge carries: the instructions through the supervisor's owner socket, the
+memory brief through the `SessionStart` hook. The classes differ only in how
+Bridge learns the session and the socket.
+
+| Launch class | Harnesses | Instructions it receives | Before, `direct` | Before, `bridge` | Now |
+| --- | --- | --- | --- | --- | --- |
+| Explicit finish | Claude Code, Codex, OpenCode | steer, restart, health, wait; process and native job notices on Codex; brief (not OpenCode) | written by Run | Bridge | Bridge, else refused |
+| Without an explicit finish | Claude Code, Codex (OpenCode requires one) | steer, restart, brief | written by Run | Bridge | Bridge, else refused |
+| Research-only | Claude Code, Codex (OpenCode research is not qualified) | steer, restart, health; native job on Codex; brief | written by Run | Bridge if it registers the session, else written by Run | Bridge, else refused |
+| Managed attempt | Claude Code, Codex (Linux) | steer, restart, health; process and native job on Codex; brief | written by Run | as research-only | Bridge, else refused |
+| IPC-isolated | none: no harness declares the isolation | none | no such launch | no such launch | refused |
+| Harness environment without owner settings | all | as its role | written by Run | written by Run (`direct_no_carrier`) | refused |
+| Run-delivered memory brief, new run | Claude Code, Codex | as its role | written by Run | configuration refused | refused |
+| Run-delivered memory brief, continuation | Claude Code, Codex | as its role | written by Run | written by Run | refused; start a new run |
+| Continuation of a schema-1 run | Claude Code, Codex | steer, restart | written by Run | written by Run | refused; migrate and start a new run |
+
+### Existing executions, continuations and migration
+
+An execution keeps the route it recorded. One that an earlier release left on
+`direct` or `direct_no_carrier`, or launched without recording a route, is still
+served by its supervisor, which writes its remaining instructions itself,
+also after a relaunch of the same execution (an automatic account switch).
+
+A continuation is a new execution and never inherits that route. It takes the
+Bridge route or is refused under the rules above. A lineage whose frozen settings
+let Run add the memory brief cannot be continued at all: its sealed home has no
+way for Bridge to deliver the brief. The refusal writes nothing, the parent's
+answer, transcript and workdir stay readable, and the caller starts a new run
+whose task references the previous agent id. A schema-1 run is refused likewise.
+A planned restart (`agent-run restart`) resumes workers through the same
+admission, so it cannot bring back a worker of either kind: let such runs finish
+first.
+
+To migrate a host, configure `[delivery.bridge]` with `observation_token_file`
+and `worker_input = "bridge"`, set `[memory_brief]` to `delivery = "bridge"` or
+`enabled = false`, add the owner settings and `bridge-hook` to every harness, and
+run `agent-run doctor`. `agent-run init` writes none of this.
+
+An older Run release refuses a configuration that contains the `worker_input`
+key: remove it before a rollback. The setting is not part of an execution's
+frozen identity, so the older release still reads and resumes executions admitted
+with it. That release closes no delivery scope, so Bridge can still hand an
+instruction it holds to an execution the release continues.
+
+### Delivery
 
 A `steer` receipt that is still `pending` names the cause in `waiting`.
 `bridge_unavailable`: Bridge did not take the instruction; Run publishes it
@@ -315,14 +380,9 @@ open.
 
 The launch reads the setting from the current configuration. A system route, and
 a launch that cannot read it, use the setting of the admission, which
-`worker_input_setting` records when it was `"bridge"`. The launch records the
-route in one `worker_input_route` event, and a relaunch of the same execution
-keeps it. With `"bridge"` selected, a launch without an
-owner socket for running turns stays on the direct route and records
-`direct_no_carrier`: harness environments without the native owner settings, and
-research-only roles and managed attempts when Bridge does not register supervised
-sessions; see [Launches without a carrier](#launches-without-a-carrier). Such a
-launch never moves to Bridge later.
+`worker_input_setting` records. The launch records the route in one
+`worker_input_route` event, and a relaunch of the same execution keeps it.
+`direct` and `direct_no_carrier` appear only in events of earlier releases.
 
 On the `bridge` input route the supervisor never writes a claimed instruction
 itself, also while Bridge is down. It freezes the event in the command's
@@ -349,7 +409,7 @@ event, whatever result it got.
 
 A continuation asks less. An unconfirmed scope of its parent or of an earlier
 execution holds it back only while Bridge could still hand over an instruction
-of that scope, whatever route the continuation would take:
+of that scope, whatever route the parent used:
 
 | Published instruction | Without Bridge's confirmation |
 | --- | --- |
@@ -393,7 +453,7 @@ instruction that cannot be read is reported once in the service log and skipped.
 A stored result is never replaced, and an event with a started write is never
 written again.
 
-### Launches without a carrier
+### Launches without an ordinary carrier
 
 The supervisor binds the owner socket and owns the harness's input, so Bridge
 never needs access from inside a worker. The socket is private to the user, and
@@ -404,22 +464,13 @@ runs, and it must know the socket. An ordinary harness tells it through its hook
 and its environment. For a home without hooks the supervisor
 [tells it](#supervised-sessions).
 
-| Launch class | Instructions | Route with `worker_input = "bridge"` |
-| --- | --- | --- |
-| Without an explicit finish | steer, restart | `bridge` |
-| Research-only | steer, restart, health; native job on Codex | `bridge` when Bridge registers supervised sessions, else `direct_no_carrier` |
-| Managed attempt | steer, restart, health; process and native job on Codex | `bridge` when Bridge registers supervised sessions, else `direct_no_carrier` |
-| IPC-isolated | none | no carrier needed |
-| Harness environment without owner settings | as its role | `direct_no_carrier` |
-
 **Without an explicit finish.** These are ordinary roles with the operator's own
 hooks, so Bridge already knows the session. The supervisor opens the socket. The
 worker sees the `BRIDGE_NATIVE_OWNER_*` paths, as explicit-finish workers do, and
 gets no tool, hook or permission. The socket takes only Agent Run's own
 instructions: another producer's message is refused before any write, because it
 would extend the run's only task. `agent_integration` still reports
-`legacy_completion` and no address. On the default `direct` setting such a launch
-gets no socket. A hostile process of the same user gains what it already has
+`legacy_completion` and no address. A hostile process of the same user gains what it already has
 against explicit-finish workers and nothing more.
 
 Such a run ends with its turn, so an instruction must arrive before that.
@@ -447,12 +498,12 @@ wire contract is in Bridge's `docs/linux-native-owner.md`, "Supervised sessions"
 Nothing about it enters the worker: no hook, tool, permission, file or environment
 variable.
 
-1. *Before the spawn*, on the first launch of an execution with
-   `worker_input = "bridge"` and both owner settings, the supervisor sends
+1. *Before the spawn*, on the first launch of an execution, the supervisor sends
    `session_offer` on the Bridge channel. An `ok` within five seconds records the
-   route `bridge`. An older Bridge, a stopped one, one without this harness or one
-   that refuses the producer's account records `direct_no_carrier`. The recorded
-   route is final: a relaunch does not ask again.
+   route `bridge`. With an older Bridge, a stopped one, one without this harness or
+   one that refuses the producer's account the execution fails with
+   `bridge_required` before the harness starts. The recorded route is final: a
+   relaunch does not ask again.
 2. *After the spawn* the supervisor binds a socket in a new private directory. A
    failure is a `worker_input_session_v1` event with state `unavailable`;
    instructions then wait with `waiting_for_session`.
@@ -485,7 +536,8 @@ harness declares one later, only the contract above fits it.
 **Harness environment without owner settings.** This is configuration, not
 isolation: set `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY`
 and configure the `bridge-hook`, which research-only roles and managed attempts do
-not need. `agent-run doctor` names such harnesses.
+not need. Admission refuses until both settings are present, and `agent-run
+doctor` names such harnesses.
 
 ## Capacity and diagnostics
 

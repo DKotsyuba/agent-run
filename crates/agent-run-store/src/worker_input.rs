@@ -33,12 +33,13 @@ pub const BRIDGE_TEXT_BYTES: usize = 64 * 1024;
 /// Way instructions reach one execution, fixed when its worker is launched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// The supervisor writes to the harness itself.
+    /// The supervisor writes to the harness itself. Only executions of earlier
+    /// releases, and launches that record no route, have it.
     Direct,
     /// Agent Bridge delivers through the supervisor's owner socket.
     Bridge,
-    /// The setting asks for Bridge, but this launch has no session Bridge can
-    /// address, so the supervisor writes to the harness itself.
+    /// Recorded by earlier releases for a launch without a session Bridge
+    /// could address: the supervisor writes to the harness itself.
     DirectNoCarrier,
 }
 

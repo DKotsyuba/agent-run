@@ -108,14 +108,16 @@ resumes the same sessions and reports each outcome. An unconfirmed continuation
 is reported as unknown after 60 seconds. Cancelled or previously finished
 agents are not resumed.
 
-Workers launched with `delivery.bridge.worker_input = "bridge"` get the restart
+Workers on the Bridge route, which every new run is, get the restart
 marker through Agent Bridge. If such a worker runs and Bridge does not answer,
 the command refuses to begin. Start Bridge first, or add `--force` to restart
 anyway: those workers are then interrupted after the intervals above without
 having been told, and resume afterwards. A worker whose earlier instructions
 Bridge still has to drop is resumed only once Bridge answers; the restart retries
 within its resume window and otherwise reports the refusal, and a later `resume`
-can continue it.
+can continue it. A worker that can no longer be continued, because its lineage
+was launched with a Run-delivered memory brief or is a schema-1 run, stays
+stopped: let such runs finish before the restart.
 
 The existing Bridge delivery policy handles restart notices. Before stopping
 workers, the broker allows up to 10 seconds for queued warnings to be attempted;
@@ -650,7 +652,10 @@ checked again; other oversized replies keep the existing error. No text is
 silently truncated and no wire limit is increased.
 
 See [continuations](continuations.md) for native-context `resume`, inherited
-authority, idempotency and history availability.
+authority, idempotency and history availability. `start`, `start_batch` and
+`resume` refuse with `bridge_required` when Agent Bridge could not deliver the
+worker's instructions; see
+[Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 `start.required_constraints` is an optional array of unique policy constraint
 names from tool discovery. Omission means no additional requirement. A named
@@ -761,10 +766,10 @@ keep running, and a closed output pipe terminates the process.
 `steer` queues one command and returns its receipt:
 `{command_id, agent_id, kind, state, route}`, plus `result` once the command is
 completed. An instruction Agent Bridge has not taken yet is `pending`; `waiting`
-then says why: `waiting_for_session` or `bridge_unavailable`. `route` is `direct` when the supervisor writes to the harness,
-`direct_no_carrier` when it does so because the launch has no session Bridge can
-address, `bridge` when Agent Bridge delivers, and null until the launch has
-fixed it. The optional `request_id` makes the call safe to repeat: the same id
+then says why: `waiting_for_session` or `bridge_unavailable`. `route` is
+`bridge` when Agent Bridge delivers, which every new run does, and null until the
+launch has fixed it. Executions of earlier releases report `direct` or
+`direct_no_carrier`: their supervisor writes to the harness. The optional `request_id` makes the call safe to repeat: the same id
 and text return the first command's current receipt, also after the worker ended
 or was resumed, and the same id with other text returns `RequestConflict`. This
 is also how a caller reads the outcome. Without `request_id` every call adds an

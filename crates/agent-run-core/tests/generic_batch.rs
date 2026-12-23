@@ -117,12 +117,12 @@ async fn batch_replay_after_admission_does_not_launch_or_reload_config() {
     std::fs::create_dir(root.join("work")).unwrap();
     std::fs::write(root.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
     let config = |cap| {
-        format!(
+        common::bridged_config::bridged(&format!(
             "schema_version=2\n[core]\nmax_active_agents={cap}\n[pool_chat]\nsocket='{}'\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",
             root.join("pool.sock").display(),
             root.join("codex").display(),
             root.join("claude").display()
-        )
+        ))
     };
     std::fs::write(root.join("config.toml"), config(1)).unwrap();
     let mut store = agent_run_store::fixture::open(root).unwrap();
@@ -317,7 +317,7 @@ async fn scoped_batch_lookup_frame_boundary_is_checked_only_for_new_admission() 
     agent_run_store::fixture::initialize(&root).unwrap();
     std::fs::create_dir_all(root.join("profiles")).unwrap();
     std::fs::write(root.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
-    std::fs::write(root.join("config.toml"), format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display())).unwrap();
+    std::fs::write(root.join("config.toml"), common::bridged_config::bridged(&format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display()))).unwrap();
     let mut store = agent_run_store::fixture::open(&root).unwrap();
     store
         .register_account(&AccountRecord {
@@ -456,7 +456,7 @@ async fn batch_preconditions_cross_writer_and_read_only_lookup() {
     agent_run_store::fixture::initialize(&root).unwrap();
     std::fs::create_dir_all(root.join("profiles")).unwrap();
     std::fs::write(root.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
-    std::fs::write(root.join("config.toml"), format!("schema_version=2\n[core]\nmax_active_agents=4\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display())).unwrap();
+    std::fs::write(root.join("config.toml"), common::bridged_config::bridged(&format!("schema_version=2\n[core]\nmax_active_agents=4\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display()))).unwrap();
     let mut store = agent_run_store::fixture::open(&root).unwrap();
     store
         .register_account(&AccountRecord {
@@ -564,7 +564,7 @@ async fn batch_receipt_missing_snapshot_can_precede_commit() {
     agent_run_store::fixture::initialize(root).unwrap();
     std::fs::create_dir_all(root.join("profiles")).unwrap();
     std::fs::write(root.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
-    std::fs::write(root.join("config.toml"), format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display())).unwrap();
+    std::fs::write(root.join("config.toml"), common::bridged_config::bridged(&format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display()))).unwrap();
     let mut store = agent_run_store::fixture::open(root).unwrap();
     store
         .register_account(&AccountRecord {
@@ -709,7 +709,7 @@ async fn batch_handoff_panic_does_not_skip_later_job() {
     agent_run_store::fixture::initialize(&root).unwrap();
     std::fs::create_dir_all(root.join("profiles")).unwrap();
     std::fs::write(root.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
-    std::fs::write(root.join("config.toml"), format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display())).unwrap();
+    std::fs::write(root.join("config.toml"), common::bridged_config::bridged(&format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display()))).unwrap();
     let mut store = agent_run_store::fixture::open(&root).unwrap();
     store
         .register_account(&AccountRecord {
@@ -838,7 +838,7 @@ async fn cancelled_batch_wait_keeps_owned_handoffs_and_original_receipt() {
     agent_run_store::fixture::initialize(&root).unwrap();
     std::fs::create_dir_all(root.join("profiles")).unwrap();
     std::fs::write(root.join("profiles/review.md"), "+++\nrevision='1'\nwrite=false\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nReview.\n").unwrap();
-    std::fs::write(root.join("config.toml"), format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display())).unwrap();
+    std::fs::write(root.join("config.toml"), common::bridged_config::bridged(&format!("schema_version=2\n[core]\nmax_active_agents=3\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{}'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{}'\n[providers.codex]\nharness='codex'\nconnection={{kind='native'}}\nauth_family='openai'\nlimits_source='none'\n[[providers.codex.models]]\nid='m'\n[[providers.codex.bindings]]\nlabel='test'\naccount='acct'\n",root.join("codex").display(),root.join("claude").display()))).unwrap();
     let mut store = agent_run_store::fixture::open(&root).unwrap();
     store
         .register_account(&AccountRecord {
