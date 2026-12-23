@@ -1100,7 +1100,13 @@ mod tests {
                 .into_iter()
                 .find(|p| p.ppid == me.pid && p.pid != leader && p.group != own_group && !p.zombie)
             {
-                break found;
+                // setsid(1) leaves the group before it executes sleep, and /proc shows no
+                // environment while an exec is replacing the process image.
+                let settled = std::fs::read(format!("/proc/{}/cmdline", found.pid))
+                    .is_ok_and(|line| line.starts_with(b"/bin/sleep\0"));
+                if settled && has_launch_marker(found.pid as u32).is_ok() {
+                    break found;
+                }
             }
             assert!(std::time::Instant::now() < deadline, "no adopted daemon");
             std::thread::sleep(std::time::Duration::from_millis(20));
