@@ -688,6 +688,54 @@ fn owner_configuration_preserves_restricted_and_ordinary_launches() {
     assert!(ordinary.is_empty());
 }
 
+/// A launch without an explicit finish keeps no owner setting in its environment;
+/// `configure` returns them for the Bridge route. A restricted or unsupported
+/// launch gets nothing back, whatever its completion mode.
+#[test]
+fn only_an_ordinary_legacy_launch_gets_withheld_owner_settings() {
+    use agent_run_config::profiles::Profile;
+    use agent_run_domain::domain::Constraint;
+    use std::collections::BTreeSet;
+    let home = common::Home::new();
+    let mut request = home.request();
+    request.explicit_finish = false;
+    let mut store = home.store();
+    let (id, _) = store
+        .admit(&request, &home.config, &json!({}), None)
+        .unwrap();
+    let row = store.get(&id).unwrap();
+    let mut role: Profile = serde_json::from_value(json!({"name":"role","body":"body","write":false,"network":true,"revision":"1","canonical":true,"allow_external_read_roots":false,"read_roots":[],"skills":[],"mcp":[],"mcp_tools":{},"required_constraints":[]})).unwrap();
+    let settings = BTreeMap::from(native_owner::SETTINGS.map(|key| (key.to_owned(), "set".into())));
+    let inherited = || {
+        let mut environment = settings.clone();
+        for key in [native_owner::LOCATOR, native_owner::FEATURES] {
+            environment.insert(key.into(), "inherited".into());
+        }
+        environment
+    };
+    let mut environment = inherited();
+    let withheld = agent_run_core::native_owner::configure(&mut environment, &row, &role, true);
+    assert_eq!(withheld, settings);
+    assert!(environment.is_empty());
+
+    let mut environment = inherited();
+    let withheld = agent_run_core::native_owner::configure(&mut environment, &row, &role, false);
+    assert!(withheld.is_empty() && environment.is_empty());
+    for constraint in [
+        Constraint::ResearchToolsOnly,
+        Constraint::UnixIpcIsolation,
+        Constraint::McpIpcIsolation,
+    ] {
+        role.required_constraints = BTreeSet::from([constraint]);
+        let mut environment = inherited();
+        let withheld = agent_run_core::native_owner::configure(&mut environment, &row, &role, true);
+        assert!(
+            withheld.is_empty() && environment.is_empty(),
+            "{constraint:?}"
+        );
+    }
+}
+
 /// One actual Claude input without its native replay stays uncertain, retires the endpoint and never writes a second body.
 #[tokio::test]
 async fn claude_owner_missing_replay_retires_one_effect() {

@@ -26,6 +26,22 @@ fn secret(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+/// Starts the daemon process on the configuration in `state`, appending to its log.
+fn spawn(binaries: &Path, state: &Path) -> Child {
+    let log = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(state.join("daemon.log"))
+        .unwrap();
+    Command::new(binaries.join("bridge-native-daemon"))
+        .arg(state.join("daemon.toml"))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap()
+}
+
 /// One running daemon with a producer and an observer grant for the native
 /// stores `local/<harness>/joint`.
 pub struct Daemon {
@@ -53,6 +69,20 @@ impl Daemon {
         kinds: &[&str],
         marker: Option<&str>,
     ) -> Self {
+        Self::start_with_pull(binaries, sockets, kinds, marker, None)
+    }
+
+    /// [`Self::start`] with the Pull configuration `pull`, which also lets the
+    /// OpenCode plugin add context. Bridge accepts that file only below
+    /// directories owned by this user or root and not group- or world-writable,
+    /// so `sockets`, which holds it, must be such a directory.
+    pub fn start_with_pull(
+        binaries: PathBuf,
+        sockets: Option<PathBuf>,
+        kinds: &[&str],
+        marker: Option<&str>,
+        pull: Option<&str>,
+    ) -> Self {
         let generated = sockets.is_none().then(|| tempfile::tempdir().unwrap());
         let sockets = sockets.unwrap_or_else(|| generated.as_ref().unwrap().path().to_owned());
         private(&sockets);
@@ -73,7 +103,11 @@ impl Daemon {
         let markers = marker.map_or_else(String::new, |marker| {
             format!("executable_markers=['{marker}']\n")
         });
-        let harnesses: String = [("ClaudeCode", true), ("Codex", true), ("OpenCode", false)]
+        let harnesses: String = [
+            ("ClaudeCode", true),
+            ("Codex", true),
+            ("OpenCode", pull.is_some()),
+        ]
             .map(|(name, inject)| {
                 format!("[[adapters.harnesses]]\nharness='{name}'\nnamespace='joint'\ninject={inject}\nmessage=true\n{markers}")
             })
@@ -89,15 +123,16 @@ impl Daemon {
             core = sockets.join("s.sock").display(),
             channel = sockets.join("c/c.sock").display(),
         );
+        let config = match pull {
+            Some(text) => {
+                let file = sockets.join("pull.toml");
+                secret(&file, text);
+                format!("{config}[pull]\nconfig='{}'\n", file.display())
+            }
+            None => config,
+        };
         secret(&state.path().join("daemon.toml"), &config);
-        let log = fs::File::create(state.path().join("daemon.log")).unwrap();
-        let child = Command::new(binaries.join("bridge-native-daemon"))
-            .arg(state.path().join("daemon.toml"))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        let child = spawn(&binaries, state.path());
         let daemon = Self {
             child,
             state,
@@ -105,12 +140,33 @@ impl Daemon {
             _generated: generated,
             binaries,
         };
+        daemon.ready();
+        daemon
+    }
+
+    /// Waits until both sockets exist.
+    fn ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !daemon.core().exists() || !daemon.channel().exists() {
-            assert!(Instant::now() < deadline, "no sockets: {}", daemon.log());
+        while !self.core().exists() || !self.channel().exists() {
+            assert!(Instant::now() < deadline, "no sockets: {}", self.log());
             std::thread::sleep(Duration::from_millis(20));
         }
-        daemon
+    }
+
+    /// Stops the daemon process and removes its sockets. Its database,
+    /// credentials and the owner sockets stay for [`Self::restart`].
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for socket in [self.core(), self.channel()] {
+            let _ = fs::remove_file(socket);
+        }
+    }
+
+    /// Starts the stopped daemon again on the same database and sockets.
+    pub fn restart(&mut self) {
+        self.child = spawn(&self.binaries, self.state.path());
+        self.ready();
     }
 
     /// Producer socket.
@@ -143,11 +199,10 @@ impl Daemon {
 impl Drop for Daemon {
     /// Stops the daemon and removes what it left in a caller's socket directory.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
         let _ = fs::remove_dir_all(self.sockets.join("c"));
         let _ = fs::remove_dir_all(self.sockets.join("o"));
-        for name in ["s.sock", "s.sock.lock"] {
+        for name in ["s.sock", "s.sock.lock", "pull.toml"] {
             let _ = fs::remove_file(self.sockets.join(name));
         }
     }

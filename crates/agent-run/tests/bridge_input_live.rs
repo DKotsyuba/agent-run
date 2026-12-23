@@ -2,12 +2,24 @@
 //! harness: a real binary and model, a disposable Run home with its own broker
 //! and a private Bridge daemon. No installed service is used.
 //!
-//! For each harness named by the environment one worker runs twice:
-//! a `steer` arrives while the model is inside a tool call and shapes the answer
-//! of that same turn; after an explicit resume the worker declares a wait and a
-//! second `steer` reaches it while idle. Each receipt ends delivered on the
-//! `bridge` route, and the native transcript holds each instruction exactly once
-//! as input, also after the resume.
+//! `AGENT_RUN_LIVE_SCENARIOS` is a comma-separated list, or `all` for every
+//! scenario the harness can cause; the default is `steer`. Each scenario has its
+//! own home and daemon. In every one the instruction reaches the model once, its
+//! receipt ends delivered on the `bridge` route, and the native session, which a
+//! later execution shares, holds it exactly once as input.
+//!
+//! - `steer`: during a tool call, then to an idle waiting worker after a resume;
+//! - `restart`: the warning of a planned service restart, then recovery, which
+//!   resumes the worker;
+//! - `wait`: the result of a declared wait;
+//! - `health`: a health ping of `--idle-ping recover`, after the five minutes of
+//!   idle grace;
+//! - `bridge-down`: a `steer` while Bridge is stopped stays `pending` with
+//!   `bridge_unavailable`, is not written, and arrives once after its return;
+//! - `held-resume`: a wait result that Bridge still holds when its execution is
+//!   cancelled never reaches the resumed execution;
+//! - `process`, `native-job`: a watched process exit and a native background
+//!   job result. Only Codex has the two sources.
 //!
 //! `AGENT_RUN_LIVE_BRIDGE` names a Bridge release with `bin/` and
 //! `plugins/opencode/`. `AGENT_RUN_LIVE_SOCKETS` names an empty directory of at
@@ -27,6 +39,7 @@
 //! the Run home for diagnosis.
 
 use crate::{bridge_daemon::Daemon, opencode_live::Live};
+use agent_run::transport::socket::BrokerClient;
 use agent_run_domain::{HarnessId, domain::AgentId};
 use agent_run_store::worker_input::{self, InputKind};
 use serde_json::{Value, json};
@@ -38,18 +51,18 @@ use std::{
 };
 
 /// Longest wait for one step that includes model turns.
-const STEP: Duration = Duration::from_secs(300);
+pub(crate) const STEP: Duration = Duration::from_secs(300);
 /// Pause after which something that must not happen is taken not to happen.
 const QUIET: Duration = Duration::from_secs(8);
 
 /// One harness named by the environment.
-struct Target {
+pub(crate) struct Target {
     /// Harness under test.
-    harness: HarnessId,
+    pub(crate) harness: HarnessId,
     /// Its real binary.
-    binary: PathBuf,
+    pub(crate) binary: PathBuf,
     /// Native model of the check.
-    model: String,
+    pub(crate) model: String,
     /// Effort the start asks for.
     effort: Option<&'static str>,
     /// Login directory of an existing account.
@@ -57,12 +70,12 @@ struct Target {
 }
 
 /// A path named by an environment variable.
-fn named(variable: &str) -> Option<PathBuf> {
+pub(crate) fn named(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable).map(PathBuf::from)
 }
 
 /// Every harness the environment selects.
-fn targets() -> Vec<Target> {
+pub(crate) fn targets() -> Vec<Target> {
     [
         (
             HarnessId::OpenCode,
@@ -232,32 +245,43 @@ fn journal_input(harness: HarnessId, record: &Value) -> Option<String> {
 }
 
 /// One harness under check. The broker stops before the Bridge daemon.
-struct Check {
+pub(crate) struct Check {
     /// Disposable Run home and broker.
-    live: Live,
+    pub(crate) live: Live,
     /// Private Bridge.
-    daemon: Daemon,
+    pub(crate) daemon: Daemon,
     /// Harness under test.
     target: Target,
     /// The workers' directory, outside the Run home.
-    work: tempfile::TempDir,
+    pub(crate) work: tempfile::TempDir,
 }
 
 impl Check {
     /// Starts the private daemon, the home and its broker.
     fn new(release: &Path, target: Target) -> Self {
+        let daemon = Daemon::start(
+            release.join("bin"),
+            named("AGENT_RUN_LIVE_SOCKETS"),
+            &InputKind::ALL.map(InputKind::event_kind),
+            None,
+        );
+        Self::on(release, target, daemon, |_| {})
+    }
+
+    /// Provisions the home and its broker on a started private daemon. `edit`
+    /// changes the generated configuration before it is written.
+    pub(crate) fn on(
+        release: &Path,
+        target: Target,
+        daemon: Daemon,
+        edit: impl FnOnce(&mut toml::Table),
+    ) -> Self {
         let owner = Path::new(env!("CARGO_BIN_EXE_agent-run"));
         assert_eq!(
             std::fs::metadata(owner).unwrap().mode() & 0o022,
             0,
             "Bridge refuses a group-writable owner; run: chmod go-w {}",
             owner.display()
-        );
-        let daemon = Daemon::start(
-            release.join("bin"),
-            named("AGENT_RUN_LIVE_SOCKETS"),
-            &InputKind::ALL.map(InputKind::event_kind),
-            None,
         );
         // The owner socket is `<sockets>/o/<32 hex>/o.sock`.
         assert!(
@@ -279,7 +303,10 @@ impl Check {
             HarnessId::ClaudeCode => ("anthropic", "native:claude-code"),
             HarnessId::Codex => ("openai", "native:codex"),
         };
-        let config = configuration(&target, &live.home, &daemon, release);
+        let mut config: toml::Table =
+            toml::from_str(&configuration(&target, &live.home, &daemon, release)).unwrap();
+        edit(&mut config);
+        let config = toml::to_string(&config).unwrap();
         live.provision(
             &config,
             (
@@ -297,7 +324,7 @@ impl Check {
     }
 
     /// Starts the first worker.
-    fn start(&self, task: &str) -> String {
+    pub(crate) fn start(&self, task: &str, extra: &[&str]) -> String {
         let mut args = vec![
             "start",
             "--provider",
@@ -314,6 +341,7 @@ impl Check {
         if let Some(effort) = self.target.effort {
             args.extend(["--effort", effort]);
         }
+        args.extend_from_slice(extra);
         self.live.cli(&args)["agent_id"]
             .as_str()
             .unwrap()
@@ -321,7 +349,7 @@ impl Check {
     }
 
     /// The first column of every row that `sql` selects for one execution.
-    fn column(&self, sql: &str, id: &str) -> Vec<String> {
+    pub(crate) fn column(&self, sql: &str, id: &str) -> Vec<String> {
         let store = self.live.store();
         let mut statement = store.prepare(sql).unwrap();
         statement
@@ -332,7 +360,7 @@ impl Check {
     }
 
     /// Everything that explains a failed step.
-    fn evidence(&self, id: &str) -> String {
+    pub(crate) fn evidence(&self, id: &str) -> String {
         format!(
             "\nanswer: {}\nevents: {:?}\nturns: {:?}\ncommands: {:?}\nbroker: {}\nbridge: {}",
             self.live.answer(id),
@@ -351,7 +379,7 @@ impl Check {
     }
 
     /// Polls a condition of one execution.
-    fn until(&self, what: &str, id: &str, mut ready: impl FnMut() -> bool) {
+    pub(crate) fn until(&self, what: &str, id: &str, mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + STEP;
         while !ready() {
             let status = self.live.answer(id)["status"].clone();
@@ -369,7 +397,7 @@ impl Check {
     }
 
     /// Sends one `steer` and returns its command.
-    fn steer(&self, id: &str, text: &str) -> i64 {
+    pub(crate) fn steer(&self, id: &str, text: &str) -> i64 {
         let receipt = self.live.cli(&["steer", id, "--text", text]);
         eprintln!("steer receipt at enqueue: {receipt}");
         receipt["command_id"]
@@ -383,22 +411,27 @@ impl Check {
         worker_input::receipt(&self.live.store(), &execution, command).unwrap()
     }
 
-    /// Waits for a delivered receipt on the `bridge` route.
-    fn delivered(&self, id: &str, command: i64) -> Value {
+    /// Waits for the end of an instruction.
+    fn ended(&self, id: &str, command: i64) -> Value {
         let deadline = Instant::now() + STEP;
-        let receipt = loop {
+        loop {
             let receipt = self.receipt(id, command);
             if !receipt["result"].is_null() {
-                break receipt;
+                eprintln!("receipt at end: {receipt}");
+                return receipt;
             }
             assert!(
                 Instant::now() < deadline,
-                "steer stayed open: {receipt} {}",
+                "instruction stayed open: {receipt} {}",
                 self.evidence(id)
             );
             std::thread::sleep(Duration::from_millis(100));
-        };
-        eprintln!("steer receipt at end: {receipt}");
+        }
+    }
+
+    /// Waits for a delivered receipt on the `bridge` route.
+    pub(crate) fn delivered(&self, id: &str, command: i64) -> Value {
+        let receipt = self.ended(id, command);
         // Only a write of the carrier records a native protocol.
         assert!(
             receipt["state"] == "completed"
@@ -412,7 +445,7 @@ impl Check {
     }
 
     /// Waits for success and returns the answer text.
-    fn succeeded(&self, id: &str) -> String {
+    pub(crate) fn succeeded(&self, id: &str) -> String {
         let answer = self.live.terminal(id, STEP);
         assert_eq!(answer["status"], "succeeded", "{}", self.evidence(id));
         answer["content"].as_str().unwrap_or_default().trim().into()
@@ -436,8 +469,112 @@ impl Check {
         }
     }
 
+    /// The commands of one execution that Bridge took as `kind`.
+    fn commands_of(&self, id: &str, kind: InputKind) -> Vec<i64> {
+        let kind = serde_json::to_value(kind).unwrap();
+        let sql = format!(
+            "SELECT CAST(id AS TEXT) FROM commands WHERE agent_id=? \
+             AND json_extract(payload_json,'$.bridge.kind')={} ORDER BY id",
+            kind.to_string().replace('"', "'")
+        );
+        self.column(&sql, id)
+            .iter()
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
+    /// Waits until the service queued an instruction of `kind` and returns it.
+    fn queued(&self, id: &str, kind: InputKind, limit: Duration) -> i64 {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(command) = self.commands_of(id, kind).first() {
+                return *command;
+            }
+            assert!(
+                Instant::now() < deadline
+                    && !matches!(
+                        self.live.answer(id)["status"].as_str(),
+                        Some("succeeded" | "failed" | "cancelled" | "lost")
+                    ),
+                "no {kind:?} instruction: {}",
+                self.evidence(id)
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// One field of the event an instruction froze for Bridge.
+    fn frozen(&self, command: i64, field: &str) -> String {
+        self.live
+            .store()
+            .query_row(
+                &format!(
+                    "SELECT CAST(json_extract(payload_json,'$.bridge.{field}') AS TEXT) \
+                     FROM commands WHERE id=?"
+                ),
+                [command],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// The line of an instruction's text that starts with `prefix`, which names
+    /// this one instruction among all inputs of the session.
+    fn line(&self, command: i64, prefix: &str) -> String {
+        let text = self.frozen(command, "text");
+        text.lines()
+            .find_map(|line| line.find(prefix).map(|at| line[at..].to_owned()))
+            .unwrap_or_else(|| panic!("no `{prefix}` in {text:?}"))
+    }
+
+    /// Resumes a finished execution and returns the later one once it succeeded.
+    fn later(&self, id: &str) -> String {
+        self.live.cli(&[
+            "resume",
+            id,
+            "--task",
+            "Call the agent_run_worker finish tool now with summary exactly LATER.",
+        ]);
+        let child = self.live.child_of(id);
+        eprintln!("resumed execution {child}");
+        self.succeeded(&child);
+        child
+    }
+
+    /// The end of every scenario: both executions' scopes are closed, the later
+    /// one has no instruction of `kind`, and the session still holds `marker`
+    /// `count` times.
+    fn settled(&self, first: &str, later: &str, kind: InputKind, marker: &str, count: usize) {
+        self.until_retired(first);
+        assert_eq!(
+            self.commands_of(later, kind),
+            Vec::<i64>::new(),
+            "{}",
+            self.evidence(later)
+        );
+        std::thread::sleep(QUIET);
+        let session = self.session(first);
+        assert_eq!(self.session(later), session, "resume changed the session");
+        self.taken("after the later execution", &session, marker, count);
+    }
+
+    /// Waits for a phase of the planned restart.
+    fn until_phase(&self, phase: &str, id: &str, status: &dyn Fn() -> Value) {
+        let deadline = Instant::now() + STEP;
+        while status() != phase {
+            assert!(
+                Instant::now() < deadline,
+                "restart did not reach {phase} ({}): {}",
+                status(),
+                self.evidence(id)
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     /// The native session of one execution.
-    fn session(&self, id: &str) -> String {
+    pub(crate) fn session(&self, id: &str) -> String {
         self.column("SELECT runtime_session_id FROM agents WHERE id=?", id)
             .pop()
             .expect("native session")
@@ -489,9 +626,14 @@ impl Check {
         (path, inputs)
     }
 
-    /// Asserts that the session took `nonce` as input exactly once and prints
-    /// the records that carry it.
+    /// Asserts that the session took `nonce` as input exactly once.
     fn taken_once(&self, when: &str, session: &str, nonce: &str) {
+        self.taken(when, session, nonce, 1);
+    }
+
+    /// Asserts how often the session took `nonce` as input and prints the
+    /// records that carry it.
+    fn taken(&self, when: &str, session: &str, nonce: &str, expected: usize) {
         let (path, inputs) = self.native_inputs(session);
         let carrying: Vec<&String> = inputs.iter().filter(|text| text.contains(nonce)).collect();
         let count: usize = carrying
@@ -506,27 +648,21 @@ impl Check {
         for text in &carrying {
             eprintln!("  | {}", text.chars().take(1_000).collect::<String>());
         }
-        assert_eq!(count, 1, "{when}: {nonce} in {carrying:#?}");
+        assert_eq!(count, expected, "{when}: {nonce} in {carrying:#?}");
     }
 }
 
 /// A marker that only one instruction carries.
-fn nonce(name: &str) -> String {
+pub(crate) fn nonce(name: &str) -> String {
     format!(
         "NONCE-{name}-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     )
 }
 
-/// The whole check of one harness.
-fn check(release: &Path, target: Target) {
-    let name = target.harness.as_str();
-    eprintln!(
-        "live {name}: binary {}, model {}",
-        target.binary.display(),
-        target.model
-    );
-    let check = Check::new(release, target);
+/// A `steer` into a running turn and, after a resume, into an idle worker.
+fn steer(check: &mut Check) {
+    let name = check.target.harness.as_str();
     let (during, idle) = (nonce("DURING"), nonce("IDLE"));
 
     // A steer while the model is inside a tool call.
@@ -535,6 +671,7 @@ fn check(release: &Path, target: Target) {
          touch tool-started; sleep 30; touch tool-finished\n\
          After it has returned, call the agent_run_worker finish tool with summary exactly NONE, \
          unless the orchestrator has sent you a later instruction; then follow that instruction.",
+        &[],
     );
     eprintln!("live {name}: execution {first}");
     let work = check.work.path();
@@ -664,6 +801,286 @@ fn check(release: &Path, target: Target) {
     );
 }
 
+/// The warning of a planned restart, then the recovery that resumes the worker.
+fn restart(check: &mut Check) {
+    let first = check.start(
+        "Use your shell tool to run exactly this command once and wait until it has finished: \
+         touch tool-started; sleep 15; touch tool-finished\n\
+         After it has returned, call the agent_run_worker finish tool with summary exactly DONE, \
+         unless the orchestrator has sent you a later instruction; then follow that instruction. \
+         If this task is later resumed after a restart, call finish with summary exactly RESUMED \
+         without running any command.",
+        &[],
+    );
+    eprintln!("execution {first}");
+    let work = check.work.path();
+    check.until("the tool call", &first, || {
+        work.join("tool-started").exists()
+    });
+    // The request the `restart` command sends before it calls a service manager.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let broker = BrokerClient::new(check.live.home.join("api.sock"));
+    let call = |method: &str, params: Value| {
+        runtime
+            .block_on(broker.call(method, Some(params)))
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    };
+    let id = call("_service_restart_begin", json!({"request_id":"live-check"}))["restart_id"]
+        .as_i64()
+        .unwrap();
+    let command = check.queued(&first, InputKind::Restart, STEP);
+    check.delivered(&first, command);
+    // The answer of a restarting run stays open, so the restart's own phase
+    // tells that the worker stopped.
+    let status = || call("_service_restart_status", json!({"restart_id":id}))["phase"].clone();
+    check.until_phase("ready", &first, &status);
+    let marker = "Agent Run is preparing to restart.";
+    check.taken_once("after the first execution", &check.session(&first), marker);
+    // Recovery as after a failed service manager: the same broker resumes.
+    call("_service_restart_failed", json!({"restart_id":id}));
+    let later = check.live.child_of(&first);
+    eprintln!("resumed execution {later}");
+    check.succeeded(&later);
+    check.until_phase("complete", &later, &status);
+    check.settled(&first, &later, InputKind::Restart, marker, 1);
+}
+
+/// Delivers the instruction of `kind` that `task` causes, then resumes.
+///
+/// `marker` is the start of the line of its text that names this instruction.
+fn caused(
+    check: &mut Check,
+    kind: InputKind,
+    task: &str,
+    extra: &[&str],
+    limit: Duration,
+    marker: &str,
+) -> String {
+    let first = check.start(task, extra);
+    eprintln!("execution {first}");
+    let command = check.queued(&first, kind, limit);
+    check.delivered(&first, command);
+    let marker = check.line(command, marker);
+    check.succeeded(&first);
+    assert_eq!(check.commands_of(&first, kind), [command]);
+    check.taken_once("after the first execution", &check.session(&first), &marker);
+    let later = check.later(&first);
+    check.settled(&first, &later, kind, &marker, 1);
+    first
+}
+
+/// The result of a declared wait reaches the idle worker.
+fn wait(check: &mut Check) {
+    let reason = nonce("WAIT");
+    let task = format!(
+        "Call the agent_run_worker wait tool with reason exactly {reason} and timeout_seconds 20, \
+         then end your turn without writing anything else and without calling finish. When you \
+         are told that the wait ended, call the agent_run_worker finish tool with summary exactly DONE."
+    );
+    caused(
+        check,
+        InputKind::Wait,
+        &task,
+        &[],
+        STEP,
+        &format!("You were waiting for: {reason}"),
+    );
+}
+
+/// A health ping reaches a worker that stays idle without a wait source.
+fn health(check: &mut Check) {
+    let first = caused(
+        check,
+        InputKind::Health,
+        "Reply with the single word READY and end your turn. Do not call finish, wait or any other \
+         tool now. If you later receive an agent-run health challenge, call the agent_run_worker \
+         health_reply tool with its ping_id and state working, then call finish with summary exactly DONE.",
+        &["--idle-ping", "recover"],
+        // The ping is due after five minutes of idleness.
+        STEP * 3,
+        "Health challenge ",
+    );
+    eprintln!("health events: {:?}", check.live.events(&first));
+}
+
+/// The exit of a process the worker registered with `watch_process`.
+fn process(check: &mut Check) {
+    caused(
+        check,
+        InputKind::Process,
+        "Start the command `sleep 40` with your shell tool so that it keeps running after the call \
+         returns (a short yield time), and find its PID. Register that PID with the \
+         agent_run_worker watch_process tool, then end your turn without polling and without \
+         calling finish. When you are told that the process completed, call finish with summary \
+         exactly DONE.",
+        &[],
+        STEP,
+        "Watch: ",
+    );
+}
+
+/// The result of a background command that ends after its turn.
+fn native_job(check: &mut Check) {
+    let output = nonce("JOB");
+    let task = format!(
+        "Run `sleep 30; echo {output}` with your shell tool once, with a yield time of one second \
+         so that the call returns while the command still runs. Then end your turn at once, \
+         without polling and without calling finish. When you are told that the job completed, \
+         call the agent_run_worker finish tool with summary exactly DONE."
+    );
+    caused(
+        check,
+        InputKind::NativeJob,
+        &task,
+        &[],
+        STEP,
+        "agent-run/native-job-completed",
+    );
+}
+
+/// A `steer` while Bridge is stopped waits, then arrives once.
+fn bridge_down(check: &mut Check) {
+    let down = nonce("DOWN");
+    let first = check.start(
+        "Use your shell tool to run exactly this command once and wait until it has finished: \
+         touch tool-started; sleep 60; touch tool-finished\n\
+         After it has returned, call the agent_run_worker finish tool with summary exactly NONE, \
+         unless the orchestrator has sent you a later instruction; then follow that instruction.",
+        &[],
+    );
+    eprintln!("execution {first}");
+    let work = check.work.path().to_owned();
+    check.until("the tool call", &first, || {
+        work.join("tool-started").exists()
+    });
+    check.daemon.stop();
+    let command = check.steer(
+        &first,
+        &format!("When you call finish, set the summary to exactly {down} instead of NONE."),
+    );
+    check.until("the outage", &first, || {
+        check.receipt(&first, command)["waiting"] == "bridge_unavailable"
+    });
+    std::thread::sleep(QUIET);
+    let receipt = check.receipt(&first, command);
+    eprintln!("steer receipt while Bridge is stopped: {receipt}");
+    assert!(
+        receipt["state"] == "pending"
+            && receipt["result"].is_null()
+            && receipt["waiting"] == "bridge_unavailable",
+        "{receipt} {}",
+        check.evidence(&first)
+    );
+    let session = check.session(&first);
+    check.taken("while Bridge is stopped", &session, &down, 0);
+    check.daemon.restart();
+    check.delivered(&first, command);
+    assert!(
+        check
+            .succeeded(&first)
+            .split("\n\n")
+            .any(|paragraph| paragraph == down),
+        "{}",
+        check.evidence(&first)
+    );
+    check.taken_once("after Bridge returned", &session, &down);
+    let later = check.later(&first);
+    check.settled(&first, &later, InputKind::Steer, &down, 1);
+}
+
+/// A wait result that Bridge holds for a busy worker stays with its execution.
+fn held_resume(check: &mut Check) {
+    let reason = nonce("HELD");
+    let task = format!(
+        "First call the agent_run_worker wait tool with reason exactly {reason} and \
+         timeout_seconds 5. Do not end your turn after it: at once use your shell tool to run \
+         exactly `touch tool-started; sleep 90` and wait until it has finished. Then call the \
+         agent_run_worker finish tool with summary exactly DONE."
+    );
+    let first = check.start(&task, &[]);
+    eprintln!("execution {first}");
+    let command = check.queued(&first, InputKind::Wait, STEP);
+    check.until("custody at Bridge", &first, || {
+        check.frozen(command, "delivery.accepted") == "1"
+    });
+    std::thread::sleep(QUIET);
+    let receipt = check.receipt(&first, command);
+    eprintln!("held receipt: {receipt}");
+    assert!(
+        receipt["result"].is_null(),
+        "the wait result was not held: {receipt} {}",
+        check.evidence(&first)
+    );
+    let marker = check.line(command, &format!("You were waiting for: {reason}"));
+    check.live.cli(&["cancel", &first]);
+    check.live.terminal(&first, STEP);
+    let receipt = check.ended(&first, command);
+    assert!(
+        receipt["route"] == "bridge" && receipt["result"]["accepted"] == false,
+        "{receipt} {}",
+        check.evidence(&first)
+    );
+    let later = check.later(&first);
+    check.settled(&first, &later, InputKind::Wait, &marker, 0);
+}
+
+/// One scenario and the harnesses that can cause it; empty means all of them.
+type Scenario = (&'static str, &'static [HarnessId], fn(&mut Check));
+
+/// Every scenario, in the order `all` runs them.
+const SCENARIOS: [Scenario; 8] = [
+    ("steer", &[], steer),
+    ("restart", &[], restart),
+    ("wait", &[], wait),
+    ("bridge-down", &[], bridge_down),
+    ("held-resume", &[], held_resume),
+    ("health", &[], health),
+    ("process", &[HarnessId::Codex], process),
+    ("native-job", &[HarnessId::Codex], native_job),
+];
+
+/// The selected scenarios that `harness` can run.
+fn scenarios(harness: HarnessId) -> Vec<Scenario> {
+    let selected = std::env::var("AGENT_RUN_LIVE_SCENARIOS").unwrap_or_else(|_| "steer".into());
+    let supported = |scenario: &Scenario| scenario.1.is_empty() || scenario.1.contains(&harness);
+    if selected == "all" {
+        return SCENARIOS.into_iter().filter(supported).collect();
+    }
+    selected
+        .split(',')
+        .map(|name| {
+            *SCENARIOS
+                .iter()
+                .find(|scenario| scenario.0 == name && supported(scenario))
+                .unwrap_or_else(|| panic!("no scenario {name:?} for {}", harness.as_str()))
+        })
+        .collect()
+}
+
+/// The selected scenarios of one harness; all run, then the failed ones are named.
+fn check(release: &Path, harness: &dyn Fn() -> Target) {
+    let first = harness();
+    let name = first.harness.as_str();
+    eprintln!(
+        "live {name}: binary {}, model {}",
+        first.binary.display(),
+        first.model
+    );
+    let failed: Vec<&str> = scenarios(first.harness)
+        .into_iter()
+        .filter_map(|(scenario, _, run)| {
+            eprintln!("live {name}: scenario {scenario}");
+            let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&mut Check::new(release, harness()))
+            }));
+            let verdict = if passed.is_ok() { "PASS" } else { "FAIL" };
+            eprintln!("live {name}: {verdict} {scenario}");
+            passed.is_err().then_some(scenario)
+        })
+        .collect();
+    assert!(failed.is_empty(), "live {name}: failed {failed:?}");
+}
+
 /// Every selected harness takes each instruction through Bridge exactly once.
 #[test]
 #[ignore = "live check; needs Bridge binaries, a harness binary and model use"]
@@ -677,7 +1094,7 @@ fn bridge_delivers_instructions_into_a_real_harness() {
         !targets.is_empty(),
         "name a harness: AGENT_RUN_LIVE_OPENCODE, AGENT_RUN_LIVE_CLAUDE or AGENT_RUN_LIVE_CODEX"
     );
-    for target in targets {
-        check(&release, target);
+    for (index, _) in targets.iter().enumerate() {
+        check(&release, &|| self::targets().swap_remove(index));
     }
 }

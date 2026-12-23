@@ -73,19 +73,22 @@ pub(crate) fn setting(
 /// Fixes how instructions reach an execution and prepares its launch environment.
 ///
 /// Call after [`crate::native_owner::configure`], which leaves the owner socket
-/// settings only on launches that can have a carrier. The first launch records the
-/// route; a relaunch of the same execution keeps it whatever `setting` says.
+/// settings on launches with an ordinary carrier and returns, as `withheld`, those
+/// of a launch that may have one only on the Bridge route. They return to the
+/// environment only with that route. The first launch records the route; a
+/// relaunch of the same execution keeps it whatever `setting` says.
 pub(crate) async fn fix_route(
     store: &mut Persist,
     execution: &AgentId,
     setting: WorkerInput,
     managed: bool,
+    withheld: BTreeMap<String, String>,
     environment: &mut BTreeMap<String, String>,
 ) -> Result<Route> {
     let carrier = !managed
         && native_owner::SETTINGS
             .iter()
-            .all(|key| environment.contains_key(*key));
+            .all(|key| environment.contains_key(*key) || withheld.contains_key(*key));
     let route = match route(&store.conn, execution)? {
         Some(route) => route,
         None => {
@@ -101,6 +104,7 @@ pub(crate) async fn fix_route(
         }
     };
     if route == Route::Bridge && carrier {
+        environment.extend(withheld);
         environment.insert(
             native_owner::FEATURES.into(),
             native_owner::ACTIVE_INPUT.into(),
@@ -619,6 +623,11 @@ impl<'a> Pass<'a> {
             .map_err(|_| crate::Error::Runtime("worker address task failed".into()))??;
         Ok(match address {
             Some(address) => Ok(InputTarget { owner, address }),
+            // The owner is read from local files and no address has many causes,
+            // so only Bridge's own answer tells whether it is there.
+            None if self.call(bridge::answers).await?.is_none() => {
+                Err(InputWait::BridgeUnavailable)
+            }
             None => Err(InputWait::WaitingForSession),
         })
     }

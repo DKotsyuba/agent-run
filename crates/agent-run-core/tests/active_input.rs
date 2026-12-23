@@ -56,9 +56,14 @@ struct Rig {
 impl Rig {
     /// Starts the host and everything the supervisor prepares before its loop.
     async fn start(host: Host) -> Self {
+        Self::start_mode(host, true).await
+    }
+
+    /// Like [`Self::start`]; without `explicit_finish` the run ends with its turn.
+    async fn start_mode(host: Host, explicit_finish: bool) -> Self {
         let home = common::Home::new();
         let mut request = home.request();
-        request.explicit_finish = true;
+        request.explicit_finish = explicit_finish;
         let mut store = home.store();
         let (id, _) = store
             .admit(&request, &home.config, &json!({}), None)
@@ -309,7 +314,12 @@ impl Bridge {
 
     /// Delivers the event of `command` as Bridge does and returns the receipt.
     async fn deliver(&self, call: &str, command: i64, wake_only: bool) -> Value {
-        let mut stream = self.request(call, command, wake_only).await;
+        self.exchange(&self.event(call, command, wake_only)).await
+    }
+
+    /// Sends one request and returns its receipt.
+    async fn exchange(&self, request: &Request) -> Value {
+        let mut stream = self.send(request).await;
         let receipt = async {
             let length = stream.read_u32_le().await.expect("receipt") as usize;
             let mut bytes = vec![0; length];
@@ -323,7 +333,12 @@ impl Bridge {
 
     /// Sends the request of [`Self::deliver`] without waiting for its receipt.
     async fn request(&self, call: &str, command: i64, wake_only: bool) -> UnixStream {
-        let request = Request {
+        self.send(&self.event(call, command, wake_only)).await
+    }
+
+    /// Builds the request Bridge makes for the event of `command`.
+    fn event(&self, call: &str, command: i64, wake_only: bool) -> Request {
+        Request {
             thread_id: "s".into(),
             call_id: call.into(),
             text: format!("framed {command}"),
@@ -335,8 +350,12 @@ impl Bridge {
                 event_id: worker_input::event_id(&self.id, command),
                 scope: Some(worker_input::scope(&self.id)),
             }),
-        };
-        let bytes = serde_json::to_vec(&request).unwrap();
+        }
+    }
+
+    /// Writes one request to the owner socket.
+    async fn send(&self, request: &Request) -> UnixStream {
+        let bytes = serde_json::to_vec(request).unwrap();
         let mut stream = UnixStream::connect(&self.socket).await.unwrap();
         stream.write_u32_le(bytes.len() as u32).await.unwrap();
         stream.write_all(&bytes).await.unwrap();
@@ -498,6 +517,81 @@ async fn every_harness_takes_each_instruction_once() {
             .unwrap()
             .unwrap();
         assert_eq!(result.outcome.status, Status::Cancelled, "{host:?}");
+        rig.stop().await;
+    }
+}
+
+/// A run without an explicit finish takes a steer and a restart warning once each
+/// during its only turn, and nothing that another producer sends or that waits for
+/// an idle worker. The run then ends with its turn as on the direct route.
+#[tokio::test]
+async fn legacy_completion_takes_only_own_instructions_once() {
+    for host in [Host::Claude, Host::Codex] {
+        let mut rig = Rig::start_mode(host, false).await;
+        let result = rig
+            .run(false, async |bridge| {
+                bridge.working().await;
+                assert!(
+                    bridge
+                        .store()
+                        .worker_lifecycle_view(&bridge.id)
+                        .unwrap()
+                        .is_none()
+                );
+                let steer = bridge.steer("during the turn").await;
+                // Bridge has not seen the turn yet and asks for an idle worker.
+                let early = bridge.deliver("a", steer, true).await;
+                assert_eq!(early["reason"], "not_idle", "{host:?} {early}");
+                for (call, wake_only, source) in [
+                    ("peer-wake", true, None),
+                    ("peer-urgent", false, None),
+                    (
+                        "pool-urgent",
+                        false,
+                        Some(native_owner::Source {
+                            producer: "agent-pool".into(),
+                            event_id: "pool-message".into(),
+                            scope: None,
+                        }),
+                    ),
+                ] {
+                    let mut foreign = bridge.event(call, steer, wake_only);
+                    foreign.source = source;
+                    let refused = bridge.exchange(&foreign).await;
+                    assert_eq!(refused["state"], "known_unsent", "{host:?} {refused}");
+                    assert_eq!(refused["reason"], "not_idle", "{host:?} {refused}");
+                }
+                assert!(bridge.inputs().is_empty(), "{host:?}");
+
+                let first = bridge.deliver("b", steer, false).await;
+                assert_eq!(first["state"], taken(host), "{host:?} {first}");
+                let again = bridge.deliver("c", steer, false).await;
+                assert_eq!(again["state"], first["state"], "{host:?} {again}");
+                assert_eq!(again["native_id"], first["native_id"]);
+                let restart = bridge
+                    .instruct(json!({"text":"restarting","input_kind":"restart"}))
+                    .await;
+                let warned = bridge.deliver("d", restart, false).await;
+                assert_eq!(warned["state"], taken(host), "{host:?} {warned}");
+                assert_eq!(
+                    bridge.inputs(),
+                    [
+                        (format!("framed {steer}"), true),
+                        (format!("framed {restart}"), true)
+                    ],
+                    "{host:?}"
+                );
+                for command in [steer, restart] {
+                    assert_eq!(bridge.result(command)["accepted"], true, "{host:?}");
+                }
+                for turn in 1..=2 {
+                    std::fs::write(bridge.home.join(format!("end-{turn}")), "").unwrap();
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome.status, Status::Succeeded, "{host:?}");
         rig.stop().await;
     }
 }

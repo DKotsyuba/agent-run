@@ -1093,10 +1093,11 @@ impl crate::Store<'_> {
             Ok(found) => found,
             Err(over) => return Ok(over),
         };
+        // A run without an explicit finish has no lifecycle row and accepts no finish.
         let running: Option<bool> = tx
             .query_row(
                 "SELECT a.status='running' AND l.finish_json IS NULL FROM attempts t \
-                 JOIN agents a ON a.id=t.agent_id JOIN worker_lifecycle l ON l.attempt_id=t.id \
+                 JOIN agents a ON a.id=t.agent_id LEFT JOIN worker_lifecycle l ON l.attempt_id=t.id \
                  WHERE t.id=? AND t.agent_id=? AND t.ownership_active=1 AND t.finished_at IS NULL",
                 params![attempt, execution.as_str()],
                 |row| row.get(0),

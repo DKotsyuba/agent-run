@@ -692,7 +692,9 @@ integrity errors remain typed errors rather than fabricated observations.
 
 Observation requires a current owned explicit-finish attempt and unchanged
 supervisor/native process tokens and full-precision births before and after the
-Bridge SDK lookup. The supervisor records actual launch storage; the adapter
+Bridge SDK lookup. Agent Run also looks up a run without an explicit finish to
+deliver its own instructions; this surface keeps reporting `legacy_completion`.
+The supervisor records actual launch storage; the adapter
 records the session on its exact attempt. Parent notification bindings never
 identify workers. Restricted research/IPC roles, closing, cancelled and terminal
 executions cannot yield an address. A busy observed worker is not necessarily
@@ -905,6 +907,27 @@ the same answer with shared helpers.
 Context answers carry a bounded, opaque, session-bound cookie that Bridge stores
 in its last-delivered state. Run uses it only to resend changed active context
 and avoid repeating unrated reminders; a cookie for another session is ignored.
+
+The producer's cookie takes the place of the direct hook's stored receipt, and
+with it fed back both speak on the same turns with the same text, except that the
+producer also sends the active block again:
+
+- in a new context generation (compaction, a new `SessionStart`, a restarted
+  Bridge), where the earlier block may be gone from the model's context;
+- when an agent is active again, unchanged, after a prompt with nothing active
+  (a resumed lineage keeps its id and status). The direct hook stays silent
+  there, because it keeps the last block it showed.
+
+A `shadow` request carries no cookie, so a shadow producer repeats the block on
+every prompt while anything is active. A comparison with the direct hook then
+shows text "only in shadow" for each unchanged turn; that is not what `deliver`
+does. The first `deliver` prompt after the switch also sends the block once, even
+if the direct hook had already shown it.
+
+A binding answer above the request's `max_bytes` (a large batch with long names
+or many failures) keeps whole lines and ends each item with a count of the lines
+left out; it is `unavailable` only when not even the counts fit.
+
 `deliver` bindings and restart waits use the existing immutable hook-binding
 parsers and confirmation format. `shadow` performs no durable writes or
 mutations in either mode: context is read-only, bindings and restart waits are
@@ -934,6 +957,122 @@ it, whose `run.bind_error` item carries every failed binding
 and a restart wait that was not recorded. Without `--quiet`, and on the existing
 `hook context` and `hook bind` commands, payload handling, output, exit behavior
 and OpenCode transport support are unchanged.
+
+#### Switching a chat from the direct hooks to Bridge
+
+After the switch, `bridge-hook` delivers every text Run adds to a chat, and the
+one Run hook left in the harness binds without text. Keep that quiet hook: it
+binds while Bridge is stopped, and it is the only one that binds an agent started
+by a harness subagent, because the binding producer serves root sessions only.
+Running it beside the producer, in either order or at once, leaves one binding
+and one confirmation.
+
+Remove `agent-run hook context` and the `agent-run hook bind` without `--quiet`.
+Give the quiet hook and the producers the global options the direct hooks had
+(`--home`, or `--broker-socket` and `--broker-uid`). Below, `/ABS/bin` and
+`/ABS/c.sock` stand for the installed binaries and the Bridge channel socket, and
+`2` for a generation listed in Bridge's `deliver_generations`.
+
+A binding write may wait up to 30 seconds for the Run writer, so the quiet hook's
+timeout is above that.
+
+Claude Code, `settings.json`. The `bridge-hook` entries are the ones Bridge
+already has; they gain `--pull-gen 2` and must not have a matcher that leaves out
+the Run tools:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "/ABS/bin/bridge-hook /ABS/c.sock claude-code --pull-gen 2"}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "/ABS/bin/bridge-hook /ABS/c.sock claude-code --pull-gen 2"}]}
+    ],
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "/ABS/bin/bridge-hook /ABS/c.sock claude-code --pull-gen 2"}]},
+      {
+        "matcher": "^mcp__agent[-_]run__(start|resume|start_batch)$",
+        "hooks": [{"type": "command", "command": "/ABS/bin/agent-run hook bind --quiet --transport claude_uds", "timeout": 40}]
+      }
+    ]
+  }
+}
+```
+
+Codex, `$CODEX_HOME/hooks.json` (by default `~/.codex/hooks.json`). Codex skips a
+new or changed hook until you trust it with `/hooks`; until the quiet hook is
+trusted, only Bridge binds:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "/ABS/bin/bridge-hook /ABS/c.sock codex --pull-gen 2"}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "/ABS/bin/bridge-hook /ABS/c.sock codex --pull-gen 2"}]}
+    ],
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "/ABS/bin/bridge-hook /ABS/c.sock codex --pull-gen 2"}]},
+      {
+        "matcher": "^mcp__agent[-_]run__(start|resume|start_batch)$",
+        "hooks": [{"type": "command", "command": "/ABS/bin/agent-run hook bind --quiet --transport codex_queue", "timeout": 40}]
+      }
+    ]
+  }
+}
+```
+
+The two producers in Bridge's Pull configuration (Bridge 0.12.1 or later, which
+reads the receipt as Claude Code passes it; the rest of that file is Bridge's
+[configuration](https://github.com/DKotsyuba/agent-bridge/blob/main/docs/configuration.md)):
+
+```toml
+[[producer]]
+name = "agent-run"
+order = 20
+events = ["UserPromptSubmit"]
+fields = ["session_id", "hook_event_name", "turn_id"]
+deadline_ms = 2500
+max_bytes = 3500
+argv.claude-code = ["/ABS/bin/agent-run", "hook", "bridge-pull", "--transport", "claude_uds"]
+argv.codex = ["/ABS/bin/agent-run", "hook", "bridge-pull", "--transport", "codex_queue"]
+
+[[producer]]
+name = "agent-run-bind"
+order = 21
+events = ["PostToolUse"]
+roles = ["root"]
+tool_projection = "run_bind_v1"
+fields = ["session_id", "hook_event_name", "tool_name", "tool_use_id", "turn_id"]
+tools.claude-code = ["mcp__agent-run__start", "mcp__agent-run__resume", "mcp__agent-run__start_batch"]
+tools.codex = ["mcp__agent_run__start", "mcp__agent_run__resume", "mcp__agent_run__start_batch"]
+deadline_ms = 5000
+max_bytes = 4096
+argv.claude-code = ["/ABS/bin/agent-run", "hook", "bridge-pull", "--transport", "claude_uds"]
+argv.codex = ["/ABS/bin/agent-run", "hook", "bridge-pull", "--transport", "codex_queue"]
+```
+
+The tool names follow the name the MCP server has in that harness; list the ones
+it shows.
+
+With Bridge stopped:
+
+- The quiet hook still binds, and records a blocked start's restart wait, through
+  the Run broker. It prints `{}`.
+- Run adds nothing to the chat: no context, confirmation or binding failure.
+  `bridge-hook` itself still exits 0; the harness may show Bridge's own warning.
+- A completion stays queued and Run retries it (`bridge_unavailable`, the delay
+  growing to `delivery.retry_cap_seconds`, without an attempt limit by default);
+  it reaches the chat once Bridge is back. The notice lifetime
+  (`delivery.notice_ttl_seconds`, seven days by default) still applies.
+- A confirmation that was not given is not repeated later, and a binding that
+  failed is only in the Run log (`hook_bind_failed`). The context returns with
+  the first prompt after Bridge is back.
+
+With the Run broker stopped instead, the quiet hook logs the failure and the
+producer reports it to the chat as `run.bind_error`.
 
 For exact-payload qualification of `hook context`, set
 `AGENT_RUN_CONTEXT_TEST_BINARY` to the sealed candidate's `bin/agent-run`, then

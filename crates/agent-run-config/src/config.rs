@@ -323,6 +323,41 @@ pub struct OpenCodeBridgePlugin {
     pub package: PathBuf,
     /// Absolute credential-free bridge-hook executable, copied into the frozen home.
     pub hook_command: PathBuf,
+    /// Lets Bridge add context to completed tool results and admitted prompts.
+    /// Absence keeps the plugin observing only and is not serialized, which keeps
+    /// earlier snapshot digests. Set it only when `hook_command` confirms the
+    /// context reply: an earlier hook holds every completed tool call until
+    /// `timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<OpenCodeBridgeInject>,
+}
+
+/// The Bridge OpenCode plugin's `inject` option.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCodeBridgeInject {
+    /// Native hook timeout, [`Self::TIMEOUT_MS`]; the plugin holds a tool result
+    /// or prompt at most this long.
+    pub timeout_ms: u32,
+    /// Hook-set generation of the Bridge Pull configuration. Without it only
+    /// messages that Bridge queued are added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_generation: Option<u64>,
+}
+
+impl OpenCodeBridgeInject {
+    /// Accepted `timeout_ms`, the plugin's own bounds.
+    pub const TIMEOUT_MS: std::ops::RangeInclusive<u32> = 1600..=600_000;
+    /// Largest generation the plugin reads exactly (a JavaScript safe integer).
+    pub const MAX_PULL_GENERATION: u64 = (1 << 53) - 1;
+
+    /// Whether the plugin accepts both values; it refuses to load otherwise.
+    fn is_valid(&self) -> bool {
+        Self::TIMEOUT_MS.contains(&self.timeout_ms)
+            && self
+                .pull_generation
+                .is_none_or(|generation| generation <= Self::MAX_PULL_GENERATION)
+    }
 }
 
 impl BridgeDelivery {
@@ -354,7 +389,12 @@ impl BridgeDelivery {
                     || stores.claude_code.is_none() && stores.codex.is_none()
             })
             || self.opencode_plugin.as_ref().is_some_and(|component| {
-                !component.package.is_absolute() || !component.hook_command.is_absolute()
+                !component.package.is_absolute()
+                    || !component.hook_command.is_absolute()
+                    || component
+                        .inject
+                        .as_ref()
+                        .is_some_and(|inject| !inject.is_valid())
             })
             || std::iter::once(&self.host_id)
                 .chain(self.codex_store.iter())
@@ -1126,6 +1166,50 @@ codex_store = 'main'
         bridge.validate().unwrap();
         assert_eq!(bridge.worker_input, WorkerInput::Bridge);
         assert!(toml::from_str::<BridgeDelivery>(&format!("{base}worker_input = 'auto'")).is_err());
+    }
+
+    /// Context delivery is off and invisible in snapshots unless configured, and
+    /// refuses the values the Bridge plugin would refuse to load with.
+    #[test]
+    fn opencode_inject_is_optional_and_bounded() {
+        let base = "
+registration_socket = '/bridge/registration.sock'
+core_socket = '/bridge/core.sock'
+token_file = '/protected/delivery-token'
+host_id = 'dobi'
+opencode_store = 'main'
+[opencode_plugin]
+package = '/bridge/plugins/opencode'
+hook_command = '/bridge/bin/bridge-hook'
+";
+        let bridge: BridgeDelivery = toml::from_str(base).unwrap();
+        bridge.validate().unwrap();
+        let stored = serde_json::to_value(&bridge).unwrap();
+        assert!(stored["opencode_plugin"].get("inject").is_none());
+
+        for (inject, valid) in [
+            ("{ timeout_ms = 1600 }", true),
+            ("{ timeout_ms = 600000, pull_generation = 0 }", true),
+            (
+                "{ timeout_ms = 15000, pull_generation = 9007199254740991 }",
+                true,
+            ),
+            ("{ timeout_ms = 1599 }", false),
+            ("{ timeout_ms = 600001 }", false),
+            (
+                "{ timeout_ms = 15000, pull_generation = 9007199254740992 }",
+                false,
+            ),
+            ("{ pull_generation = 2 }", false),
+            ("{ timeout_ms = 15000, generation = 2 }", false),
+        ] {
+            let parsed = toml::from_str::<BridgeDelivery>(&format!("{base}inject = {inject}"));
+            assert_eq!(
+                parsed.is_ok_and(|bridge| bridge.validate().is_ok()),
+                valid,
+                "{inject}"
+            );
+        }
     }
 
     /// Accept the operator's TOML shape and apply existing namespace validation to overrides.

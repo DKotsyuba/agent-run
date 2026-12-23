@@ -15,30 +15,41 @@ use std::collections::BTreeMap;
 
 /// Strip retired build qualifiers and inherited owner features from every launch and remove owner settings for one-shot, restricted or unsupported launches.
 /// A launch whose loop takes active input sets [`native_owner::FEATURES`] afterwards.
+///
+/// Returns the owner settings taken from a launch without an explicit finish that
+/// is otherwise supported. Such a launch may have an owner socket only for Agent
+/// Run's own instructions, so only the Bridge input route gives them back.
+/// Restricted and unsupported launches return nothing.
 pub fn configure(
     environment: &mut BTreeMap<String, String>,
     record: &Record,
     role: &Profile,
     supported: bool,
-) {
+) -> BTreeMap<String, String> {
     for key in native_owner::RETIRED_SETTINGS {
         environment.remove(key);
     }
     environment.remove(native_owner::FEATURES);
-    if !supported
-        || !record.request.explicit_finish
+    let restricted = !supported
         || role.research_tools_only()
         || role
             .required_constraints
             .contains(&Constraint::UnixIpcIsolation)
         || role
             .required_constraints
-            .contains(&Constraint::McpIpcIsolation)
-    {
-        for key in native_owner::SETTINGS {
-            environment.remove(key);
-        }
-        environment.remove(native_owner::LOCATOR);
+            .contains(&Constraint::McpIpcIsolation);
+    if !restricted && record.request.explicit_finish {
+        return BTreeMap::new();
+    }
+    environment.remove(native_owner::LOCATOR);
+    let withheld = native_owner::SETTINGS
+        .into_iter()
+        .filter_map(|key| environment.remove_entry(key))
+        .collect();
+    if restricted {
+        BTreeMap::new()
+    } else {
+        withheld
     }
 }
 /// Refuse before effect unless the same owned child/session and original logical admission are still live and, for a wake, positively idle.
@@ -216,6 +227,10 @@ pub enum InputEnd<'a> {
 /// The caller must have no other owner write in progress. A recorded start
 /// without a result is then left over, for example because the store's answer
 /// was lost, and ends here as possibly delivered.
+///
+/// A run without an explicit finish takes only Agent Run's own instructions. Any
+/// other input is answered `not_idle`, which Bridge defers without an effect: such
+/// a run has no idle phase, and a foreign message must not extend its only task.
 pub async fn begin_input(
     process: &mut Process,
     store: &mut Persist,
@@ -234,6 +249,7 @@ pub async fn begin_input(
             }
             Some(source)
         }
+        _ if !record.request.explicit_finish => return unsent("not_idle"),
         _ => None,
     };
     let mut handed = None;

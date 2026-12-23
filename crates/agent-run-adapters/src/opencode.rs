@@ -321,11 +321,15 @@ pub fn render(
         );
     }
     let mut plugins: Vec<Value> = projection
-        .map(|(_, channel, directory)| {
-            json!({
-                "package":home.join("bridge-opencode/plugin"),
-                "options":{"channel":channel,"hookCommand":home.join("bridge-opencode/bridge-hook"),"contextDirectory":directory,"mcpServers":native_servers}
-            })
+        .map(|(component, channel, directory)| {
+            let mut options = json!({"channel":channel,"hookCommand":home.join("bridge-opencode/bridge-hook"),"contextDirectory":directory,"mcpServers":native_servers});
+            if let Some(inject) = &component.inject {
+                options["inject"] = json!({"timeoutMs":inject.timeout_ms});
+                if let Some(generation) = inject.pull_generation {
+                    options["inject"]["pullGeneration"] = json!(generation);
+                }
+            }
+            json!({"package":home.join("bridge-opencode/plugin"),"options":options})
         })
         .into_iter()
         .collect();
@@ -1004,6 +1008,24 @@ mod tests {
             );
         }
         profile.required_constraints.clear();
+        // Context delivery is added only when configured.
+        assert!(projected["plugins"][0]["options"].get("inject").is_none());
+        for (pull_generation, expected) in [
+            (None, json!({"timeoutMs":15000})),
+            (Some(2), json!({"timeoutMs":15000,"pullGeneration":2})),
+        ] {
+            let bridge = config.delivery.bridge.as_mut().unwrap();
+            bridge.opencode_plugin.as_mut().unwrap().inject =
+                Some(agent_run_config::config::OpenCodeBridgeInject {
+                    timeout_ms: 15000,
+                    pull_generation,
+                });
+            let injecting = render(&config, &runtime, &profile, Path::new("/native"), true);
+            assert_eq!(
+                injecting.unwrap()["plugins"][0]["options"]["inject"],
+                expected
+            );
+        }
         runtime.plugins.push("/source/agent-lsp".into());
         runtime.plugins.push("/source/plain".into());
         runtime.plugin_options.insert(

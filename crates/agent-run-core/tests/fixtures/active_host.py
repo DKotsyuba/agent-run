@@ -109,13 +109,21 @@ def turns(ended):
 
 
 def claude():
+    replayed = None
+
     def replay(frame):
+        nonlocal replayed
         if fault() != "silent":
+            replayed = frame["uuid"]
             emit({**frame, "isReplay": True, "session_id": "s"})
 
     def ended(_):
+        """Names the turn's last replayed input, as Claude does."""
+        nonlocal replayed
         emit({"type": "result", "subtype": "success", "is_error": False,
-              "session_id": "s", "result": "NOT_A_FINISH", "usage": {}})
+              "session_id": "s", "result": "NOT_A_FINISH", "usage": {},
+              "user_message_uuid": replayed})
+        replayed = None
         if queued:
             begin()
             for frame in queued:
