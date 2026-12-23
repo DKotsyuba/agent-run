@@ -74,6 +74,11 @@ struct Worker {
 impl Worker {
     /// Admits a run, starts its host and prepares what the supervisor prepares.
     async fn start(daemon: &Daemon, host: Host) -> Self {
+        Self::start_mode(daemon, host, true).await
+    }
+
+    /// Like [`Self::start`]; without `explicit_finish` the run ends with its turn.
+    async fn start_mode(daemon: &Daemon, host: Host, explicit_finish: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
         agent_run_store::fixture::initialize(&root).unwrap();
@@ -138,7 +143,7 @@ impl Worker {
         let process = Process::spawn(&plan.launch).unwrap();
         let leader = process.owner.leader.clone().unwrap();
 
-        let (mut store, admitted) = admit(&root, "fixture", family);
+        let (mut store, admitted) = admit(&root, "fixture", family, explicit_finish);
         let id = admitted.agent_id.clone();
         record_native(
             &mut store,
@@ -725,6 +730,47 @@ fn every_harness_through_a_real_bridge() {
             dead_supervisor(&daemon(), host).await;
             eprintln!("joint: {host:?} Bridge stopped");
             bridge_down(&mut daemon(), host).await;
+        }
+    });
+}
+
+/// A run without an explicit finish gets its two instruction kinds through a real
+/// Bridge exactly once during its only turn, and still ends with that turn.
+#[test]
+#[ignore = "needs real Agent Bridge binaries in AGENT_RUN_JOINT_BRIDGE"]
+fn legacy_completion_through_a_real_bridge() {
+    block_on(async {
+        for host in [Host::Claude, Host::Codex] {
+            eprintln!("joint: {host:?} legacy completion");
+            let daemon = daemon();
+            let mut worker = Worker::start_mode(&daemon, host, false).await;
+            let log = daemon.state.path().join("daemon.log");
+            let result = worker
+                .run(log, false, async |driver| {
+                    driver.working().await;
+                    let steer = driver.steer("MARK-steer");
+                    let row = driver.delivered(steer, "MARK-steer").await;
+                    assert_eq!(row["active"], true, "{}", driver.evidence());
+                    let restart =
+                        driver.enqueue(json!({"text":"MARK-restart","input_kind":"restart"}));
+                    let row = driver.delivered(restart, "MARK-restart").await;
+                    assert_eq!(row["active"], true, "{}", driver.evidence());
+                    driver.publish(steer, None).unwrap();
+                    tokio::time::sleep(QUIET).await;
+                    assert_eq!(driver.taken("MARK-steer").len(), 1, "{}", driver.evidence());
+                    for turn in 1..=2 {
+                        fs::write(driver.home.join(format!("end-{turn}")), "").unwrap();
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{host:?}: {error}"));
+            assert_eq!(
+                result.outcome.status,
+                agent_run_domain::domain::Status::Succeeded,
+                "{host:?}"
+            );
+            worker.stop().await;
         }
     });
 }

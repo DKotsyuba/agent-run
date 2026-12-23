@@ -419,6 +419,44 @@ fn payload_names_the_subject() {
     assert!(worker_input::subject(&json!({"input_kind":"other"})).is_err());
 }
 
+/// A run without an explicit finish has no lifecycle row; its instruction is
+/// written once all the same, and not after a cancellation.
+#[test]
+fn legacy_completion_starts_a_write_once() {
+    for cancelled in [false, true] {
+        let home = common::Home::new();
+        let mut store = home.store();
+        let mut request = home.request();
+        request.explicit_finish = false;
+        let (id, _) = store
+            .admit(&request, &home.config, &json!({}), None)
+            .unwrap();
+        store
+            .event(&id, worker_input::ROUTE_EVENT, &json!({"route":"bridge"}))
+            .unwrap();
+        run(&mut store, &id, ATTEMPT);
+        assert!(store.worker_lifecycle_view(&id).unwrap().is_none());
+        let command = handed(&mut store, &id, "go on");
+        let event = event_id(&id, command);
+        if cancelled {
+            store.enqueue(&id, "cancel", &json!({})).unwrap();
+        }
+        let mut start = || {
+            store
+                .begin_command_write(&id, ATTEMPT, &event, None)
+                .unwrap()
+        };
+        if cancelled {
+            let reason = WriteRefusal::Cancelled;
+            assert_eq!(start(), WriteStart::Refused { reason });
+        } else {
+            let command_id = command;
+            assert_eq!(start(), WriteStart::Started { command_id });
+            assert_eq!(start(), WriteStart::Interrupted { command_id });
+        }
+    }
+}
+
 /// Events of another execution, scope, attempt or command are refused before
 /// anything is recorded, so an old instruction cannot reach a resumed worker.
 #[test]

@@ -81,19 +81,31 @@ fn alive(snapshot: &Snapshot) -> bool {
         && supervisor.token == snapshot.supervisor_token
 }
 
+/// What an address is looked up for.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    /// The public observation, which reports explicit-finish runs only.
+    Observe,
+    /// Agent Run's own instructions, which also reach runs without an explicit finish.
+    Instruct,
+}
+
 /// Reads only the selected execution and its sole current owned attempt.
 /// Missing historical evidence is unknown; malformed durable evidence is a typed
 /// integrity error. Terminal, cancellation and accepted finish prevent lookup.
+/// A run without an explicit finish has no lifecycle; only [`Purpose::Instruct`]
+/// looks it up.
 fn capture(
     store: &Store,
     id: &AgentId,
+    purpose: Purpose,
 ) -> Result<(Record, std::result::Result<Snapshot, Communication>)> {
     let row = store.get(id)?;
     let refusal = if row.status.terminal() || row.finished_at.is_some() {
         Some(unknown(UnknownReason::Terminal))
     } else if row.status == Status::Cancelling || store.cancel_pending(id)? {
         Some(unknown(UnknownReason::Cancelled))
-    } else if !row.request.explicit_finish {
+    } else if !row.request.explicit_finish && purpose == Purpose::Observe {
         Some(unsupported(UnsupportedReason::LegacyCompletion))
     } else if row.request.required_constraints.iter().any(|constraint| {
         matches!(
@@ -122,7 +134,11 @@ fn capture(
     if lifecycle.as_deref() == Some("closing") {
         return Ok((row, Err(unknown(UnknownReason::Closing))));
     }
-    if !matches!(lifecycle.as_deref(), Some("running" | "idle")) {
+    let live = match lifecycle.as_deref() {
+        Some(phase) => matches!(phase, "running" | "idle"),
+        None => !row.request.explicit_finish,
+    };
+    if !live {
         return Ok((row, Err(unknown(UnknownReason::Unavailable))));
     }
     let native: NativeIntegration = serde_json::from_str(&native)
@@ -217,7 +233,7 @@ impl Service {
             Some(sequence) => agent_identity::resolve_sequence(&store, agent_id, sequence)?,
             None => agent_identity::resolve(&store, agent_id, None)?,
         };
-        let (row, communication) = self.observe(&store, &selected.id)?;
+        let (row, communication) = self.observe(&store, &selected.id, Purpose::Observe)?;
         self.integration_result(&store, &row, communication)
     }
 
@@ -226,16 +242,23 @@ impl Service {
     /// know yet, an unreachable Bridge or an ended worker. Blocks on socket I/O.
     pub(crate) fn worker_address(&self, execution: &AgentId) -> Result<Option<String>> {
         let store = Store::open(&self.home)?;
-        Ok(match self.observe(&store, execution)?.1 {
-            Communication::Observed { address, .. } => Some(address),
-            _ => None,
-        })
+        Ok(
+            match self.observe(&store, execution, Purpose::Instruct)?.1 {
+                Communication::Observed { address, .. } => Some(address),
+                _ => None,
+            },
+        )
     }
 
     /// Asks Bridge for one execution's address between two identical local
     /// snapshots, so a replaced process or session never gets an older address.
-    fn observe(&self, store: &Store, id: &AgentId) -> Result<(Record, Communication)> {
-        let (row, before) = capture(store, id)?;
+    fn observe(
+        &self,
+        store: &Store,
+        id: &AgentId,
+        purpose: Purpose,
+    ) -> Result<(Record, Communication)> {
+        let (row, before) = capture(store, id, purpose)?;
         let before = match before {
             Ok(value) => value,
             Err(refusal) => return Ok((row, refusal)),
@@ -251,7 +274,7 @@ impl Service {
             Ok((client, _)) => {
                 // Credential/config I/O cannot make an earlier local snapshot
                 // authoritative: check the same tuple immediately before lookup.
-                let (current, checked) = capture(store, id)?;
+                let (current, checked) = capture(store, id, purpose)?;
                 match checked {
                     Ok(checked) if checked == before => {}
                     Ok(_) => {
@@ -312,7 +335,7 @@ impl Service {
             }
             Err(_) => unknown(UnknownReason::Unavailable),
         };
-        let (row, after) = capture(store, id)?;
+        let (row, after) = capture(store, id, purpose)?;
         let communication = match after {
             Ok(after) if before == after => communication,
             Ok(_) => unknown(UnknownReason::IdentityChanged),
@@ -363,13 +386,14 @@ pub(crate) mod tests {
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// Registers the synthetic account of `family` and admits one explicit-finish
-    /// run of `model` on provider `p` of the configuration already written to
-    /// `home`.
+    /// Registers the synthetic account of `family` and admits one run of `model` on
+    /// provider `p` of the configuration already written to `home`. Without
+    /// `explicit_finish` the run ends with its first turn.
     pub(crate) fn admit(
         home: &std::path::Path,
         model: &str,
         family: &str,
+        explicit_finish: bool,
     ) -> (
         Store<'static>,
         agent_run_store::provider_admission::ProviderAdmission,
@@ -387,7 +411,7 @@ pub(crate) mod tests {
         let catalog = config
             .resolve_catalog(store.list_accounts().unwrap())
             .unwrap();
-        let mut request: ProviderStartRequest = serde_json::from_value(json!({"provider":"p","model":model,"profile":"code","task":"fixture","workdir":home,"request_id":"fixture"})).unwrap();
+        let mut request: ProviderStartRequest = serde_json::from_value(json!({"provider":"p","model":model,"profile":"code","task":"fixture","workdir":home,"request_id":"fixture","explicit_finish":explicit_finish})).unwrap();
         request.validate().unwrap();
         let prepared =
             crate::service::prepare_provider(&config, &revision, &catalog, request).unwrap();
@@ -496,13 +520,18 @@ pub(crate) mod tests {
         /// Builds a valid frozen role/admission and records native evidence through
         /// supported store operations, with this test process as its supervisor.
         pub(crate) fn new() -> Self {
+            Self::with_mode(true)
+        }
+
+        /// Like [`Self::new`] with the completion mode of the run.
+        fn with_mode(explicit_finish: bool) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().canonicalize().unwrap();
             agent_run_store::fixture::initialize(&home).unwrap();
             fs::create_dir_all(home.join("profiles")).unwrap();
             fs::write(home.join("profiles/code.md"), "+++\nrevision='1'\nwrite=true\nnetwork=false\nallow_external_read_roots=false\nskills=[]\nmcp=[]\nrequired_constraints=[]\n+++\nCode.\n").unwrap();
             fs::write(home.join("config.toml"), format!("schema_version=2\n[harnesses.codex]\nbinary='/usr/bin/true'\nhome='{h}/codex'\n[harnesses.claude-code]\nbinary='/usr/bin/true'\nhome='{h}/claude'\n[providers.p]\nharness='claude-code'\nconnection={{kind='custom',endpoint='https://example.invalid/api',protocol='messages'}}\nauth_family='anthropic'\nlimits_source='none'\n[[providers.p.models]]\nid='model'\n[[providers.p.bindings]]\nlabel='test'\naccount='test-account'\n", h=home.display())).unwrap();
-            let (mut store, admitted) = admit(&home, "model", "anthropic");
+            let (mut store, admitted) = admit(&home, "model", "anthropic", explicit_finish);
             let child = Command::new("/bin/sleep")
                 .arg("60")
                 .process_group(0)
@@ -819,6 +848,40 @@ pub(crate) mod tests {
                 Err(Error::Validation(_))
             ));
         }
+    }
+
+    /// Run finds the address of a run without an explicit finish for its own
+    /// instructions, while the public observation still reports none. A restricted
+    /// role has no address for either.
+    #[tokio::test]
+    async fn legacy_worker_address_serves_only_own_instructions() {
+        let fixture = Fixture::with_mode(false);
+        let store = fixture.store();
+        assert!(store.worker_lifecycle_view(&fixture.id).unwrap().is_none());
+        let task = fixture.bridge(|_, _| Ok(resolved()));
+        let address = async || {
+            let (service, id) = (fixture.service.clone(), fixture.id.clone());
+            tokio::task::spawn_blocking(move || service.worker_address(&id))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            address().await.as_deref(),
+            Some("local/claude-code/worker-private/native-session")
+        );
+        bridge_finished(task).await;
+        let value = fixture
+            .service
+            .agent_integration(fixture.id.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            value["communication"],
+            json!({"state":"unsupported","reason":"legacy_completion"})
+        );
+        store.conn.execute("UPDATE agents SET request_json=json_set(request_json,'$.required_constraints',json('[\"research_tools_only\"]'))", []).unwrap();
+        assert_eq!(address().await, None);
     }
 
     /// Restricted/legacy/cancelled/closing/terminal executions do not contact

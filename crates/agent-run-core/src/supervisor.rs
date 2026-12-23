@@ -2287,7 +2287,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
                 | crate::config::Adapter::Claude
                 | crate::config::Adapter::OpenCode
         );
-        crate::native_owner::configure(
+        let withheld = crate::native_owner::configure(
             &mut planned.launch.environment,
             &row,
             &planned.profile,
@@ -2305,6 +2305,7 @@ async fn execute_provider(home: &Path, id: &AgentId, store: &mut Persist) -> Res
             id,
             input_setting,
             managed_selection.is_some(),
+            withheld,
             &mut planned.launch.environment,
         )
         .await?;

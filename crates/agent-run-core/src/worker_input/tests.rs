@@ -1511,6 +1511,7 @@ fn launch_fixes_one_route() {
                     &fixture.id,
                     setting,
                     managed,
+                    BTreeMap::new(),
                     &mut environment,
                 )
                 .await
@@ -1528,6 +1529,73 @@ fn launch_fixes_one_route() {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(recorded, [expected.as_str()]);
+    }
+}
+
+/// The owner settings withheld from a launch without an explicit finish return to
+/// it only with the Bridge route. An execution that already recorded another route
+/// keeps it and gets none of them.
+#[test]
+fn withheld_owner_settings_return_only_with_the_bridge_route() {
+    let settings: BTreeMap<String, String> = native_owner::SETTINGS
+        .map(|key| (key.into(), "/configured".into()))
+        .into();
+    let mut bridged = settings.clone();
+    bridged.insert(
+        native_owner::FEATURES.into(),
+        native_owner::ACTIVE_INPUT.into(),
+    );
+    let none = BTreeMap::new();
+    for (recorded, setting, expected, environment) in [
+        (None, WorkerInput::Bridge, Route::Bridge, &bridged),
+        (None, WorkerInput::Direct, Route::Direct, &none),
+        (
+            Some(Route::DirectNoCarrier),
+            WorkerInput::Bridge,
+            Route::DirectNoCarrier,
+            &none,
+        ),
+        (
+            Some(Route::Bridge),
+            WorkerInput::Direct,
+            Route::Bridge,
+            &bridged,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let prep = prepare_supervisor(&mut store, &fixture.id);
+        store
+            .conn
+            .execute("UPDATE agents SET status='starting'", [])
+            .unwrap();
+        if let Some(route) = recorded {
+            store
+                .event(
+                    &fixture.id,
+                    worker_input::ROUTE_EVENT,
+                    &json!({"route":route.as_str()}),
+                )
+                .unwrap();
+        }
+        let home = fixture.temp.path();
+        block_on(async {
+            let writer = Harness::start(home);
+            let mut persist = writer.supervisor(home, prep, &fixture.id).await;
+            let mut launch = BTreeMap::new();
+            let route = fix_route(
+                &mut persist,
+                &fixture.id,
+                setting,
+                false,
+                settings.clone(),
+                &mut launch,
+            )
+            .await
+            .unwrap();
+            assert_eq!(route, expected);
+            assert_eq!(&launch, environment, "{recorded:?} {setting:?}");
+        });
     }
 }
 

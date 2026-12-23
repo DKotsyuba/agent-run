@@ -1454,14 +1454,18 @@ async fn provider_start_completes_one_owned_fake_engine_attempt() {
 
 /// The supervisor fixes the input route at launch. A Bridge launch hands a steer
 /// over instead of writing it, and a launch without an owner socket, or with the
-/// default setting, writes it itself.
+/// default setting, writes it itself. A run without an explicit finish follows the
+/// same rule.
 #[tokio::test]
 async fn provider_supervisor_fixes_the_worker_input_route() {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-    for (setting, owner, route) in [
-        ("direct", true, "direct"),
-        ("bridge", false, "direct_no_carrier"),
-        ("bridge", true, "bridge"),
+    for (setting, owner, explicit_finish, route) in [
+        ("direct", true, true, "direct"),
+        ("bridge", false, true, "direct_no_carrier"),
+        ("bridge", true, true, "bridge"),
+        ("direct", true, false, "direct"),
+        ("bridge", false, false, "direct_no_carrier"),
+        ("bridge", true, false, "bridge"),
     ] {
         let (_temp, home) = home();
         let bridge = home.join("b");
@@ -1491,7 +1495,7 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
         let _cleanup = ServiceProcesses(home.clone());
         let service = fixture_service(home.clone()).await;
         let mut request = request(&home);
-        request.explicit_finish = true;
+        request.explicit_finish = explicit_finish;
         request.task = "fixture:hang".into();
         let admitted = service
             .admit_provider_trusted(request, candidates(committed(&home)))
@@ -1533,6 +1537,12 @@ async fn provider_supervisor_fixes_the_worker_input_route() {
             "{setting}"
         );
         read("SELECT status FROM agents WHERE id=? AND status='running'").await;
+        // The default route binds an owner socket only for explicit-finish runs.
+        assert_eq!(
+            fs::read_dir(&owners).unwrap().count(),
+            usize::from(owner && (explicit_finish || route == "bridge")),
+            "{setting} {explicit_finish}"
+        );
         store_of(&home)
             .enqueue(&id, "steer", &serde_json::json!({"text":"go on"}))
             .unwrap();

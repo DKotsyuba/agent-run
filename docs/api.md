@@ -692,7 +692,9 @@ integrity errors remain typed errors rather than fabricated observations.
 
 Observation requires a current owned explicit-finish attempt and unchanged
 supervisor/native process tokens and full-precision births before and after the
-Bridge SDK lookup. The supervisor records actual launch storage; the adapter
+Bridge SDK lookup. Agent Run also looks up a run without an explicit finish to
+deliver its own instructions; this surface keeps reporting `legacy_completion`.
+The supervisor records actual launch storage; the adapter
 records the session on its exact attempt. Parent notification bindings never
 identify workers. Restricted research/IPC roles, closing, cancelled and terminal
 executions cannot yield an address. A busy observed worker is not necessarily

@@ -116,7 +116,8 @@ that accepts Bridge input during an active turn: one whose recorded route is
 `bridge`. Selecting `delivery.bridge.worker_input = "bridge"` needs
 `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY` in the harness
 environment; a launch without them records `direct_no_carrier` and keeps the
-supervisor's own writes. See
+supervisor's own writes. A launch without an explicit finish has these variables
+only on the `bridge` route. See
 [Instructions through Bridge](architecture.md#instructions-through-bridge).
 
 Before this change both harnesses inherited the worker capability in their own
