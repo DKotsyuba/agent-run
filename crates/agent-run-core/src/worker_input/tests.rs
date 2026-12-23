@@ -1512,6 +1512,7 @@ fn launch_fixes_one_route() {
                     setting,
                     managed,
                     BTreeMap::new(),
+                    None,
                     &mut environment,
                 )
                 .await
@@ -1529,6 +1530,59 @@ fn launch_fixes_one_route() {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(recorded, [expected.as_str()]);
+    }
+}
+
+/// A launch whose session the supervisor would register needs Bridge's offer once:
+/// without it the route is `direct_no_carrier`, and a recorded route stays without
+/// another question. The environment gets nothing either way.
+#[test]
+fn a_supervised_launch_needs_an_offer_only_once() {
+    let session = supervised_session::Settings {
+        channel: "/absent/channel".into(),
+        directory: "/absent".into(),
+        harness: agent_run_domain::HarnessId::Codex,
+        producer_uid: 7,
+    };
+    for (recorded, setting, expected) in [
+        (None, WorkerInput::Bridge, Route::DirectNoCarrier),
+        (None, WorkerInput::Direct, Route::Direct),
+        (Some(Route::Bridge), WorkerInput::Bridge, Route::Bridge),
+        (Some(Route::Bridge), WorkerInput::Direct, Route::Bridge),
+        (Some(Route::Direct), WorkerInput::Bridge, Route::Direct),
+    ] {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let prep = prepare_supervisor(&mut store, &fixture.id);
+        store
+            .conn
+            .execute("UPDATE agents SET status='starting'", [])
+            .unwrap();
+        if let Some(route) = recorded {
+            let data = json!({"route":route.as_str()});
+            store
+                .event(&fixture.id, worker_input::ROUTE_EVENT, &data)
+                .unwrap();
+        }
+        let home = fixture.temp.path();
+        block_on(async {
+            let writer = Harness::start(home);
+            let mut persist = writer.supervisor(home, prep, &fixture.id).await;
+            let mut launch = BTreeMap::new();
+            let route = fix_route(
+                &mut persist,
+                &fixture.id,
+                setting,
+                false,
+                BTreeMap::new(),
+                Some(&session),
+                &mut launch,
+            )
+            .await
+            .unwrap();
+            assert_eq!(route, expected, "{recorded:?} {setting:?}");
+            assert!(launch.is_empty());
+        });
     }
 }
 
@@ -1589,6 +1643,7 @@ fn withheld_owner_settings_return_only_with_the_bridge_route() {
                 setting,
                 false,
                 settings.clone(),
+                None,
                 &mut launch,
             )
             .await

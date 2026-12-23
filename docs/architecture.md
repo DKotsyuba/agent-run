@@ -319,10 +319,10 @@ a launch that cannot read it, use the setting of the admission, which
 route in one `worker_input_route` event, and a relaunch of the same execution
 keeps it. With `"bridge"` selected, a launch without an
 owner socket for running turns stays on the direct route and records
-`direct_no_carrier`: research-only roles, managed attempts, and harness
-environments without the native owner settings; see
-[Launches without a carrier](#launches-without-a-carrier). Such a launch never
-moves to Bridge later.
+`direct_no_carrier`: harness environments without the native owner settings, and
+research-only roles and managed attempts when Bridge does not register supervised
+sessions; see [Launches without a carrier](#launches-without-a-carrier). Such a
+launch never moves to Bridge later.
 
 On the `bridge` input route the supervisor never writes a claimed instruction
 itself, also while Bridge is down. It freezes the event in the command's
@@ -400,14 +400,15 @@ never needs access from inside a worker. The socket is private to the user, and
 the supervisor serves only the process that currently answers on the Bridge
 channel; a worker that connects to it gets no answer. Bridge has two more needs,
 and these decide the classes below: it must know the session and whether a turn
-runs, which it learns from hooks inside the harness, and it reads the socket path
-from the harness environment.
+runs, and it must know the socket. An ordinary harness tells it through its hooks
+and its environment. For a home without hooks the supervisor
+[tells it](#supervised-sessions).
 
-| Launch class | Instructions | Decision |
+| Launch class | Instructions | Route with `worker_input = "bridge"` |
 | --- | --- | --- |
 | Without an explicit finish | steer, restart | `bridge` |
-| Research-only | steer, restart, health; native job on Codex | `direct_no_carrier` |
-| Managed attempt | steer, restart, health; process and native job on Codex | `direct_no_carrier` |
+| Research-only | steer, restart, health; native job on Codex | `bridge` when Bridge registers supervised sessions, else `direct_no_carrier` |
+| Managed attempt | steer, restart, health; process and native job on Codex | `bridge` when Bridge registers supervised sessions, else `direct_no_carrier` |
 | IPC-isolated | none | no carrier needed |
 | Harness environment without owner settings | as its role | `direct_no_carrier` |
 
@@ -427,28 +428,55 @@ running only after its first prompt or tool hook: configure `bridge-hook` for
 `UserPromptSubmit` too, or a turn without tools takes no instruction. One that
 comes too late ends with `accepted:false`, `agent_terminal`.
 
-**Research-only.** Not possible without a new Bridge contract. The home has no
-Bridge hook, or only the `SessionStart` hook of the memory brief. Without a hook
-Bridge does not know the session. With that one it takes a running turn for idle
-and asks for an idle worker, so a steer would wait until the turn ends. More hooks
-or a socket path in the environment would change what these homes contain.
+**Research-only.** The home has no Bridge hook, or only the `SessionStart` hook of
+the memory brief, which reports no turn. The supervisor registers the session.
+`agent_integration` still reports `restricted_role` and no address.
 
 **Managed attempt.** Its owner socket (v2) wakes an idle worker for a Pool message
 with a Pool receipt; it carries neither input for a running turn nor an
-instruction of Agent Run. The pinned hooks report no turn end.
+instruction of Agent Run. The supervisor binds a second socket beside it and
+registers the session with that one. The v2 socket, its address in the harness
+environment and its receipts stay as they are. The two never write at the same
+time: one loop serves both, and neither wakes a worker for which the other's wake
+is unanswered.
 
-Both classes need the same small contract, in which nothing enters the worker:
+#### Supervised sessions
 
-- Bridge accepts a session registration from the supervisor on its native channel:
-  harness, session, store, process id and start time, owner socket and features.
-  It applies the owner checks it has today: same user, exact direct parent of the
-  harness, trusted executable.
-- The supervisor reports running and idle on that connection. Its end removes the
-  registration.
-- The registration names the producers it accepts, here only `agent-run`. Bridge
-  refuses every other one, so the session gets no new inbound route.
-- Run then binds the socket without naming it in the harness environment, for a
-  managed attempt beside the v2 socket.
+The supervisor reports a research-only or managed session to Bridge itself. The
+wire contract is in Bridge's `docs/linux-native-owner.md`, "Supervised sessions".
+Nothing about it enters the worker: no hook, tool, permission, file or environment
+variable.
+
+1. *Before the spawn*, on the first launch of an execution with
+   `worker_input = "bridge"` and both owner settings, the supervisor sends
+   `session_offer` on the Bridge channel. An `ok` within five seconds records the
+   route `bridge`. An older Bridge, a stopped one, one without this harness or one
+   that refuses the producer's account records `direct_no_carrier`. The recorded
+   route is final: a relaunch does not ask again.
+2. *After the spawn* the supervisor binds a socket in a new private directory. A
+   failure is a `worker_input_session_v1` event with state `unavailable`;
+   instructions then wait with `waiting_for_session`.
+3. *When the harness names its session*, one task connects to the channel and
+   registers harness, session, store, process id, start time, socket, `active_v1`
+   and the only accepted producer: `agent-run` of the account that owns the Run
+   home. It waits up to 1230 seconds for the answer, because Bridge first records
+   the session in every account's store and a repeated request would start that
+   again; a stopped Bridge ends the wait at once. It then reports every change
+   between running and idle.
+4. *When the connection ends*, because Bridge restarted or refused, the task
+   registers the current state again, after half a second at first and at most every
+   five seconds. A changed session registers anew. The first refusal, and each one
+   with another reason, is a `worker_input_session_v1` event with state `refused` and
+   Bridge's `class` and `detail`; the registration that follows it is one with state
+   `registered`.
+5. *When the loop drops the owner*, the task, the connection and the socket end,
+   and with them the registration.
+
+A late turn report is harmless: before each write the loop checks the session, the
+live attempt, a pending cancel or finish and, for a wake, idle itself. Bridge refuses other
+producers, and the socket answers `not_idle` to anything but an instruction of this
+execution. A registration grants nothing else: Bridge proves the direct parent,
+the executable, the harness process and the store again for each attempt.
 
 **IPC-isolated.** No harness declares `unix_ipc_isolation` or `mcp_ipc_isolation`,
 so admission refuses every role that requires one and no such launch exists. If a
@@ -456,7 +484,8 @@ harness declares one later, only the contract above fits it.
 
 **Harness environment without owner settings.** This is configuration, not
 isolation: set `BRIDGE_NATIVE_OWNER_CHANNEL` and `BRIDGE_NATIVE_OWNER_DIRECTORY`
-and configure the `bridge-hook`. `agent-run doctor` names such harnesses.
+and configure the `bridge-hook`, which research-only roles and managed attempts do
+not need. `agent-run doctor` names such harnesses.
 
 ## Capacity and diagnostics
 

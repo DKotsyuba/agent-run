@@ -3,8 +3,12 @@ use crate::{Result, persist::Persist, profiles::Profile, state::Record};
 use agent_run_adapters::{
     io::Process,
     native_owner::{self, Call, Reply},
+    supervised_session,
 };
-use agent_run_domain::domain::{AgentId, Constraint, Status};
+use agent_run_domain::{
+    HarnessId,
+    domain::{AgentId, Constraint, Status},
+};
 use agent_run_platform::process;
 use agent_run_store::{
     ops::JournalFragment,
@@ -13,13 +17,50 @@ use agent_run_store::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Settings with which the supervisor may register the session of a launch whose
+/// home has no Bridge hooks: a research-only role or a `managed` attempt.
+///
+/// Call before [`configure`], which removes the settings of restricted launches.
+/// `None` for every other launch, for a harness without a registration, for an
+/// IPC-isolated role and without both owner settings.
+pub fn supervised(
+    environment: &BTreeMap<String, String>,
+    role: &Profile,
+    managed: bool,
+    harness: HarnessId,
+    producer_uid: u32,
+) -> Option<supervised_session::Settings> {
+    let isolated = [Constraint::UnixIpcIsolation, Constraint::McpIpcIsolation]
+        .iter()
+        .any(|constraint| role.required_constraints.contains(constraint));
+    if isolated
+        || !(managed || role.research_tools_only())
+        || !matches!(harness, HarnessId::Codex | HarnessId::ClaudeCode)
+    {
+        return None;
+    }
+    let [channel, directory] = native_owner::SETTINGS.map(|key| {
+        environment
+            .get(key)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    Some(supervised_session::Settings {
+        channel: channel?,
+        directory: directory?,
+        harness,
+        producer_uid,
+    })
+}
+
 /// Strip retired build qualifiers and inherited owner features from every launch and remove owner settings for one-shot, restricted or unsupported launches.
 /// A launch whose loop takes active input sets [`native_owner::FEATURES`] afterwards.
 ///
 /// Returns the owner settings taken from a launch without an explicit finish that
 /// is otherwise supported. Such a launch may have an owner socket only for Agent
 /// Run's own instructions, so only the Bridge input route gives them back.
-/// Restricted and unsupported launches return nothing.
+/// Restricted and unsupported launches return nothing; [`supervised`] says which of
+/// them the supervisor may register itself.
 pub fn configure(
     environment: &mut BTreeMap<String, String>,
     record: &Record,
@@ -230,7 +271,8 @@ pub enum InputEnd<'a> {
 ///
 /// A run without an explicit finish takes only Agent Run's own instructions. Any
 /// other input is answered `not_idle`, which Bridge defers without an effect: such
-/// a run has no idle phase, and a foreign message must not extend its only task.
+/// a run has no idle phase, and a foreign message must not extend its only task. A
+/// session that the supervisor registered refuses other input in the same way.
 pub async fn begin_input(
     process: &mut Process,
     store: &mut Persist,
@@ -249,7 +291,7 @@ pub async fn begin_input(
             }
             Some(source)
         }
-        _ if !record.request.explicit_finish => return unsent("not_idle"),
+        _ if call.own_only || !record.request.explicit_finish => return unsent("not_idle"),
         _ => None,
     };
     let mut handed = None;

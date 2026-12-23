@@ -25,6 +25,8 @@ pub mod provider;
 /// Data-driven provider error map and per-attempt provider error evidence.
 pub mod provider_error;
 pub mod redact;
+/// Registration of a worker session with Bridge by its supervisor.
+pub mod supervised_session;
 /// Keeps private Agent Run launch variables out of agent tool processes.
 pub mod worker_scope;
 use agent_run_config::{

@@ -688,6 +688,46 @@ fn owner_configuration_preserves_restricted_and_ordinary_launches() {
     assert!(ordinary.is_empty());
 }
 
+/// Only a research-only role or a managed attempt of Codex or Claude Code with both
+/// owner settings may have its session registered by the supervisor, and never an
+/// IPC-isolated one.
+#[test]
+fn only_hookless_launches_are_supervised() {
+    use agent_run_config::profiles::Profile;
+    use agent_run_domain::{HarnessId, domain::Constraint};
+    let role = |constraints: &[Constraint]| -> Profile {
+        serde_json::from_value(json!({"name":"role","body":"body","write":false,"network":true,"revision":"1","canonical":true,"allow_external_read_roots":false,"read_roots":[],"skills":[],"mcp":[],"mcp_tools":{},"required_constraints":constraints})).unwrap()
+    };
+    let settings =
+        BTreeMap::from(native_owner::SETTINGS.map(|key| (key.to_owned(), "/set".into())));
+    let mut partial = settings.clone();
+    partial.remove(native_owner::SETTINGS[1]);
+    let research = [Constraint::ResearchToolsOnly];
+    let isolated = [Constraint::ResearchToolsOnly, Constraint::UnixIpcIsolation];
+    let (codex, claude) = (HarnessId::Codex, HarnessId::ClaudeCode);
+    for (environment, constraints, managed, harness, expected) in [
+        (&settings, &research[..], false, codex, true),
+        (&settings, &[], true, claude, true),
+        (&settings, &[], false, claude, false),
+        (&settings, &isolated, true, codex, false),
+        (&settings, &research, false, HarnessId::OpenCode, false),
+        (&partial, &research, false, codex, false),
+    ] {
+        let session = agent_run_core::native_owner::supervised(
+            environment,
+            &role(constraints),
+            managed,
+            harness,
+            7,
+        );
+        assert_eq!(
+            session.is_some(),
+            expected,
+            "{constraints:?} {managed} {harness:?}"
+        );
+    }
+}
+
 /// A launch without an explicit finish keeps no owner setting in its environment;
 /// `configure` returns them for the Bridge route. A restricted or unsupported
 /// launch gets nothing back, whatever its completion mode.

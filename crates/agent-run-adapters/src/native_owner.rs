@@ -1,4 +1,5 @@
 //! Protected delivery handoff to an existing native owner; this module never writes engine stdin.
+use crate::supervised_session::State;
 use agent_run_domain::{Result, error::invalid};
 use agent_run_platform::{fs as private_fs, process};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
@@ -207,6 +208,9 @@ pub struct Call {
     pub request: Request,
     /// Original absolute owner deadline; it is never renewed at native I/O.
     pub deadline: Instant,
+    /// Whether this owner takes only Agent Run's own instructions, because the
+    /// supervisor registered the session itself.
+    pub own_only: bool,
     /// One response slot; dropping it cannot authorize a repeat native effect.
     reply: oneshot::Sender<Reply>,
 }
@@ -313,6 +317,9 @@ pub struct Owner {
     socket: PathBuf,
     /// Original device/inode identities; a replaced path is never removed at retirement.
     identity: ((u64, u64), (u64, u64)),
+    /// State for the task that keeps the session registered with Bridge, and that
+    /// task; only for a session its supervisor registers.
+    registration: Option<(watch::Sender<State>, JoinHandle<()>)>,
 }
 impl Owner {
     /// Prepare an opt-in endpoint before native spawn, adding its actual locator only to the child environment.
@@ -337,14 +344,51 @@ impl Owner {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| invalid("native owner launch setting incomplete"))
         };
-        let trust = Trust {
-            channel: PathBuf::from(value(SETTINGS[0])?),
-        };
+        let owner = Self::bind(
+            PathBuf::from(value(SETTINGS[0])?),
+            Path::new(&value(SETTINGS[1])?),
+            active_input,
+            false,
+        )?;
+        environment.insert(LOCATOR.into(), owner.socket.to_string_lossy().into_owned());
+        if active_input {
+            environment.insert(FEATURES.into(), ACTIVE_INPUT.into());
+        }
+        Ok(Some(owner))
+    }
+    /// Binds a socket that no environment names, with active input and only for
+    /// Agent Run's own instructions. `register` gets its path and the reported state
+    /// and starts the task that keeps the session registered.
+    pub(crate) fn supervised(
+        channel: PathBuf,
+        root: &Path,
+        register: impl FnOnce(&Path, watch::Receiver<State>) -> JoinHandle<()>,
+    ) -> Result<Self> {
+        let mut owner = Self::bind(channel, root, true, true)?;
+        let (state, reported) = watch::channel(State::default());
+        owner.registration = Some((state, register(&owner.socket, reported)));
+        Ok(owner)
+    }
+    /// Tells Bridge the session and whether it waits for input, if the supervisor
+    /// registers it. Does nothing for any other owner and for an unchanged state, so
+    /// the harness loops call it on every pass.
+    pub fn report(owner: Option<&Self>, session: Option<&str>, idle: bool) {
+        if let Some((state, _)) = owner.and_then(|owner| owner.registration.as_ref()) {
+            let next = State::new(session, idle);
+            state.send_if_modified(|state| {
+                let changed = *state != next;
+                *state = next;
+                changed
+            });
+        }
+    }
+    /// Binds a private socket in a new directory below `root` and starts its transport.
+    fn bind(channel: PathBuf, root: &Path, active_input: bool, own_only: bool) -> Result<Self> {
+        let trust = Trust { channel };
         protected(&trust.channel, true)?;
-        let root = PathBuf::from(value(SETTINGS[1])?);
-        protected(&root, false)?;
+        protected(root, false)?;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let meta = std::fs::symlink_metadata(&root)?;
+        let meta = std::fs::symlink_metadata(root)?;
         if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
             return Err(invalid("native owner directory not private"));
         }
@@ -396,6 +440,7 @@ impl Owner {
                 let call = Call {
                     request,
                     deadline,
+                    own_only,
                     reply,
                 };
                 let result = if !matches!(timeout_at(deadline, send.send(call)).await, Ok(Ok(()))) {
@@ -416,17 +461,14 @@ impl Owner {
                 }
             }
         });
-        environment.insert(LOCATOR.into(), socket.to_string_lossy().into_owned());
-        if active_input {
-            environment.insert(FEATURES.into(), ACTIVE_INPUT.into());
-        }
-        Ok(Some(Self {
+        Ok(Self {
             incoming,
             transport,
             directory,
             socket,
             identity,
-        }))
+            registration: None,
+        })
     }
     /// Receive one native handoff; absence or retirement stays pending without busy polling.
     pub async fn receive(owner: &mut Option<Self>) -> Call {
@@ -443,6 +485,9 @@ impl Drop for Owner {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
         self.transport.abort();
+        if let Some((_, task)) = &self.registration {
+            task.abort();
+        }
         if std::fs::symlink_metadata(&self.directory)
             .is_ok_and(|m| (m.dev(), m.ino()) == self.identity.0)
         {

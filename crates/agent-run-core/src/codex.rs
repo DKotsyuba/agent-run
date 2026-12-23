@@ -1397,6 +1397,7 @@ async fn run_inner(
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        agent_run_adapters::native_owner::Owner::report(native_owner.as_ref(), Some(&tid), idle);
         if record.request.explicit_finish && store.worker_finish_intent(&record.id, true)?.is_some()
         {
             if closing_at.is_none() {
