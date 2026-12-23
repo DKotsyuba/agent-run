@@ -1826,5 +1826,5 @@ async fn real_run_bind_via_pull() {
     broker.stop().await;
 }
 
-#[path = "pull_beside_direct.rs"]
+#[path = "context_hook_process/pull_beside_direct.rs"]
 mod beside;
