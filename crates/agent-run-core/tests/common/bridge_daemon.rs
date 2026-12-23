@@ -69,6 +69,20 @@ impl Daemon {
         kinds: &[&str],
         marker: Option<&str>,
     ) -> Self {
+        Self::start_with_pull(binaries, sockets, kinds, marker, None)
+    }
+
+    /// [`Self::start`] with the Pull configuration `pull`, which also lets the
+    /// OpenCode plugin add context. Bridge accepts that file only below
+    /// directories owned by this user or root and not group- or world-writable,
+    /// so `sockets`, which holds it, must be such a directory.
+    pub fn start_with_pull(
+        binaries: PathBuf,
+        sockets: Option<PathBuf>,
+        kinds: &[&str],
+        marker: Option<&str>,
+        pull: Option<&str>,
+    ) -> Self {
         let generated = sockets.is_none().then(|| tempfile::tempdir().unwrap());
         let sockets = sockets.unwrap_or_else(|| generated.as_ref().unwrap().path().to_owned());
         private(&sockets);
@@ -89,7 +103,11 @@ impl Daemon {
         let markers = marker.map_or_else(String::new, |marker| {
             format!("executable_markers=['{marker}']\n")
         });
-        let harnesses: String = [("ClaudeCode", true), ("Codex", true), ("OpenCode", false)]
+        let harnesses: String = [
+            ("ClaudeCode", true),
+            ("Codex", true),
+            ("OpenCode", pull.is_some()),
+        ]
             .map(|(name, inject)| {
                 format!("[[adapters.harnesses]]\nharness='{name}'\nnamespace='joint'\ninject={inject}\nmessage=true\n{markers}")
             })
@@ -105,6 +123,14 @@ impl Daemon {
             core = sockets.join("s.sock").display(),
             channel = sockets.join("c/c.sock").display(),
         );
+        let config = match pull {
+            Some(text) => {
+                let file = sockets.join("pull.toml");
+                secret(&file, text);
+                format!("{config}[pull]\nconfig='{}'\n", file.display())
+            }
+            None => config,
+        };
         secret(&state.path().join("daemon.toml"), &config);
         let child = spawn(&binaries, state.path());
         let daemon = Self {
@@ -173,11 +199,10 @@ impl Daemon {
 impl Drop for Daemon {
     /// Stops the daemon and removes what it left in a caller's socket directory.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
         let _ = fs::remove_dir_all(self.sockets.join("c"));
         let _ = fs::remove_dir_all(self.sockets.join("o"));
-        for name in ["s.sock", "s.sock.lock"] {
+        for name in ["s.sock", "s.sock.lock", "pull.toml"] {
             let _ = fs::remove_file(self.sockets.join(name));
         }
     }

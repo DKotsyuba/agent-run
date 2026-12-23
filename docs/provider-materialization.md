@@ -214,5 +214,28 @@ and both passed Run's live Bridge-input check. Without
 `delivery.bridge.worker_input = "bridge"` the plugin reports lifecycle only and
 incoming Bridge messages
 use the supervisor's existing owner route and native queue admission, with one
-original deadline and no second input scheduler. Context injection and standalone
-OpenCode root return delivery are not qualified by this managed-worker path.
+original deadline and no second input scheduler. Standalone OpenCode root return
+delivery is not qualified by this managed-worker path.
+
+### Context after a tool result
+
+The plugin only observes until
+`inject = { timeout_ms = 15000, pull_generation = 2 }` is set in
+`[delivery.bridge.opencode_plugin]`. Run then renders the plugin's `inject`
+option, and Bridge adds context to completed tool results of the worker: queued
+messages and, with `pull_generation`, the items of its Pull producers. It is off
+by default and new launches alone take it; an existing runtime snapshot keeps the
+options and hook it was sealed with. `timeout_ms` (1600 to 600000) is the native
+hook timeout and must equal the Pull file's `host_timeout_ms`.
+
+Set it only when `hook_command` is a hook that confirms the reply, the one of
+Bridge 0.12.1 or later. An earlier hook waits for the end of its input, so every
+completed tool call waits for the whole `timeout_ms`. Bridge also needs
+`inject = true` in its OpenCode harness policy. To go back, remove `inject` here
+first.
+
+A producer runs below `serve`, whose `HOME` is the generated home. A producer
+that finds its daemon through `HOME`, such as `agent-lsp hook bridge-pull`,
+needs its own variable in the harness environment (`AGENT_LSP_HOME`), and the
+agent-lsp plugin needs its `socket` option. Run's OpenCode roles cannot spawn
+subagents, so no child session takes context there.

@@ -7,6 +7,8 @@ mod batch_socket_smoke;
 mod bridge_capabilities_live;
 #[path = "../../../agent-run-core/tests/common/bridge_daemon.rs"]
 mod bridge_daemon;
+#[path = "../bridge_diagnostics_live.rs"]
+mod bridge_diagnostics_live;
 #[path = "../../../agent-run-core/tests/common/bridge.rs"]
 mod bridge_fixture;
 #[path = "../bridge_input_live.rs"]

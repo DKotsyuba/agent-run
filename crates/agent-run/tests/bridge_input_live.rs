@@ -51,18 +51,18 @@ use std::{
 };
 
 /// Longest wait for one step that includes model turns.
-const STEP: Duration = Duration::from_secs(300);
+pub(crate) const STEP: Duration = Duration::from_secs(300);
 /// Pause after which something that must not happen is taken not to happen.
 const QUIET: Duration = Duration::from_secs(8);
 
 /// One harness named by the environment.
-struct Target {
+pub(crate) struct Target {
     /// Harness under test.
-    harness: HarnessId,
+    pub(crate) harness: HarnessId,
     /// Its real binary.
-    binary: PathBuf,
+    pub(crate) binary: PathBuf,
     /// Native model of the check.
-    model: String,
+    pub(crate) model: String,
     /// Effort the start asks for.
     effort: Option<&'static str>,
     /// Login directory of an existing account.
@@ -70,12 +70,12 @@ struct Target {
 }
 
 /// A path named by an environment variable.
-fn named(variable: &str) -> Option<PathBuf> {
+pub(crate) fn named(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable).map(PathBuf::from)
 }
 
 /// Every harness the environment selects.
-fn targets() -> Vec<Target> {
+pub(crate) fn targets() -> Vec<Target> {
     [
         (
             HarnessId::OpenCode,
@@ -245,32 +245,43 @@ fn journal_input(harness: HarnessId, record: &Value) -> Option<String> {
 }
 
 /// One harness under check. The broker stops before the Bridge daemon.
-struct Check {
+pub(crate) struct Check {
     /// Disposable Run home and broker.
-    live: Live,
+    pub(crate) live: Live,
     /// Private Bridge.
-    daemon: Daemon,
+    pub(crate) daemon: Daemon,
     /// Harness under test.
     target: Target,
     /// The workers' directory, outside the Run home.
-    work: tempfile::TempDir,
+    pub(crate) work: tempfile::TempDir,
 }
 
 impl Check {
     /// Starts the private daemon, the home and its broker.
     fn new(release: &Path, target: Target) -> Self {
+        let daemon = Daemon::start(
+            release.join("bin"),
+            named("AGENT_RUN_LIVE_SOCKETS"),
+            &InputKind::ALL.map(InputKind::event_kind),
+            None,
+        );
+        Self::on(release, target, daemon, |_| {})
+    }
+
+    /// Provisions the home and its broker on a started private daemon. `edit`
+    /// changes the generated configuration before it is written.
+    pub(crate) fn on(
+        release: &Path,
+        target: Target,
+        daemon: Daemon,
+        edit: impl FnOnce(&mut toml::Table),
+    ) -> Self {
         let owner = Path::new(env!("CARGO_BIN_EXE_agent-run"));
         assert_eq!(
             std::fs::metadata(owner).unwrap().mode() & 0o022,
             0,
             "Bridge refuses a group-writable owner; run: chmod go-w {}",
             owner.display()
-        );
-        let daemon = Daemon::start(
-            release.join("bin"),
-            named("AGENT_RUN_LIVE_SOCKETS"),
-            &InputKind::ALL.map(InputKind::event_kind),
-            None,
         );
         // The owner socket is `<sockets>/o/<32 hex>/o.sock`.
         assert!(
@@ -292,7 +303,10 @@ impl Check {
             HarnessId::ClaudeCode => ("anthropic", "native:claude-code"),
             HarnessId::Codex => ("openai", "native:codex"),
         };
-        let config = configuration(&target, &live.home, &daemon, release);
+        let mut config: toml::Table =
+            toml::from_str(&configuration(&target, &live.home, &daemon, release)).unwrap();
+        edit(&mut config);
+        let config = toml::to_string(&config).unwrap();
         live.provision(
             &config,
             (
@@ -310,7 +324,7 @@ impl Check {
     }
 
     /// Starts the first worker.
-    fn start(&self, task: &str, extra: &[&str]) -> String {
+    pub(crate) fn start(&self, task: &str, extra: &[&str]) -> String {
         let mut args = vec![
             "start",
             "--provider",
@@ -335,7 +349,7 @@ impl Check {
     }
 
     /// The first column of every row that `sql` selects for one execution.
-    fn column(&self, sql: &str, id: &str) -> Vec<String> {
+    pub(crate) fn column(&self, sql: &str, id: &str) -> Vec<String> {
         let store = self.live.store();
         let mut statement = store.prepare(sql).unwrap();
         statement
@@ -346,7 +360,7 @@ impl Check {
     }
 
     /// Everything that explains a failed step.
-    fn evidence(&self, id: &str) -> String {
+    pub(crate) fn evidence(&self, id: &str) -> String {
         format!(
             "\nanswer: {}\nevents: {:?}\nturns: {:?}\ncommands: {:?}\nbroker: {}\nbridge: {}",
             self.live.answer(id),
@@ -365,7 +379,7 @@ impl Check {
     }
 
     /// Polls a condition of one execution.
-    fn until(&self, what: &str, id: &str, mut ready: impl FnMut() -> bool) {
+    pub(crate) fn until(&self, what: &str, id: &str, mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + STEP;
         while !ready() {
             let status = self.live.answer(id)["status"].clone();
@@ -383,7 +397,7 @@ impl Check {
     }
 
     /// Sends one `steer` and returns its command.
-    fn steer(&self, id: &str, text: &str) -> i64 {
+    pub(crate) fn steer(&self, id: &str, text: &str) -> i64 {
         let receipt = self.live.cli(&["steer", id, "--text", text]);
         eprintln!("steer receipt at enqueue: {receipt}");
         receipt["command_id"]
@@ -416,7 +430,7 @@ impl Check {
     }
 
     /// Waits for a delivered receipt on the `bridge` route.
-    fn delivered(&self, id: &str, command: i64) -> Value {
+    pub(crate) fn delivered(&self, id: &str, command: i64) -> Value {
         let receipt = self.ended(id, command);
         // Only a write of the carrier records a native protocol.
         assert!(
@@ -431,7 +445,7 @@ impl Check {
     }
 
     /// Waits for success and returns the answer text.
-    fn succeeded(&self, id: &str) -> String {
+    pub(crate) fn succeeded(&self, id: &str) -> String {
         let answer = self.live.terminal(id, STEP);
         assert_eq!(answer["status"], "succeeded", "{}", self.evidence(id));
         answer["content"].as_str().unwrap_or_default().trim().into()
@@ -560,7 +574,7 @@ impl Check {
     }
 
     /// The native session of one execution.
-    fn session(&self, id: &str) -> String {
+    pub(crate) fn session(&self, id: &str) -> String {
         self.column("SELECT runtime_session_id FROM agents WHERE id=?", id)
             .pop()
             .expect("native session")
@@ -639,7 +653,7 @@ impl Check {
 }
 
 /// A marker that only one instruction carries.
-fn nonce(name: &str) -> String {
+pub(crate) fn nonce(name: &str) -> String {
     format!(
         "NONCE-{name}-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
