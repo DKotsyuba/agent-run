@@ -65,6 +65,10 @@ sqlite_extended=517 SQLITE_BUSY_SNAPSHOT`); SQLite messages, SQL text, paths
 and payloads are never logged because they can echo configuration or
 transcript content.
 
+The choices of [delegated starts](delegated-start.md) (`model_choices`: task
+text, chosen row, selection and latest rating) do not expire with their agent.
+Housekeeping deletes them 90 days after admission.
+
 Expired agents lose their transcripts, events, commands, delivery attempts,
 usage rows, attempts and process snapshots. Their completion notices, including
 undelivered queued notices, expire with them. Old completed workflows, unused

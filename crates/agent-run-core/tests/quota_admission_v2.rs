@@ -25,7 +25,7 @@ const EXHAUSTED: &str = include_str!("fixtures/quota-client-v1/exhausted-snapsho
 
 /// Fake local Quota response behavior; no collector or credential is involved.
 #[derive(Clone, Copy)]
-enum ReplyMode {
+pub(crate) enum ReplyMode {
     Known,
     Malformed,
     InvalidSchema,
@@ -62,9 +62,9 @@ impl ReplyMode {
 }
 
 /// One fake service socket and its observed requests; owned only by the test.
-struct FakeQuota {
+pub(crate) struct FakeQuota {
     _dir: TempDir,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     task: JoinHandle<()>,
     requests: Arc<Mutex<Vec<Value>>>,
     deadlines: Arc<Mutex<Vec<f64>>>,
@@ -79,7 +79,7 @@ type PaceReply = Box<dyn Fn(f64) -> Value + Send>;
 
 impl FakeQuota {
     /// Serves independent snapshot reads for a synthetic account pair.
-    fn start(mode: ReplyMode) -> Self {
+    pub(crate) fn start(mode: ReplyMode) -> Self {
         let base = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -182,12 +182,12 @@ impl FakeQuota {
     }
 
     /// Serves the owner's pace rules; replaces any earlier builder at once.
-    fn set_pace(&self, build: impl Fn(f64) -> Value + Send + 'static) {
+    pub(crate) fn set_pace(&self, build: impl Fn(f64) -> Value + Send + 'static) {
         *self.pace.lock().unwrap() = Some(Box::new(build));
     }
 
     /// Removes the owner's rules, as if Quota predated the pace read.
-    fn clear_pace(&self) {
+    pub(crate) fn clear_pace(&self) {
         *self.pace.lock().unwrap() = None;
     }
 
@@ -285,7 +285,7 @@ fn mixed_latch_response(at: f64, until: f64, add_long: bool) -> Value {
 }
 
 /// A private Run home with fake account references and an optional Quota socket.
-fn home(socket: Option<&Path>, cap: usize) -> TempDir {
+pub(crate) fn home(socket: Option<&Path>, cap: usize) -> TempDir {
     let base = std::env::var_os("AGENT_RUN_TEST_TMP")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -940,7 +940,7 @@ async fn quota_admission_v2_invalid_writer_reference_is_not_reused() {
 /// (`blocked`, `owner_excluded`, no score) until `expires`; every other
 /// account is eligible. `other_provider` adds an excluded binding of an
 /// unrelated provider, which must never affect codex.
-fn pace_response(
+pub(crate) fn pace_response(
     at: f64,
     excluded: &[&str],
     expires: Option<f64>,

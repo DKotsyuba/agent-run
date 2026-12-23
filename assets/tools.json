@@ -936,6 +936,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Execution to rate; defaults to the agent's latest execution."
+        },
+        "model_fit": {
+          "type": "string",
+          "enum": ["too_weak", "fits", "stronger_than_needed"],
+          "description": "Optional judgement of the model choice, apart from the verdict on the result. Omission keeps the stored value."
         }
       },
       "required": [
@@ -2211,5 +2216,575 @@
     "idempotentHint": true,
     "openWorldHint": false
   }
-}
+},
+  {
+    "name": "tier_rows",
+    "surface": "socket",
+    "description": "Operator-socket only. Ranked tier rows that admit a profile, on current Agent Quota pace and in delegation-guide order without its display limits. The client above Run chooses; Run never chooses a model. With unusable pace, available is false and tiers is empty.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "write": {
+          "type": "boolean",
+          "default": false,
+          "description": "Leave out no-code rows."
+        }
+      },
+      "required": [
+        "profile"
+      ]
+    }
+  },
+  {
+    "name": "start_selected",
+    "surface": "socket",
+    "description": "Operator-socket only. Start the row the client chose, like start, and keep the choice and its classification with the task. Requires usable current Quota pace for the row (quota_unavailable otherwise). Replays by request alone: the same owner, request_id and request return the original start and choice.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "additionalProperties": false,
+          "properties": {
+            "replaces": {
+              "description": "Optional agent_id this new agent replaces (an escalation to another model or a retry). The named agent must exist, its latest execution must be terminal, and it can be replaced only once. Recorded for task statistics.",
+              "type": "string"
+            },
+            "display_name": {
+              "description": "Optional human display label for the agent, shown in notices and views and inherited by resumes that omit it. At most 64 Unicode characters, no control or bidi formatting; without a label the name is generated from the stable agent ID.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "orchestrator": {
+              "description": "Optional external session binding. transport accepts canonical codex_queue or claude_uds and aliases codex or claude.",
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "external_session_id": {
+                      "type": "string"
+                    },
+                    "external_turn_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "transport": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "transport",
+                    "external_session_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "output_schema": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "profile": {
+              "type": "string"
+            },
+            "write_roots": {
+              "description": "Additional directories that must be writable.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "needs_git_commit": {
+              "description": "Require writable Git metadata.",
+              "type": "boolean"
+            },
+            "sockets": {
+              "description": "Required pathname Unix sockets.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "tmpdir": {
+              "description": "Existing writable task temporary directory.",
+              "type": "string"
+            },
+            "read_roots": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "required_constraints": {
+              "items": {
+                "enum": [
+                  "web_tools_disabled",
+                  "external_network_isolation",
+                  "loopback_tcp_isolation",
+                  "unix_ipc_isolation",
+                  "mcp_ipc_isolation",
+                  "filesystem_write_isolation",
+                  "filesystem_read_isolation",
+                  "plugin_immutability",
+                  "research_tools_only"
+                ],
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "task": {
+              "type": "string"
+            },
+            "workdir": {
+              "type": "string"
+            },
+            "write": {
+              "type": "boolean"
+            },
+            "explicit_finish": {
+              "type": "boolean",
+              "default": true,
+              "description": "New admissions default to explicit callback completion: turn completion waits for events; only private finish ends the run. False selects legacy compatibility. No lifetime timeout."
+            },
+            "required_mcp": {
+              "type": "object",
+              "maxProperties": 8,
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "maxItems": 32,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+                }
+              },
+              "description": "Non-grant assertion on frozen selected MCP servers and exact unprefixed tools. Empty lists require server presence. Omitted or empty map adds no condition; null and duplicates are invalid."
+            },
+            "idle_ping": {
+              "type": "string",
+              "enum": [
+                "off",
+                "observe",
+                "recover"
+              ],
+              "default": "observe",
+              "description": "Frozen health policy: observe invokes no model; recover permits one model control turn per task-progress episode; off preserves explicit holds. No automatic cancellation."
+            }
+          },
+          "required": [
+            "profile",
+            "task",
+            "workdir",
+            "orchestrator"
+          ],
+          "type": "object",
+          "description": "Every field of start except provider, model, effort, account and fast."
+        },
+        "choice": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "provider",
+            "model"
+          ],
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Null or omitted means omit effort on start."
+            }
+          }
+        },
+        "selection": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tier",
+            "classifier",
+            "classifier_model",
+            "policy",
+            "protected",
+            "probabilities"
+          ],
+          "properties": {
+            "tier": {
+              "type": "string",
+              "enum": [
+                "S",
+                "A",
+                "B",
+                "C",
+                "D",
+                "E",
+                "F"
+              ]
+            },
+            "classifier": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:/\\[\\]-]+$"
+            },
+            "classifier_model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:/\\[\\]-]+$"
+            },
+            "policy": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:/\\[\\]-]+$"
+            },
+            "protected": {
+              "type": "boolean"
+            },
+            "probabilities": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "S",
+                "A",
+                "B",
+                "C",
+                "D",
+                "E",
+                "F"
+              ],
+              "properties": {
+                "S": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "A": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "B": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "C": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "D": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "E": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "F": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "request",
+        "choice",
+        "selection"
+      ]
+    }
+  },
+  {
+    "name": "selected_start",
+    "surface": "socket",
+    "description": "Operator-socket only. What a replay of start_selected would return for this request, or null if nothing was admitted. Starts nothing.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "additionalProperties": false,
+          "properties": {
+            "replaces": {
+              "description": "Optional agent_id this new agent replaces (an escalation to another model or a retry). The named agent must exist, its latest execution must be terminal, and it can be replaced only once. Recorded for task statistics.",
+              "type": "string"
+            },
+            "display_name": {
+              "description": "Optional human display label for the agent, shown in notices and views and inherited by resumes that omit it. At most 64 Unicode characters, no control or bidi formatting; without a label the name is generated from the stable agent ID.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "orchestrator": {
+              "description": "Optional external session binding. transport accepts canonical codex_queue or claude_uds and aliases codex or claude.",
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "external_session_id": {
+                      "type": "string"
+                    },
+                    "external_turn_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "transport": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "transport",
+                    "external_session_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "output_schema": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "profile": {
+              "type": "string"
+            },
+            "write_roots": {
+              "description": "Additional directories that must be writable.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "needs_git_commit": {
+              "description": "Require writable Git metadata.",
+              "type": "boolean"
+            },
+            "sockets": {
+              "description": "Required pathname Unix sockets.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16
+            },
+            "tmpdir": {
+              "description": "Existing writable task temporary directory.",
+              "type": "string"
+            },
+            "read_roots": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "required_constraints": {
+              "items": {
+                "enum": [
+                  "web_tools_disabled",
+                  "external_network_isolation",
+                  "loopback_tcp_isolation",
+                  "unix_ipc_isolation",
+                  "mcp_ipc_isolation",
+                  "filesystem_write_isolation",
+                  "filesystem_read_isolation",
+                  "plugin_immutability",
+                  "research_tools_only"
+                ],
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "task": {
+              "type": "string"
+            },
+            "workdir": {
+              "type": "string"
+            },
+            "write": {
+              "type": "boolean"
+            },
+            "explicit_finish": {
+              "type": "boolean",
+              "default": true,
+              "description": "New admissions default to explicit callback completion: turn completion waits for events; only private finish ends the run. False selects legacy compatibility. No lifetime timeout."
+            },
+            "required_mcp": {
+              "type": "object",
+              "maxProperties": 8,
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "additionalProperties": {
+                "type": "array",
+                "maxItems": 32,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+                }
+              },
+              "description": "Non-grant assertion on frozen selected MCP servers and exact unprefixed tools. Empty lists require server presence. Omitted or empty map adds no condition; null and duplicates are invalid."
+            },
+            "idle_ping": {
+              "type": "string",
+              "enum": [
+                "off",
+                "observe",
+                "recover"
+              ],
+              "default": "observe",
+              "description": "Frozen health policy: observe invokes no model; recover permits one model control turn per task-progress episode; off preserves explicit holds. No automatic cancellation."
+            }
+          },
+          "required": [
+            "profile",
+            "task",
+            "workdir",
+            "orchestrator"
+          ],
+          "type": "object",
+          "description": "Every field of start except provider, model, effort, account and fast."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    }
+  },
+  {
+    "name": "model_choices_list",
+    "surface": "socket",
+    "description": "Operator-socket only. Page the caller's stored delegated-start choices, oldest first, with task text. Pass the returned next cursor as after. A page may hold fewer than limit rows to fit one frame.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 100
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "selection_examples",
+    "surface": "socket",
+    "description": "Operator-socket only. The caller's newest labelled classification examples: accepted explicit starts with a Tier: line and delegated starts rated model_fit=fits. May return fewer than limit to fit one frame.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [
+        "limit"
+      ]
+    }
+  }
 ]

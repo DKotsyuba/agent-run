@@ -318,13 +318,37 @@ fn visible(row: &TierRow, query: &ModelsQuery) -> bool {
             .is_none_or(|wanted| wanted == row.model)
 }
 
-/// Evaluates, orders and filters one tier.
-fn section(
+/// State of one row after its whole tier was evaluated and ordered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowStatus {
+    /// Scored on current pace and startable.
+    Eligible,
+    /// Pace unknown: an unverified fallback, never "use now".
+    Fallback,
+    /// Not startable now.
+    Blocked,
+    /// A last-resort row while another row of the tier fits.
+    Skip,
+}
+
+/// One row in guide order with its status and bounded reason.
+struct Ranked<'a> {
+    row: &'a TierRow,
+    status: RowStatus,
+    reason: String,
+}
+
+/// The one tier evaluation behind the guide and `tier_rows`: evaluates the
+/// given rows of one consistent tier and returns every launchable one in guide
+/// order, without display limits. Rows the profile filter does not admit are
+/// absent.
+fn rank<'a>(
     input: &TierInput<'_>,
     snapshot: &PaceSnapshot,
     tier: char,
-    rows: &[TierRow],
-) -> crate::Result<Option<SectionView>> {
+    rows: impl IntoIterator<Item = &'a TierRow>,
+) -> crate::Result<Vec<Ranked<'a>>> {
     let mut evaluated = Vec::new();
     for row in rows {
         if let Some(item) = evaluate(input, snapshot, row)? {
@@ -339,37 +363,132 @@ fn section(
     let fits = ordinary
         .iter()
         .any(|item| !matches!(item.verdict, Verdict::Blocked));
+    let mut previous: Option<f64> = None;
+    Ok(ordinary
+        .into_iter()
+        .chain(last)
+        .map(|item| {
+            let row = item.row;
+            let mut reason = item.reason;
+            let status = if row.last_resort && fits {
+                reason = format!(
+                    "last resort for review, diagnosis or design without code changes; another {tier} row fits"
+                );
+                RowStatus::Skip
+            } else {
+                match item.verdict {
+                    Verdict::Eligible { priority } => {
+                        if previous == Some(priority) {
+                            reason.push_str(", same score, tier order");
+                        }
+                        previous = Some(priority);
+                        RowStatus::Eligible
+                    }
+                    Verdict::Fallback => RowStatus::Fallback,
+                    Verdict::Blocked => RowStatus::Blocked,
+                }
+            };
+            Ranked {
+                row,
+                status,
+                reason: bounded(&reason),
+            }
+        })
+        .collect())
+}
+
+/// One complete tier of `tier_rows`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TierRows {
+    pub tier: char,
+    /// Why an inconsistent table gives this tier no rows.
+    pub conflict: Option<String>,
+    pub rows: Vec<TierRowView>,
+}
+
+/// One row of `tier_rows`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TierRowView {
+    pub provider: String,
+    pub model: String,
+    /// `None` means omit effort on start.
+    pub effort: Option<String>,
+    pub status: RowStatus,
+    pub reason: String,
+}
+
+/// Every tier, S to F, with all its launchable rows. `write` leaves out
+/// no-code rows before the tier is evaluated, so they neither appear nor keep
+/// a last-resort row waiting.
+pub fn tier_rows(
+    input: &TierInput<'_>,
+    snapshot: &PaceSnapshot,
+    write: bool,
+) -> crate::Result<Vec<TierRows>> {
+    let table = table_of(input.catalog);
+    let mut tiers = Vec::new();
+    for tier in TIERS {
+        let Some(rows) = table.rows.get(&tier) else {
+            continue;
+        };
+        let wanted = rows.iter().filter(|row| !(write && row.no_code));
+        if let Some(conflict) = table.conflicts.get(&tier) {
+            if wanted.into_iter().any(|row| {
+                input
+                    .admitted
+                    .contains_key(&(row.provider.clone(), row.model.clone()))
+            }) {
+                tiers.push(TierRows {
+                    tier,
+                    conflict: Some(conflict.clone()),
+                    rows: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let rows: Vec<TierRowView> = rank(input, snapshot, tier, wanted)?
+            .into_iter()
+            .map(|item| TierRowView {
+                provider: item.row.provider.clone(),
+                model: item.row.model.clone(),
+                effort: item.row.effort.clone(),
+                status: item.status,
+                reason: item.reason,
+            })
+            .collect();
+        if !rows.is_empty() {
+            tiers.push(TierRows {
+                tier,
+                conflict: None,
+                rows,
+            });
+        }
+    }
+    Ok(tiers)
+}
+
+/// Renders one tier of the shared evaluation: labels, filters and bounds it.
+fn section(
+    input: &TierInput<'_>,
+    snapshot: &PaceSnapshot,
+    tier: char,
+    rows: &[TierRow],
+) -> crate::Result<Option<SectionView>> {
     let mut shown = Vec::new();
     let mut first_usable: Option<(String, String, String)> = None;
-    let mut previous: Option<f64> = None;
     let mut used_now = false;
-    for item in ordinary.iter().chain(last.iter()) {
+    for item in rank(input, snapshot, tier, rows)? {
         let row = item.row;
         let suffix = if row.no_code { " (no-code only)" } else { "" };
-        let mut reason = item.reason.clone();
-        let status = if row.last_resort && fits {
-            reason = format!(
-                "last resort for review, diagnosis or design without code changes; another {tier} row fits"
-            );
-            "skip".to_owned()
-        } else {
-            match item.verdict {
-                Verdict::Eligible { priority } => {
-                    let tie = previous == Some(priority);
-                    previous = Some(priority);
-                    if tie {
-                        reason.push_str(", same score, tier order");
-                    }
-                    if !used_now && !(row.no_code && !row.last_resort) {
-                        used_now = true;
-                        format!("use now{suffix}")
-                    } else {
-                        format!("next{suffix}")
-                    }
-                }
-                Verdict::Fallback => format!("fallback{suffix}"),
-                Verdict::Blocked => "blocked".to_owned(),
+        let status = match item.status {
+            RowStatus::Skip => "skip".to_owned(),
+            RowStatus::Eligible if !used_now && !(row.no_code && !row.last_resort) => {
+                used_now = true;
+                format!("use now{suffix}")
             }
+            RowStatus::Eligible => format!("next{suffix}"),
+            RowStatus::Fallback => format!("fallback{suffix}"),
+            RowStatus::Blocked => "blocked".to_owned(),
         };
         if first_usable.is_none() && (status.starts_with("use now")) {
             first_usable = Some((
@@ -384,7 +503,7 @@ fn section(
                 provider: row.provider.clone(),
                 model: row.model.clone(),
                 effort: row.effort.clone().unwrap_or_else(|| "default".into()),
-                reason: bounded(&reason),
+                reason: item.reason,
             });
         }
     }

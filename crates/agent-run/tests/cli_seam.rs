@@ -267,6 +267,41 @@ async fn history_pins_cli_uses_exact_release_key_and_list_page() {
     );
 }
 
+/// `choices --output` writes every page as JSON Lines into a new private file
+/// and never overwrites one.
+#[tokio::test]
+async fn choices_cli_writes_private_json_lines_and_keeps_existing_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("choices.jsonl");
+    let broker = Arc::new(FakeBroker::new(vec![
+        json!({"choices":[{"agent_id":"first"}],"next":"cursor"}),
+        json!({"choices":[{"agent_id":"second"}],"next":null}),
+    ]));
+    let run = || {
+        agent_run::cli::run_with(
+            parse(&["choices", "--output", path.to_str().unwrap()]),
+            dependencies(
+                Arc::new(FakeService::new(vec![], false)),
+                broker.clone(),
+                Arc::new(Mutex::new(Vec::new())),
+            ),
+        )
+    };
+    run().await.unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        written,
+        "{\"agent_id\":\"first\"}\n{\"agent_id\":\"second\"}\n"
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(run().await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    assert_eq!(broker.calls.lock().unwrap().len(), 2);
+}
+
 /// CLI forwards one strict status request and refuses an unrelated result.
 #[tokio::test]
 async fn status_cli_forwards_exact_request_and_rejects_malformed_result() {

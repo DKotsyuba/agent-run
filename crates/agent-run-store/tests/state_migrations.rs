@@ -2268,3 +2268,37 @@ fn migration_050_preserves_context_samples_and_accepts_opencode() {
     assert_eq!(conn.last_insert_rowid(), 13);
     assert_eq!(schema_objects(&conn), fresh_schema_objects());
 }
+
+#[test]
+fn migration_051_adds_model_choices_to_a_v50_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.sqlite");
+    let old = build_fixture(&path, 50);
+    old.execute_batch(
+        "INSERT INTO orchestrator_sessions(id,transport,external_session_id,created_at,last_seen_at)
+         VALUES ('os_test','stub','session',1,1);
+         INSERT INTO agents(id,runtime,model,profile,task,task_summary,workdir,request_json,
+            status,created_at,config_revision)
+         VALUES ('old-run','fixture','m','code','t','t','/','{}','succeeded',1,'r');
+         INSERT INTO agent_verdicts(execution_id,verdict,reason,at)
+         VALUES ('old-run','accept',NULL,2)",
+    )
+    .unwrap();
+    drop(old);
+
+    assert_eq!(migrations::migrate(&path).unwrap(), VERSION);
+    let conn = Connection::open(&path).unwrap();
+    let rating: (String, Option<String>) = conn
+        .query_row(
+            "SELECT verdict,model_fit FROM agent_verdicts WHERE execution_id='old-run'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rating, ("accept".to_owned(), None));
+    let choices: i64 = conn
+        .query_row("SELECT count(*) FROM model_choices", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(choices, 0);
+    assert_eq!(schema_objects(&conn), fresh_schema_objects());
+}

@@ -13,6 +13,7 @@
 - [Operator socket API and MCP proxy](api.md)
 - [Worker MCP tools and completion evidence](worker-mcp.md)
 - [Delegation authorization](delegation-authorization.md)
+- [Delegated start for clients that choose the model](delegated-start.md)
 - [Retain and release execution history](history-retention.md)
 
 ## Develop and operate

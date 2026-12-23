@@ -122,6 +122,39 @@ impl VerdictReason {
     }
 }
 
+/// Whether the chosen model suited the task, apart from the result's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFit {
+    /// A stronger model was needed.
+    TooWeak,
+    /// The model suited the task.
+    Fits,
+    /// A weaker model would have done.
+    StrongerThanNeeded,
+}
+
+impl ModelFit {
+    /// Stable wire and storage spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TooWeak => "too_weak",
+            Self::Fits => "fits",
+            Self::StrongerThanNeeded => "stronger_than_needed",
+        }
+    }
+
+    /// Parses a stored or wire spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "too_weak" => Self::TooWeak,
+            "fits" => Self::Fits,
+            "stronger_than_needed" => Self::StrongerThanNeeded,
+            _ => return None,
+        })
+    }
+}
+
 /// Public `rate` arguments, shared by CLI, MCP and the operator socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +172,9 @@ pub struct RateRequest {
     /// Execution to rate; the default is the latest execution.
     #[serde(default)]
     pub sequence: Option<std::num::NonZeroU32>,
+    /// Judgement of the model choice; omission keeps the stored value.
+    #[serde(default)]
+    pub model_fit: Option<ModelFit>,
 }
 
 /// Decodes an optional reason, keeping unknown spellings as a typed

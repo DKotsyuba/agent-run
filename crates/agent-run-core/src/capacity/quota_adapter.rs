@@ -223,6 +223,76 @@ pub fn admission_candidates_at(
     }
 }
 
+/// [`admission_candidates_at`] for a delegated start, which admits only an
+/// account with usable current Quota pace that does not block it
+/// ([`pace_adapter::delegated_pace`]).
+///
+/// A refusal the ordinary rules already give (exhausted, owner excluded, no
+/// eligible account, cooldown) is returned unchanged: it proves the row cannot
+/// start now. Otherwise, when nothing else is left, the result is
+/// [`QuotaAdmissionError::QuotaUnavailable`] if the ordinary rules would use an
+/// account without usable pace, and [`QuotaAdmissionError::QuotaExhausted`] if
+/// they would use only blocked ones. Also returns the expiry of the relied-on
+/// evidence.
+#[allow(clippy::too_many_arguments)] // The admission inputs without a pin or exclusions.
+pub fn delegated_candidates_at(
+    store: &Store,
+    catalog: &ProviderCatalog,
+    provider: &ProviderId,
+    model: &str,
+    snapshot: Option<&quota_client::Snapshot>,
+    pace: Option<&quota_client::PaceSnapshot>,
+    at: f64,
+) -> Result<(CandidateOutput, Option<f64>)> {
+    // Both rankings read one snapshot: a change between them must not turn one
+    // refusal into the other.
+    let _read = if store.conn.is_autocommit() {
+        Some(store.conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let admit = |hard: &BTreeSet<AccountId>| {
+        admission_candidates_at(
+            store, catalog, provider, model, None, hard, snapshot, pace, at,
+        )
+    };
+    let ordinary = admit(&BTreeSet::new())?;
+    let definition = catalog
+        .provider(provider)
+        .ok_or_else(|| invalid("provider is not configured"))?;
+    let pace_adapter::DelegatedPace {
+        unproven,
+        blocked,
+        until,
+    } = pace_adapter::delegated_pace(pace, definition, model, at);
+    let excluded: BTreeSet<_> = unproven.union(&blocked).cloned().collect();
+    if excluded.is_empty() {
+        return Ok((ordinary, until));
+    }
+    match admit(&excluded) {
+        Ok(output) => Ok((output, until)),
+        Err(Error::QuotaAdmission(_)) => {
+            let usable = &ordinary.candidates.candidates;
+            let only_blocked = !usable
+                .iter()
+                .any(|candidate| unproven.contains(&candidate.account));
+            Err(match usable.first() {
+                Some(candidate) if only_blocked => QuotaAdmissionError::QuotaExhausted {
+                    provider: provider.clone(),
+                    model: model.to_owned(),
+                    account: candidate.account.clone(),
+                },
+                _ => QuotaAdmissionError::QuotaUnavailable {
+                    provider: provider.clone(),
+                    model: model.to_owned(),
+                },
+            }
+            .into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Builds one candidate set from a validated snapshot and current local eligibility.
 ///
 /// `None` means Quota was unavailable; it never means zero or unlimited quota.

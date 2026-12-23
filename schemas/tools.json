@@ -1031,6 +1031,15 @@
           "description": "Stable agent ID returned by start; a historical execution alias is also accepted.",
           "type": "string"
         },
+        "model_fit": {
+          "description": "Optional judgement of the model choice, apart from the verdict on the result. Omission keeps the stored value.",
+          "enum": [
+            "too_weak",
+            "fits",
+            "stronger_than_needed"
+          ],
+          "type": "string"
+        },
         "note": {
           "description": "Optional private note: at most 200 characters, no control characters.",
           "maxLength": 200,

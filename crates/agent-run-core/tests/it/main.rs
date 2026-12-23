@@ -35,6 +35,8 @@ mod commands;
 mod common;
 #[path = "../completion.rs"]
 mod completion;
+#[path = "../delegated_start.rs"]
+mod delegated_start;
 #[path = "../delivery.rs"]
 mod delivery;
 #[path = "../delivery_empty.rs"]

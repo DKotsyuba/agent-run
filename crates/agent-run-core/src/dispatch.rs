@@ -617,6 +617,11 @@ pub async fn call(service: &Service, name: &str, raw: Value) -> Result<Value> {
         "start_batch" => Ok(serde_json::to_value(
             service.start_batch(args(raw)?).await?,
         )?),
+        "tier_rows" => service.tier_rows(args(raw)?).await,
+        "start_selected" => service.start_selected(args(raw)?).await,
+        "selected_start" => service.selected_start(args(raw)?),
+        "model_choices_list" => service.model_choices_list(args(raw)?).await,
+        "selection_examples" => service.selection_examples(args(raw)?).await,
         "batch_receipt" => Ok(serde_json::to_value(
             service.batch_receipt(args(raw)?).await?,
         )?),

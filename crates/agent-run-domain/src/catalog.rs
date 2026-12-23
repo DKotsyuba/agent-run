@@ -1400,6 +1400,14 @@ pub enum QuotaAdmissionError {
         /// Model requested by the caller.
         model: String,
     },
+    /// A delegated start needs current Quota pace for its row and has none.
+    /// Missing evidence is not proof that the row cannot start.
+    QuotaUnavailable {
+        /// Provider of the chosen row.
+        provider: ProviderId,
+        /// Model of the chosen row.
+        model: String,
+    },
 }
 
 impl QuotaAdmissionError {
@@ -1415,6 +1423,7 @@ impl QuotaAdmissionError {
             Self::QuotaExhausted { .. } => "quota_exhausted",
             Self::BindingCooldown { .. } => "binding_cooldown",
             Self::OwnerExcluded { .. } => "owner_excluded",
+            Self::QuotaUnavailable { .. } => "quota_unavailable",
         }
     }
 }
@@ -1467,6 +1476,11 @@ impl fmt::Display for QuotaAdmissionError {
                 formatter,
                 "owner_excluded (provider {provider}, model {model}): provider {provider} is \
                  excluded by the owner in Agent Quota; choose another provider"
+            ),
+            Self::QuotaUnavailable { provider, model } => write!(
+                formatter,
+                "quota_unavailable (provider {provider}, model {model}): no usable current \
+                 Quota pace for this row"
             ),
         }
     }

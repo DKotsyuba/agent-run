@@ -31,6 +31,7 @@ mod provider_connection;
 /// Provider failure report and failure-source attribution.
 pub mod provider_failure;
 pub mod provider_start;
+pub mod selection;
 /// Draft bounded database-only execution status proofs.
 pub mod status;
 /// Protocol types of the single resident SQLite writer.

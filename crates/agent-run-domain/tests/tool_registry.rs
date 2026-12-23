@@ -9,7 +9,7 @@ use serde_json::Value;
 
 /// Tools added after the frozen Python table: the guide read and native
 /// integration and observation reads, pinned separately.
-const ADDITIVE: [&str; 13] = [
+const ADDITIVE: [&str; 18] = [
     "delegation_guide",
     "rate",
     "agent_integration",
@@ -23,6 +23,11 @@ const ADDITIVE: [&str; 13] = [
     "transcript_exact",
     "initial_task",
     "subagents",
+    "tier_rows",
+    "start_selected",
+    "selected_start",
+    "model_choices_list",
+    "selection_examples",
 ];
 
 /// Frozen Python tools removed in 0.32.0 when quota presentation moved to
@@ -74,6 +79,11 @@ fn orchestrator_surface_excludes_socket_only_service_methods() {
         "answer_chunk",
         "transcript_exact",
         "initial_task",
+        "tier_rows",
+        "start_selected",
+        "selected_start",
+        "model_choices_list",
+        "selection_examples",
     ];
     let socket = socket_tools_json();
     for name in service {
@@ -705,6 +715,7 @@ fn annotations_preserve_effect_and_worker_boundaries() {
                 | "cancel"
                 | "steer"
                 | "rate"
+                | "start_selected"
         );
         assert_eq!(hints.read_only_hint, !write, "{}", definition.name);
         assert_eq!(
@@ -716,7 +727,7 @@ fn annotations_preserve_effect_and_worker_boundaries() {
         // Ordinary admissions/controls do not guarantee one identical call has no additional durable effect.
         let unkeyed = matches!(
             definition.name.as_str(),
-            "start" | "resume" | "cancel" | "steer"
+            "start" | "resume" | "cancel" | "steer" | "start_selected"
         );
         assert_eq!(hints.idempotent_hint, !unkeyed, "{}", definition.name);
         let external = matches!(
@@ -728,6 +739,8 @@ fn annotations_preserve_effect_and_worker_boundaries() {
                 | "steer"
                 | "agent_integration"
                 | "status"
+                | "start_selected"
+                | "tier_rows"
         );
         assert_eq!(hints.open_world_hint, external, "{}", definition.name);
         if definition.name == "start_batch" {

@@ -211,12 +211,17 @@ Cross-field rules. Stats rejects a record that breaks one of them with
 
 ### 5.1 Tier
 
+- An agent started with [`start_selected`](delegated-start.md) takes the tier of
+  its stored choice, before any `Tier:` line; the rules below apply to the rest.
 - Apply `(?m)^\s*Tier:\s*([SABCDEF])\s*;` to the first 512 Unicode scalar
   values of the execution's own `agents.task`. The first match wins and the
   match is case-sensitive.
 - When there is no match and `sequence > 1`, the execution inherits the tier
   of execution `sequence − 1` (recursively). Otherwise the tier is null.
-- The task text never leaves Run.
+- Task records never carry the task text. Outside them, `selection_examples`
+  returns past task texts to their owner's local client; agent-mcp sends similar
+  ones to the classifier its owner configured, TypeSafe or OpenAI (approved by the
+  owner on 2026-12-23).
 
 ### 5.2 Timing
 
@@ -508,7 +513,7 @@ An **edit event** is one of:
 **`rate`**
 
 ```json
-{"agent_id": "ag-20261203-000000-aaaaaaaaaa", "verdict": "reject", "reason": "wrong_solution", "note": "≤200 chars", "sequence": 2}
+{"agent_id": "ag-20261203-000000-aaaaaaaaaa", "verdict": "reject", "reason": "wrong_solution", "note": "≤200 chars", "sequence": 2, "model_fit": "fits"}
 ```
 
 | Argument | Meaning |
@@ -518,15 +523,16 @@ An **edit event** is one of:
 | `reason` | `verdict_reason` enum, allowed with either verdict |
 | `note` | at most 200 characters, no control characters. It stays in Run and is never exported. |
 | `sequence` | the execution to rate. The default is the agent's latest execution, which must be terminal. |
+| `model_fit` | `too_weak`, `fits` or `stronger_than_needed`. Judges the choice of model, apart from the verdict. Omission keeps the stored value. Not exported. |
 
-- CLI: `agent-run rate <AGENT_ID> <accept|reject> [--reason R] [--note TEXT] [--sequence N]`.
+- CLI: `agent-run rate <AGENT_ID> <accept|reject> [--reason R] [--note TEXT] [--sequence N] [--model-fit FIT]`.
 - Authorization is the same as `resume` for that agent.
 - Errors: unknown agent, `sequence_not_found`, `not_terminal`, `invalid_reason`,
   `invalid_note`.
 - Result: `{agent_id, sequence, verdict, reason, replaced, rated_at}`, where
   `replaced` is true when an earlier, different verdict was overwritten.
 - `rate` is an idempotent upsert with no request id. Repeating the same
-  verdict, reason and note changes nothing and does not bump the revision. A
+  verdict, reason, note and `model_fit` changes nothing and does not bump the revision. A
   different value replaces the verdict and bumps the revision.
 - Rework is not a verdict. Fix rounds are `resume reason=rework`.
 

@@ -180,6 +180,9 @@ pub struct AdmitProvider {
     pub catalog: ProviderCatalog,
     /// Admission inputs.
     pub inputs: AdmissionSpec,
+    /// Delegated-start facts, absent for a plain start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated: Option<crate::model_choices::Delegated>,
 }
 
 /// One pre-minted independent job and its trusted provider inputs.

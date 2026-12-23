@@ -405,6 +405,18 @@ pub enum Command {
         /// Execution to rate; defaults to the latest execution.
         #[arg(long)]
         sequence: Option<std::num::NonZeroU32>,
+        /// Whether the chosen model suited the task; omission keeps it.
+        #[arg(long, value_parser = ["too_weak", "fits", "stronger_than_needed"])]
+        model_fit: Option<String>,
+    },
+    /// Export the stored model choices of delegated starts as JSONL.
+    Choices {
+        /// Only choices admitted at or after this Unix time.
+        #[arg(long)]
+        since: Option<f64>,
+        /// New file to write (mode 0600, never overwritten); default stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// Task-record export maintenance.
     TaskRecords {
@@ -2028,6 +2040,7 @@ fn client_command(command: &Command) -> bool {
             | Command::Restart(_)
             | Command::Resume(_)
             | Command::Rate { .. }
+            | Command::Choices { .. }
             | Command::TaskRecords { .. }
             | Command::Capabilities { .. }
             | Command::AnswerChunk { .. }
@@ -3128,6 +3141,7 @@ async fn run_client_command(
             reason,
             note,
             sequence,
+            model_fit,
         } => {
             let mut arguments = json!({"agent_id":agent_id,"verdict":verdict});
             if let Some(reason) = reason {
@@ -3139,7 +3153,49 @@ async fn run_client_command(
             if let Some(sequence) = sequence {
                 arguments["sequence"] = json!(sequence);
             }
+            if let Some(model_fit) = model_fit {
+                arguments["model_fit"] = json!(model_fit);
+            }
             (output)(&broker.call("rate", arguments).await?)?;
+        }
+        Command::Choices {
+            since,
+            output: path,
+        } => {
+            let mut file = path
+                .map(|path| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                })
+                .transpose()?;
+            let mut after = Value::Null;
+            loop {
+                let page = broker
+                    .call(
+                        "model_choices_list",
+                        json!({"since":since,"after":after,"limit":100}),
+                    )
+                    .await?;
+                let choices = page["choices"]
+                    .as_array()
+                    .ok_or_else(|| Error::Runtime("invalid model choices page".into()))?;
+                for choice in choices {
+                    match &mut file {
+                        Some(file) => writeln!(file, "{}", serde_json::to_string(choice)?)?,
+                        None => (output)(choice)?,
+                    }
+                }
+                after = page["next"].clone();
+                if after.is_null() {
+                    break;
+                }
+            }
+            if let Some(mut file) = file {
+                file.flush()?;
+            }
         }
         Command::TaskRecords {
             command: TaskRecordsCommand::Reexport { since },

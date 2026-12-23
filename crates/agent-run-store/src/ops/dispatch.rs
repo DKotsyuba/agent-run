@@ -726,9 +726,12 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
                 replayed: !created,
             })
         }
-        L::AdmitProvider(op) => {
-            out(store.admit_provider_lineage(&op.catalog, &inputs(&op.inputs), None)?)
-        }
+        L::AdmitProvider(op) => out(store.admit_provider_lineage(
+            &op.catalog,
+            &inputs(&op.inputs),
+            None,
+            op.delegated.as_ref(),
+        )?),
         L::AdmitBatch(op) => {
             let jobs = op
                 .jobs
@@ -875,6 +878,7 @@ pub(crate) fn run_local(store: &mut Store, op: LocalOp) -> Result<Value> {
                 preflight_digest: op.preflight_digest.as_deref(),
                 restart_id: op.restart_id,
             }),
+            None,
         )?),
         L::ExpireUnboundDeliveries(op) => {
             out(store.expire_unbound_batch(op.at, Some(EXPIRY_BATCH))?)

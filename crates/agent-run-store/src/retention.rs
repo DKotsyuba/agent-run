@@ -327,6 +327,12 @@ impl StorageProtection {
     }
 }
 
+/// Admission time before which a model choice expires, for the pass whose
+/// history cutoff is `cutoff`.
+fn choice_cutoff(cutoff: f64) -> f64 {
+    cutoff + HISTORY_SECONDS - crate::model_choices::CHOICE_SECONDS
+}
+
 impl Store<'_> {
     /// Removes one bounded portion of expired history at finite Unix time `at`.
     ///
@@ -589,6 +595,7 @@ impl Store<'_> {
                   AND NOT EXISTS (SELECT 1 FROM pool_members m
                                   WHERE m.agent_id=COALESCE(NULLIF(a.root_agent_id,''),a.id)))
              OR EXISTS(SELECT 1 FROM pools p WHERE {releasable})
+             OR EXISTS(SELECT 1 FROM model_choices WHERE admitted_at < ?3)
              OR EXISTS(SELECT 1 FROM capacity_samples WHERE observed_at < ?1)
              OR EXISTS(SELECT 1 FROM capacity_route_snapshots WHERE valid_until < ?1)
              OR EXISTS(SELECT 1 FROM binding_cooldowns WHERE blocked_until < ?1)
@@ -603,7 +610,7 @@ impl Store<'_> {
                 AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.orchestrator_session_id=s.id)
                 AND NOT EXISTS (SELECT 1 FROM pools q WHERE q.orchestrator_session_id=s.id))"
             ),
-            params![cutoff, HISTORY_SESSIONS],
+            params![cutoff, HISTORY_SESSIONS, choice_cutoff(cutoff)],
             |row| row.get(0),
         )?;
         Ok(pending)
@@ -684,6 +691,8 @@ impl Store<'_> {
         // binding is expired explicitly instead of lingering forever. Pools
         // that are not releasable keep every member root stored, below.
         let mut deleted = 0;
+        // Choices expire by their own age, never with their agent.
+        deleted += crate::model_choices::delete_expired(&tx, choice_cutoff(cutoff))?;
         let releasable = pool_releasable();
         tx.execute(
             &format!("INSERT INTO retention_pools SELECT p.id FROM pools p WHERE {releasable} ORDER BY p.id LIMIT 32"),

@@ -558,14 +558,19 @@ fn v2_schema_49_rollback_restores_constraints_with_identical_rows() {
         false,
     );
     assert!(ok, "{applied}");
-    assert_eq!(version(&home.root), 50);
+    assert_eq!(version(&home.root), 51);
     assert!(definition().contains("opencode_message_usage"));
-    assert_eq!(application_rows(&home.root), original_rows);
+    // Schema 51 adds one table, which starts empty; every older row is unchanged.
+    let mut migrated = application_rows(&home.root);
+    migrated.retain(|(name, rows)| name != "model_choices" || !rows.is_empty());
+    assert_eq!(migrated, original_rows);
     let snapshot = applied["snapshot"].as_str().unwrap();
     let manifest: Value =
         serde_json::from_slice(&fs::read(Path::new(snapshot).join("manifest.json")).unwrap())
             .unwrap();
-    assert_eq!(
+    // The digest covers every table, so the new empty one changes it; the row
+    // comparison above proves that no older value changed.
+    assert_ne!(
         manifest["state_content_sha256"],
         applied["record"]["state_content_sha256"]
     );

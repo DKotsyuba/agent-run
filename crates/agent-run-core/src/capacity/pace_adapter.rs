@@ -150,6 +150,78 @@ pub fn owner_excluded_accounts(
         .collect()
 }
 
+/// The accounts of `model` a delegated start must not use, by current pace.
+pub struct DelegatedPace {
+    /// Accounts without usable current pace.
+    pub unproven: BTreeSet<AccountId>,
+    /// Accounts that verified current evidence blocks.
+    pub blocked: BTreeSet<AccountId>,
+    /// Earliest expiry of the evidence of the accounts that have usable pace.
+    pub until: Option<f64>,
+}
+
+/// Splits the accounts of `model` by what current pace proves about them.
+///
+/// Usable means a binding inside its validity window that Quota either scores
+/// (eligible, with a score and governing windows) or blocks on verified
+/// evidence. Everything [`pace_candidates_at`] would treat as unknown or
+/// unverified has no usable pace. A delegated start requires it.
+pub fn delegated_pace(
+    snapshot: Option<&PaceSnapshot>,
+    definition: &ProviderDefinition,
+    model: &str,
+    at: f64,
+) -> DelegatedPace {
+    let offering = definition
+        .models
+        .iter()
+        .find(|offering| offering.id == model);
+    let mut unproven = BTreeSet::new();
+    let mut blocked = BTreeSet::new();
+    let mut until: Option<f64> = None;
+    for bound in &definition.bindings {
+        let account = &bound.account;
+        let proof = snapshot
+            .filter(|snapshot| at >= snapshot.evaluated_at)
+            .zip(offering)
+            .and_then(|(snapshot, offering)| {
+                binding_of(snapshot, account, &definition.id, offering)
+            })
+            .map(|(_, binding)| binding)
+            .filter(|binding| binding.valid_until.is_none_or(|end| at < end))
+            .filter(|binding| match binding.eligibility {
+                PaceEligibility::Eligible => {
+                    binding
+                        .effective_score
+                        .is_some_and(|score| score.is_finite() && score >= 0.0)
+                        && keys_of(account, binding).is_some_and(|keys| keys_len_ok(&keys))
+                }
+                PaceEligibility::Blocked => binding.reserve.as_ref().is_none_or(|reserve| {
+                    reserve.status != quota_client::ReserveStatus::Unverified
+                }),
+                PaceEligibility::Unverified => false,
+            });
+        match proof {
+            Some(binding) => {
+                if binding.eligibility == PaceEligibility::Blocked {
+                    blocked.insert(account.clone());
+                }
+                if let Some(end) = binding.valid_until {
+                    until = Some(until.map_or(end, |previous| previous.min(end)));
+                }
+            }
+            None => {
+                unproven.insert(account.clone());
+            }
+        }
+    }
+    DelegatedPace {
+        unproven,
+        blocked,
+        until,
+    }
+}
+
 /// Whether a Claude subscription's owner reserve applies even when Quota
 /// reports nothing for the binding: a native Claude Code connection.
 fn reserve_applies(definition: &ProviderDefinition, account: &AccountId, model: &str) -> bool {

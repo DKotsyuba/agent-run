@@ -31,6 +31,10 @@ pub enum MachineCode {
     /// The owner excluded the provider in Agent Quota; only the owner lifting
     /// the rule admits it again, never a wait or credits.
     OwnerExcluded,
+    /// A delegated start found no usable current Quota pace for its row.
+    QuotaUnavailable,
+    /// A delegated replay whose execution has left history; nothing starts.
+    RequestExpired,
     /// The caller supplied an invalid public value.
     ValidationError,
     /// A derived path escaped its declared owned root.
@@ -85,6 +89,8 @@ impl MachineCode {
             Self::QuotaExhausted => "quota_exhausted",
             Self::BindingCooldown => "binding_cooldown",
             Self::OwnerExcluded => "owner_excluded",
+            Self::QuotaUnavailable => "quota_unavailable",
+            Self::RequestExpired => "request_expired",
             Self::ValidationError => "ValidationError",
             Self::PathEscapeError => "PathEscapeError",
             Self::AgentNotFound => "AgentNotFound",
@@ -110,13 +116,15 @@ impl MachineCode {
     }
 
     /// Every public machine code, in declaration order.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::SelectionStale,
         Self::SelectionBusy,
         Self::NoEligibleAccount,
         Self::QuotaExhausted,
         Self::BindingCooldown,
         Self::OwnerExcluded,
+        Self::QuotaUnavailable,
+        Self::RequestExpired,
         Self::ValidationError,
         Self::PathEscapeError,
         Self::AgentNotFound,
@@ -244,6 +252,9 @@ pub enum Error {
     /// A durable request identity conflicts with a prior admission.
     #[error("request identity conflicts with a previously admitted request")]
     Conflict,
+    /// A delegated request whose execution left history while its choice is kept.
+    #[error("request_expired: the execution has left history; nothing was started")]
+    RequestExpired,
     /// No active-agent capacity remains.
     #[error("agent capacity is exhausted")]
     Capacity,
@@ -556,6 +567,10 @@ impl Error {
             Self::QuotaAdmission(QuotaAdmissionError::OwnerExcluded { .. }) => {
                 MachineCode::OwnerExcluded
             }
+            Self::QuotaAdmission(QuotaAdmissionError::QuotaUnavailable { .. }) => {
+                MachineCode::QuotaUnavailable
+            }
+            Self::RequestExpired => MachineCode::RequestExpired,
             Self::Validation(_) | Self::Json(_) => MachineCode::ValidationError,
             Self::PathEscape(_) => MachineCode::PathEscapeError,
             Self::NotFound(_) => MachineCode::AgentNotFound,

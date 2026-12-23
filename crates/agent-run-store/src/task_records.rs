@@ -17,7 +17,7 @@ use agent_run_domain::{
     domain::AgentId,
     error::invalid,
     task_record::{
-        METRICS_VERSION, RECORD_VERSION, RateRequest, RateResult, ResumeReason, Verdict,
+        METRICS_VERSION, ModelFit, RECORD_VERSION, RateRequest, RateResult, ResumeReason, Verdict,
         VerdictReason, is_failure_kind, is_label,
     },
 };
@@ -91,6 +91,44 @@ pub fn parse_tier(task: &str) -> Option<char> {
         }
     }
     None
+}
+
+/// Tier of one execution of agent `root` (section 5.1): the stored choice of a
+/// delegated start, else the `Tier:` line of this or the nearest earlier
+/// execution.
+fn lineage_tier(
+    conn: &rusqlite::Connection,
+    root: &str,
+    sequence: u32,
+    task: &str,
+) -> Result<Option<char>> {
+    let chosen: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(selection_json,'$.tier') FROM model_choices WHERE agent_id=?",
+            [root],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(tier) = chosen {
+        return Ok(tier.chars().next());
+    }
+    let mut tier = parse_tier(task);
+    let mut position = sequence;
+    while tier.is_none() && position > 1 {
+        position -= 1;
+        let task: Option<String> = conn
+            .query_row(
+                "SELECT task FROM agents WHERE COALESCE(NULLIF(root_agent_id,''),id)=? AND sequence=?",
+                params![root, position],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match task {
+            Some(task) => tier = parse_tier(&task),
+            None => break,
+        }
+    }
+    Ok(tier)
 }
 
 /// Unix seconds as a decimal nanosecond string (`round(seconds × 10^9)`).
@@ -270,23 +308,7 @@ pub fn project(
     }
     let started_at = row.started_at.map(|at| at.min(finished_at));
 
-    // Tier, inherited from earlier executions of the lineage (section 5.1).
-    let mut tier = parse_tier(&row.task);
-    let mut sequence = row.sequence;
-    while tier.is_none() && sequence > 1 {
-        sequence -= 1;
-        let task: Option<String> = conn
-            .query_row(
-                "SELECT task FROM agents WHERE COALESCE(NULLIF(root_agent_id,''),id)=? AND sequence=?",
-                params![agent_id, sequence],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match task {
-            Some(task) => tier = parse_tier(&task),
-            None => break,
-        }
-    }
+    let tier = lineage_tier(conn, &agent_id, row.sequence, &row.task)?;
 
     // Attempts, account and quota keys.
     let attempts: Vec<(String, Option<String>)> = conn
@@ -677,22 +699,7 @@ pub fn unrated_candidates(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
     for (id, root, model, sequence, task) in rows {
-        let mut tier = parse_tier(&task);
-        let mut position = sequence;
-        while tier.is_none() && position > 1 {
-            position -= 1;
-            let Some(task) = conn
-                .query_row(
-                    "SELECT task FROM agents WHERE COALESCE(NULLIF(root_agent_id,''),id)=? AND sequence=?",
-                    params![root, position],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            else {
-                break;
-            };
-            tier = parse_tier(&task);
-        }
+        let tier = lineage_tier(conn, &root, sequence, &task)?;
         out.push(Unrated {
             execution_id: id.parse()?,
             agent_id: root,
@@ -955,22 +962,29 @@ impl Store<'_> {
                 "not_terminal: execution {sequence} of agent {root} is {status}"
             )));
         }
-        let previous: Option<(String, Option<String>, Option<String>, f64)> = tx
+        let previous = tx
             .query_row(
-                "SELECT verdict,reason,note FROM agent_verdicts WHERE execution_id=?",
+                "SELECT verdict,reason,note,model_fit FROM agent_verdicts WHERE execution_id=?",
                 [execution.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, 0.0)),
+                |r| {
+                    Ok(StoredRating {
+                        verdict: r.get(0)?,
+                        reason: r.get(1)?,
+                        note: r.get(2)?,
+                        model_fit: r.get(3)?,
+                    })
+                },
             )
             .optional()?;
         let reason = request.reason.map(VerdictReason::as_str);
         let note = request.note.as_deref();
-        let same = previous
-            .as_ref()
-            .is_some_and(|(verdict, stored_reason, stored_note, _)| {
-                verdict == request.verdict.as_str()
-                    && stored_reason.as_deref() == reason
-                    && stored_note.as_deref() == note
-            });
+        let model_fit = request.model_fit.map(ModelFit::as_str);
+        let same = previous.as_ref().is_some_and(|stored| {
+            stored.verdict == request.verdict.as_str()
+                && stored.reason.as_deref() == reason
+                && stored.note.as_deref() == note
+                && model_fit.is_none_or(|fit| stored.model_fit.as_deref() == Some(fit))
+        });
         let rated_at = if same {
             tx.query_row(
                 "SELECT at FROM agent_verdicts WHERE execution_id=?",
@@ -979,9 +993,29 @@ impl Store<'_> {
             )?
         } else {
             tx.execute(
-                "INSERT INTO agent_verdicts(execution_id,verdict,reason,note,at) VALUES(?1,?2,?3,?4,?5) \
-                 ON CONFLICT(execution_id) DO UPDATE SET verdict=?2,reason=?3,note=?4,at=?5",
-                params![execution, request.verdict.as_str(), reason, note, at],
+                "INSERT INTO agent_verdicts(execution_id,verdict,reason,note,at,model_fit) \
+                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(execution_id) DO UPDATE SET \
+                 verdict=?2,reason=?3,note=?4,at=?5,model_fit=COALESCE(?6,model_fit)",
+                params![
+                    execution,
+                    request.verdict.as_str(),
+                    reason,
+                    note,
+                    at,
+                    model_fit
+                ],
+            )?;
+            // The agent's choice, if it has one, keeps the latest rating.
+            tx.execute(
+                "UPDATE model_choices SET verdict=?2,reason=?3,rated_at=?4,\
+                 model_fit=COALESCE(?5,model_fit) WHERE agent_id=?1",
+                params![
+                    root.as_str(),
+                    request.verdict.as_str(),
+                    reason,
+                    at,
+                    model_fit
+                ],
             )?;
             at
         };
@@ -995,6 +1029,14 @@ impl Store<'_> {
             rated_at,
         })
     }
+}
+
+/// The stored rating of one execution, compared to detect "nothing changed".
+struct StoredRating {
+    verdict: String,
+    reason: Option<String>,
+    note: Option<String>,
+    model_fit: Option<String>,
 }
 
 /// Parses a stored verdict, for views.

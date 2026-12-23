@@ -4,6 +4,11 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- Add socket-only methods for clients that choose the model themselves: `tier_rows`, `start_selected`, `selected_start`, `model_choices_list` and `selection_examples` ([delegated start](docs/delegated-start.md)). `start`, `start_batch` and `resume` keep their schemas, replay digests and receipts.
+- `rate` accepts an optional `model_fit` (CLI `--model-fit`), and `agent-run choices` exports the stored choices as JSON Lines.
+- Add error codes `quota_unavailable` and `request_expired`.
+- Database schema 51 (table `model_choices`, column `agent_verdicts.model_fit`); run `agent-run config migrate` after upgrading.
+
 ## 0.41.2
 
 - On the `bridge` route a Claude Code worker counts as idle only after it has read every instruction written during its last turn. Claude runs such an instruction as the next turn at once; Run called the worker idle in between, wrote a wait result into the running turn and could end the execution when its confirmation came too late. Without a confirmation the worker counts as idle after 5 seconds. The default `direct` route is unchanged.
