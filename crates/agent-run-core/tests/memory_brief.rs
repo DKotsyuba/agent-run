@@ -160,7 +160,7 @@ const COMPACTING: &str = "IFS= read -r input || exit 0; printf '%s' \"$input\" >
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"session_id\":\"fixture\",\"compact_metadata\":{\"trigger\":\"auto\",\"pre_tokens\":9}}'; \
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"session_id\":\"fixture\",\"compact_metadata\":{\"trigger\":\"auto\",\"pre_tokens\":9}}'; \
         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"fixture\",\"session_id\":\"fixture\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"content\":\"<task-id>bg</task-id>\"}}'; \
-        timeout 2 head -n 1 > steered; \
+        exec 3<&0; head -n 1 <&3 > steered & reader=$!; sleep 2; kill $reader 2>/dev/null; wait $reader 2>/dev/null; \
         printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"fixture\",\"result\":\"done\"}'";
 
 /// A compaction is recorded once, and Run writes nothing after it. A steer to
