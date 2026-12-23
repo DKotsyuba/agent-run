@@ -619,6 +619,11 @@ impl<'a> Pass<'a> {
             .map_err(|_| crate::Error::Runtime("worker address task failed".into()))??;
         Ok(match address {
             Some(address) => Ok(InputTarget { owner, address }),
+            // The owner is read from local files and no address has many causes,
+            // so only Bridge's own answer tells whether it is there.
+            None if self.call(bridge::answers).await?.is_none() => {
+                Err(InputWait::BridgeUnavailable)
+            }
             None => Err(InputWait::WaitingForSession),
         })
     }

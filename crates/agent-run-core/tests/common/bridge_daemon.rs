@@ -26,6 +26,22 @@ fn secret(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+/// Starts the daemon process on the configuration in `state`, appending to its log.
+fn spawn(binaries: &Path, state: &Path) -> Child {
+    let log = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(state.join("daemon.log"))
+        .unwrap();
+    Command::new(binaries.join("bridge-native-daemon"))
+        .arg(state.join("daemon.toml"))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap()
+}
+
 /// One running daemon with a producer and an observer grant for the native
 /// stores `local/<harness>/joint`.
 pub struct Daemon {
@@ -90,14 +106,7 @@ impl Daemon {
             channel = sockets.join("c/c.sock").display(),
         );
         secret(&state.path().join("daemon.toml"), &config);
-        let log = fs::File::create(state.path().join("daemon.log")).unwrap();
-        let child = Command::new(binaries.join("bridge-native-daemon"))
-            .arg(state.path().join("daemon.toml"))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        let child = spawn(&binaries, state.path());
         let daemon = Self {
             child,
             state,
@@ -105,12 +114,33 @@ impl Daemon {
             _generated: generated,
             binaries,
         };
+        daemon.ready();
+        daemon
+    }
+
+    /// Waits until both sockets exist.
+    fn ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !daemon.core().exists() || !daemon.channel().exists() {
-            assert!(Instant::now() < deadline, "no sockets: {}", daemon.log());
+        while !self.core().exists() || !self.channel().exists() {
+            assert!(Instant::now() < deadline, "no sockets: {}", self.log());
             std::thread::sleep(Duration::from_millis(20));
         }
-        daemon
+    }
+
+    /// Stops the daemon process and removes its sockets. Its database,
+    /// credentials and the owner sockets stay for [`Self::restart`].
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for socket in [self.core(), self.channel()] {
+            let _ = fs::remove_file(socket);
+        }
+    }
+
+    /// Starts the stopped daemon again on the same database and sockets.
+    pub fn restart(&mut self) {
+        self.child = spawn(&self.binaries, self.state.path());
+        self.ready();
     }
 
     /// Producer socket.

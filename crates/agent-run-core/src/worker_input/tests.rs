@@ -680,10 +680,9 @@ fn instruction_waits_for_bridge_and_session() {
     let command = hand_over(&mut fixture.store(), &fixture.id, "go on");
     assert_eq!(pass(&fixture), 1);
     assert_eq!(pass(&fixture), 0);
-    assert_eq!(
-        receipt_of(&fixture, command)["waiting"],
-        "waiting_for_session"
-    );
+    let receipt = receipt_of(&fixture, command);
+    assert_eq!(receipt["state"], "pending");
+    assert_eq!(receipt["waiting"], "bridge_unavailable");
     let bridge = Bridge::start(home);
     bridge.with(|state| state.registered = false);
     pass(&fixture);

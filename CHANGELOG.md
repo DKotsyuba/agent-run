@@ -6,6 +6,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 - `hook bridge-pull` no longer answers `too_large` with nothing when a batch's binding confirmations or failures exceed the producer's byte limit: it keeps whole lines and counts the rest.
 - Document the hook configuration that moves Run's chat context and binding feedback to Agent Bridge, what still happens while Bridge is stopped, and where the producer differs from the direct context hook.
+- On the `bridge` route an instruction that was never published while Agent Bridge is down now waits as `bridge_unavailable`. It was reported as `waiting_for_session`, which points at a broken harness hook or plugin.
 
 ## 0.41.2
 

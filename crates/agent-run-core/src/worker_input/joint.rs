@@ -20,6 +20,7 @@ mod bridge_daemon;
 use super::*;
 use crate::{
     integration::tests::{admit, record_native},
+    process_watches::ProcessWatchSampler,
     writer_test_harness::{Harness, block_on, prepare_supervisor},
 };
 use active_host::{HOSTS, Host, plan};
@@ -170,7 +171,7 @@ impl Worker {
     /// dropped as soon as `drive` returns, as when the supervisor dies.
     async fn run<F: Future<Output = ()>>(
         &mut self,
-        daemon: &Daemon,
+        log: PathBuf,
         kill: bool,
         drive: impl FnOnce(Driver) -> F,
     ) -> Option<crate::Result<EngineResult>> {
@@ -183,7 +184,7 @@ impl Worker {
             host: self.host,
             home: root.clone(),
             id: self.id.clone(),
-            log: daemon.state.path().join("daemon.log"),
+            log,
         };
         let service = Service::new(root.clone()).with_writer(self.writer.broker());
         let app_home = root.join("codex-home");
@@ -216,7 +217,9 @@ impl Worker {
         };
         let broker = async {
             let mut broker = InputBroker::default();
+            let mut watches = ProcessWatchSampler::default();
             loop {
+                watches.tick(&service).await.unwrap();
                 broker.tick(&service).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -281,6 +284,39 @@ impl Driver {
         self.store().enqueue(&self.id, "steer", &payload).unwrap()["command_id"]
             .as_i64()
             .unwrap()
+    }
+
+    /// Registers a watched process of an earlier boot, which the broker's own
+    /// sampler then finds gone and reports. Returns the watch id.
+    fn process_gone(&self) -> &'static str {
+        const WATCH: &str = "watch_0123456789abcdef0123456789abcdef";
+        self.store()
+            .conn
+            .execute(
+                "INSERT INTO process_watches (id,origin_attempt_id,delivery_attempt_id,uid,route_digest,pid,\
+                 boot_id,namespace_inode,start_token,started_at_ms,registered_at,next_observation_at,state) \
+                 SELECT ?1,id,id,1000,'route',2,'boot','1','linux:boot:123',1000,1,1,'live' \
+                 FROM attempts WHERE agent_id=?2",
+                [WATCH, self.id.as_str()],
+            )
+            .unwrap();
+        WATCH
+    }
+
+    /// The command that reports `watch`, once the sampler queued it.
+    async fn process_command(&self, watch: &str) -> i64 {
+        let command = || {
+            self.store()
+                .conn
+                .query_row(
+                    "SELECT command_id FROM process_watches WHERE id=?",
+                    [watch],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap()
+        };
+        self.until("a process notice", || command().is_some()).await;
+        command().unwrap()
     }
 
     /// Queues one orchestrator steer.
@@ -431,69 +467,93 @@ impl Driver {
 async fn live_worker(daemon: &Daemon, host: Host) {
     let mut worker = Worker::start(daemon, host).await;
     let result = worker
-        .run(daemon, false, async |driver| {
-            driver.working().await;
-            let during = driver.steer("MARK-during");
-            let row = driver.delivered(during, "MARK-during").await;
-            assert_eq!(row["active"], true, "{}", driver.evidence());
+        .run(
+            daemon.state.path().join("daemon.log"),
+            false,
+            async |driver| {
+                driver.working().await;
+                let during = driver.steer("MARK-during");
+                let row = driver.delivered(during, "MARK-during").await;
+                assert_eq!(row["active"], true, "{}", driver.evidence());
+                // A restart warning is urgent too.
+                let restart = driver.enqueue(json!({"text":"MARK-restart","input_kind":"restart"}));
+                let row = driver.delivered(restart, "MARK-restart").await;
+                assert_eq!(row["active"], true, "{}", driver.evidence());
 
-            // Two instructions of one kind and one of another wait for idle.
-            let wait = driver
-                .enqueue(json!({"text":"MARK-wait","native_completion":true,"input_kind":"wait"}));
-            let jobs = ["MARK-job-one", "MARK-job-two"].map(|text| {
-                (
-                    driver.enqueue(json!({"text":text,"native_completion":true})),
-                    text,
-                )
-            });
-            driver.held(wait, "MARK-wait").await;
-            driver.go_idle().await;
-            driver.delivered(wait, "MARK-wait").await;
-            driver.go_idle().await;
-            for (command, marker) in jobs {
-                let row = driver.delivered(command, marker).await;
-                // No two instructions share one message.
+                // A process exit, two instructions of one kind and one of another wait for idle.
+                let wait = driver.enqueue(
+                    json!({"text":"MARK-wait","native_completion":true,"input_kind":"wait"}),
+                );
+                let jobs = ["MARK-job-one", "MARK-job-two"].map(|text| {
+                    (
+                        driver.enqueue(json!({"text":text,"native_completion":true})),
+                        text,
+                    )
+                });
+                // Only the Codex loop has process watches.
+                let watched = if driver.host == Host::Codex {
+                    let watch = driver.process_gone();
+                    Some((driver.process_command(watch).await, watch))
+                } else {
+                    None
+                };
+                driver.held(wait, "MARK-wait").await;
+                if let Some((process, watch)) = watched {
+                    driver.held(process, watch).await;
+                }
+                driver.go_idle().await;
+                driver.delivered(wait, "MARK-wait").await;
+                driver.go_idle().await;
+                for (command, marker) in jobs {
+                    let row = driver.delivered(command, marker).await;
+                    // No two instructions share one message.
+                    assert_eq!(
+                        row["text"].as_str().unwrap().matches("MARK-").count(),
+                        1,
+                        "{}",
+                        driver.evidence()
+                    );
+                    driver.go_idle().await;
+                }
+
+                if let Some((process, watch)) = watched {
+                    driver.delivered(process, watch).await;
+                    driver.go_idle().await;
+                }
+
+                let idle = driver.steer("MARK-idle");
+                let row = driver.delivered(idle, "MARK-idle").await;
+                assert_eq!(row["active"], false, "{}", driver.evidence());
+
+                // A turn is running again; the steer races its end.
+                if driver.host == Host::Codex {
+                    // The engine refuses the input because no turn takes it any more.
+                    fs::write(driver.home.join("fault"), "boundary").unwrap();
+                    let boundary = driver.steer("MARK-boundary");
+                    driver.held(boundary, "MARK-boundary").await;
+                    driver.go_idle().await;
+                    fs::remove_file(driver.home.join("fault")).unwrap();
+                    driver.delivered(boundary, "MARK-boundary").await;
+                } else {
+                    let boundary = driver.steer("MARK-boundary");
+                    fs::write(driver.home.join("end"), "").unwrap();
+                    driver.delivered(boundary, "MARK-boundary").await;
+                }
+
+                driver.publish(during, None).unwrap();
+                tokio::time::sleep(QUIET).await;
                 assert_eq!(
-                    row["text"].as_str().unwrap().matches("MARK-").count(),
+                    driver.taken("MARK-during").len(),
                     1,
                     "{}",
                     driver.evidence()
                 );
-                driver.go_idle().await;
-            }
-
-            let idle = driver.steer("MARK-idle");
-            let row = driver.delivered(idle, "MARK-idle").await;
-            assert_eq!(row["active"], false, "{}", driver.evidence());
-
-            // A turn is running again; the steer races its end.
-            if driver.host == Host::Codex {
-                // The engine refuses the input because no turn takes it any more.
-                fs::write(driver.home.join("fault"), "boundary").unwrap();
-                let boundary = driver.steer("MARK-boundary");
-                driver.held(boundary, "MARK-boundary").await;
-                driver.go_idle().await;
-                fs::remove_file(driver.home.join("fault")).unwrap();
-                driver.delivered(boundary, "MARK-boundary").await;
-            } else {
-                let boundary = driver.steer("MARK-boundary");
-                fs::write(driver.home.join("end"), "").unwrap();
-                driver.delivered(boundary, "MARK-boundary").await;
-            }
-
-            driver.publish(during, None).unwrap();
-            tokio::time::sleep(QUIET).await;
-            assert_eq!(
-                driver.taken("MARK-during").len(),
-                1,
-                "{}",
-                driver.evidence()
-            );
-            driver
-                .store()
-                .enqueue(&driver.id, "cancel", &json!({}))
-                .unwrap();
-        })
+                driver
+                    .store()
+                    .enqueue(&driver.id, "cancel", &json!({}))
+                    .unwrap();
+            },
+        )
         .await
         .unwrap()
         .unwrap_or_else(|error| panic!("{host:?}: {error}"));
@@ -515,17 +575,21 @@ async fn dead_supervisor(daemon: &Daemon, host: Host) {
     let seen = &mut *taken;
     assert!(
         worker
-            .run(daemon, true, async |driver| {
-                driver.working().await;
-                // The host takes the input and never answers. Claude's receipt
-                // needs no answer, so its result may be stored before the death.
-                fs::write(driver.home.join("fault"), "silent").unwrap();
-                *sent = driver.steer("MARK-death");
-                driver
-                    .until("write", || !driver.taken("MARK-death").is_empty())
-                    .await;
-                *seen = driver.taken("MARK-death");
-            })
+            .run(
+                daemon.state.path().join("daemon.log"),
+                true,
+                async |driver| {
+                    driver.working().await;
+                    // The host takes the input and never answers. Claude's receipt
+                    // needs no answer, so its result may be stored before the death.
+                    fs::write(driver.home.join("fault"), "silent").unwrap();
+                    *sent = driver.steer("MARK-death");
+                    driver
+                        .until("write", || !driver.taken("MARK-death").is_empty())
+                        .await;
+                    *seen = driver.taken("MARK-death");
+                }
+            )
             .await
             .is_none()
     );
@@ -601,6 +665,51 @@ async fn dead_supervisor(daemon: &Daemon, host: Host) {
     worker.stop().await;
 }
 
+/// A `steer` while Bridge is stopped stays pending and unwritten, then the host
+/// takes it once after Bridge returns.
+async fn bridge_down(daemon: &mut Daemon, host: Host) {
+    let mut worker = Worker::start(daemon, host).await;
+    let log = daemon.state.path().join("daemon.log");
+    let result = worker
+        .run(log, false, async |driver| {
+            driver.working().await;
+            daemon.stop();
+            let command = driver.steer("MARK-down");
+            driver
+                .until("the outage", || {
+                    driver.receipt(command)["waiting"] == "bridge_unavailable"
+                })
+                .await;
+            driver.held(command, "MARK-down").await;
+            assert_eq!(
+                driver.receipt(command)["state"],
+                "pending",
+                "{}",
+                driver.evidence()
+            );
+            daemon.restart();
+            // Until the session registers again, the restarted Bridge may ask
+            // only for a write to an idle worker.
+            driver.go_idle().await;
+            driver.delivered(command, "MARK-down").await;
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(driver.taken("MARK-down").len(), 1, "{}", driver.evidence());
+            driver
+                .store()
+                .enqueue(&driver.id, "cancel", &json!({}))
+                .unwrap();
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{host:?}: {error}"));
+    assert_eq!(
+        result.outcome.status,
+        agent_run_domain::domain::Status::Cancelled,
+        "{host:?}"
+    );
+    worker.stop().await;
+}
+
 /// Every harness takes every instruction through a real Bridge exactly once.
 ///
 /// Each scenario has its own daemon: the synthetic hosts all name their session
@@ -614,6 +723,8 @@ fn every_harness_through_a_real_bridge() {
             live_worker(&daemon(), host).await;
             eprintln!("joint: {host:?} dead supervisor");
             dead_supervisor(&daemon(), host).await;
+            eprintln!("joint: {host:?} Bridge stopped");
+            bridge_down(&mut daemon(), host).await;
         }
     });
 }
