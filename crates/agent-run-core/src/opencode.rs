@@ -694,6 +694,45 @@ async fn verify_model(
     .map_err(|_| invalid("OpenCode did not offer the admitted model before the startup deadline"))?
 }
 
+/// Waits until every selected skill is loaded exactly once from its frozen asset.
+///
+/// OpenCode 2.6.6 fills the skill inventory in the background, after the managed
+/// agent is already listed, so an incomplete or foreign entry is read again until
+/// `deadline` and refused only then.
+async fn managed_skills(
+    client: &Client,
+    query: &str,
+    frozen: &[(&str, std::path::PathBuf)],
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            let inventory = client
+                .call_until(Method::GET, &format!("/api/skill{query}"), None, deadline)
+                .await?;
+            let skills = data(&inventory)
+                .as_array()
+                .ok_or_else(|| invalid("OpenCode skill inventory is missing"))?;
+            let loaded = frozen.iter().all(|(id, asset)| {
+                let mut matched = skills.iter().filter(|skill| skill["id"] == *id);
+                matched
+                    .next()
+                    .and_then(|skill| skill["path"].as_str())
+                    .and_then(|path| Path::new(path).canonicalize().ok())
+                    .as_ref()
+                    == Some(asset)
+                    && matched.next().is_none()
+            });
+            if loaded {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| invalid("OpenCode selected skill differs from its frozen asset"))?
+}
+
 /// Waits within the startup allowance for the managed role to be listed.
 /// 2.6.6 loads a location in the background and meanwhile answers its catalog
 /// routes with empty lists, so absence may settle; a missing inventory may not.
@@ -757,39 +796,25 @@ async fn verify_tools(
         ));
     }
     if !plan.role.skills.is_empty() {
-        let inventory = client
-            .call(Method::GET, &format!("/api/skill{query}"), None)
-            .await?;
-        let skills = data(&inventory)
-            .as_array()
-            .ok_or_else(|| invalid("OpenCode skill inventory is missing"))?;
+        let root = plan
+            .launch
+            .environment
+            .get("OPENCODE_CONFIG")
+            .and_then(|path| Path::new(path).parent())
+            .ok_or_else(|| invalid("OpenCode managed skill root is missing"))?
+            .join("skills");
+        let mut frozen = Vec::with_capacity(plan.role.skills.len());
         for selected in &plan.role.skills {
-            let expected = plan
-                .launch
-                .environment
-                .get("OPENCODE_CONFIG")
-                .and_then(|path| Path::new(path).parent())
-                .ok_or_else(|| invalid("OpenCode managed skill root is missing"))?
-                .join("skills")
-                .join(&selected.id)
-                .join("SKILL.md")
-                .canonicalize()?;
-            let matched: Vec<_> = skills
-                .iter()
-                .filter(|skill| skill["id"] == selected.id)
-                .collect();
-            if matched.len() != 1
-                || matched[0]["path"]
-                    .as_str()
-                    .and_then(|path| Path::new(path).canonicalize().ok())
-                    .as_ref()
-                    != Some(&expected)
-            {
-                return Err(invalid(
-                    "OpenCode selected skill differs from its frozen asset",
-                ));
-            }
+            let asset = root.join(&selected.id).join("SKILL.md").canonicalize()?;
+            frozen.push((selected.id.as_str(), asset));
         }
+        managed_skills(
+            client,
+            &query,
+            &frozen,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await?;
     }
     let mut expected: BTreeSet<String> = plan
         .role
@@ -1733,6 +1758,42 @@ mod tests {
         let error = managed_agent(&client, query, deadline()).await.unwrap_err();
         assert!(error.to_string().contains("agent inventory is missing"));
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    /// 2.6.6 lists skills after the managed role: a missing or foreign entry may
+    /// settle, a duplicate or a wrong path that stays is refused.
+    #[tokio::test]
+    async fn managed_skills_wait_for_every_frozen_asset() {
+        let query = "?directory=%2Fwork";
+        let route = "/api/skill?directory=%2Fwork";
+        let root = tempfile::tempdir().unwrap();
+        let asset = root.path().join("SKILL.md");
+        std::fs::write(&asset, "skill").unwrap();
+        let asset = asset.canonicalize().unwrap();
+        let frozen = [("one", asset.clone())];
+        let good = json!({"id":"one","path":asset});
+        let foreign = json!({"id":"one","path":"/elsewhere/SKILL.md"});
+        let (client, server) = scripted_client(vec![
+            (route, 200, json!({"data":[]})),
+            (route, 200, json!({"data":[foreign]})),
+            (route, 200, json!({"data":[{"id":"opencode"}, good]})),
+        ])
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        managed_skills(&client, query, &frozen, deadline)
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap().len(), 3);
+
+        for rows in [json!([]), json!([foreign]), json!([good, good])] {
+            let (client, server) = scripted_client(vec![(route, 200, json!({"data":rows}))]).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+            let error = managed_skills(&client, query, &frozen, deadline)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("differs from its frozen asset"));
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
     }
 
     /// The implicit default is compatible with legacy sessions. An explicit

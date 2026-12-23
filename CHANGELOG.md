@@ -4,6 +4,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- OpenCode launches with many skills start again: OpenCode 2.6.6 lists its skills in the background, after the managed agent, so Run now waits up to 30 seconds for every selected skill. It compared the first, incomplete list and ended the launch as `runtime_contract_rejected` ("OpenCode selected skill differs from its frozen asset"). A duplicate or foreign skill is still refused.
 - `install.sh` no longer keeps its scratch directory or holds its output open when its download watchdog is stopped at an unlucky moment.
 
 ## 0.43.0
