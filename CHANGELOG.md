@@ -4,6 +4,10 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.41.2
+
+- On the `bridge` route a Claude Code worker counts as idle only after it has read every instruction written during its last turn. Claude runs such an instruction as the next turn at once; Run called the worker idle in between, wrote a wait result into the running turn and could end the execution when its confirmation came too late. Without a confirmation the worker counts as idle after 5 seconds. The default `direct` route is unchanged.
+
 ## 0.41.1
 
 - Codex workers start again when process watching is off: the check of the worker tools before the first turn expects the `wait` tool that such workers are served. Before, every explicit-finish Codex launch without `process_observation.watch_enabled` ended as `runtime_contract_rejected`.
