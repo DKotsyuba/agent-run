@@ -4038,6 +4038,17 @@ mod tests {
                 -32603
             );
         }
+        // The attribution of a failed run survives the downgrade.
+        let (_temp, service, id, _) = answer_fixture(&"x".repeat(MAX_FRAME));
+        let mut answer = service.answer(&id).unwrap();
+        answer["status"] = json!("failed");
+        answer["failure_kind"] = json!("worker_partial");
+        answer["failure_source"] = json!("worker");
+        let failed = json!({"jsonrpc":"2.0","id":1,"result":answer});
+        let fitted = fit_response(failed, true, false).unwrap();
+        assert!(fitted["result"]["content"].is_null());
+        assert_eq!(fitted["result"]["failure_kind"], "worker_partial");
+        assert_eq!(fitted["result"]["failure_source"], "worker");
         let (_temp, service, id, _) = answer_fixture("ordinary \"é\"\n");
         let mut ordinary =
             json!({"jsonrpc":"2.0","id":"ordinary","result":service.answer(&id).unwrap()});

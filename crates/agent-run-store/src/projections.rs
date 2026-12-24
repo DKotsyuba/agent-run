@@ -404,6 +404,9 @@ impl Store<'_> {
                 kind: None,
                 media_type: None,
                 proof_version: None,
+                failure_kind: None,
+                failure_source: None,
+                provider_failure: None,
             });
         };
         let bytes = record
@@ -440,6 +443,9 @@ impl Store<'_> {
             kind: Some("agent_answer".to_owned()),
             media_type: Some(verify::MEDIA_TYPE.to_owned()),
             proof_version: Some(proof_version),
+            failure_kind: None,
+            failure_source: None,
+            provider_failure: None,
         })
     }
 

@@ -427,6 +427,15 @@ pub struct AnswerView {
     pub media_type: Option<String>,
     /// Answer proof format version, or `null` when unavailable.
     pub proof_version: Option<u32>,
+    /// Stable failure category of a failed, timed-out or lost execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    /// Who caused the failure: `provider`, `run`, `harness` or `worker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_source: Option<String>,
+    /// Classified provider failure when the provider caused the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<crate::provider_failure::ProviderFailure>,
 }
 
 impl AnswerView {
