@@ -4,6 +4,11 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.44.4
+
+- Finished Claude runs can be resumed again when Claude Code repaired a tool call's input before recording it, for example `path` to `file_path` or a trimmed trailing space. The history check took the repair for a changed call and recorded no seal. It no longer compares the input of repeated calls; the name, the other fields and the seal digest are still checked. Runs that already finished without a seal stay unresumable.
+- A resume refused because the parent has no history seal now names the recorded cause.
+
 ## 0.44.3
 
 - An idle broker no longer scans the whole process table many times a second. After a launch lost before its process was recorded, every one-second pass looked again for the MCP discovery processes of that launch, although they were already confirmed gone. On a server with about 650 processes one such launch cost about a quarter of a CPU core, permanently. The first cleanup is unchanged, and a discovery process recorded later is still cleaned up.

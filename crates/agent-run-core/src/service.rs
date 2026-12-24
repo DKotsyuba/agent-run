@@ -2516,7 +2516,7 @@ impl Service {
                     if message.starts_with("continuation_unavailable:")
                         && message.len() <= 180
                         && message.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || b" _:-.".contains(&byte)
+                            byte.is_ascii_alphanumeric() || b" _:-.,".contains(&byte)
                         }) =>
                 {
                     message.clone()
@@ -3519,9 +3519,15 @@ pub(crate) fn verify_recorded_history(
         .map_err(|_| unavailable("parent attempt state is unreadable"))?;
     let record = &state["native_history"];
     if record.is_null() {
-        return Err(unavailable(
-            "the parent attempt recorded no native history seal",
-        ));
+        // Only the content-free reasons of the history check are repeated.
+        let cause = state["native_history_unavailable"]
+            .as_str()
+            .and_then(|reason| reason.strip_prefix("continuation_unavailable: "))
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default();
+        return Err(unavailable(&format!(
+            "the parent attempt recorded no native history seal{cause}"
+        )));
     }
     let seal: crate::continuity::HistorySeal = serde_json::from_value(record["seal"].clone())
         .map_err(|_| unavailable("the parent's native history seal is malformed"))?;

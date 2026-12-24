@@ -138,13 +138,17 @@ remain refused. See `provider-contract.md` for triggers and proof requirements.
 ## Harness history normalizations
 
 The Claude seal's structural check compares every `api-request-blob` tool
-call with the real transcript record it repeats. Claude Code 2.1.311 and
-2.1.322 replay some calls normalized, which previously prevented any seal
-(`native_history_unavailable`) and made the execution unresumable. Exactly
-two rewrites are accepted: a `Bash` `command` prefixed with
-`cd <cwd> && `, where `<cwd>` is the absolute `cwd` of the real record, and
-an `Edit` input without its recorded default `replace_all: false`. Any other
-directory, quoting, separator, key, value or tool still refuses.
+call with the real transcript record it repeats. The call must already be
+recorded, and its name and every other field must match, except `input` and
+`caller`. The snapshot holds the input as the model wrote it. The record holds
+it after Claude Code repaired it: renamed keys (`path` to `file_path`,
+`file_text` to `content`), decoded `\uXXXX` escapes, trimmed trailing spaces,
+an added `replace_all: false`, a dropped `cd <cwd> &&`. These repairs change
+between Claude Code releases, and comparing them left finished runs without a
+seal, so they could not be resumed. The seal digest still covers the exact
+bytes of both records.
+
+When a run has no seal, the resume refusal names the recorded cause.
 
 Codex `thread/resume` sets `excludeTurns`; otherwise codex-cli returns every
 earlier turn in one reply, which exceeds the engine frame on a long thread.
