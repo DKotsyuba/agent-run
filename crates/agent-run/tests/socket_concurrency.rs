@@ -378,8 +378,12 @@ async fn finished_api_handlers_are_reaped_and_stay_bounded() {
 /// The bound accommodates the one-second long polls in this suite while making
 /// an unresponsive broker fail the test promptly.
 async fn request(path: &Path, value: serde_json::Value) -> serde_json::Value {
+    exchange(UnixStream::connect(path).await.unwrap(), value).await
+}
+
+/// Sends one request over an open connection, with the deadline of [`request`].
+async fn exchange(mut stream: UnixStream, value: serde_json::Value) -> serde_json::Value {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stream = UnixStream::connect(path).await.unwrap();
         frame::write(&mut stream, &value, socket::MAX_FRAME)
             .await
             .unwrap();
@@ -414,10 +418,12 @@ async fn python_sigterm_completes_admitted_requests_and_releases_the_store() {
     let path = temp.path().join("api.sock");
     wait_for_socket(&path).await;
 
-    let first_path = path.clone();
+    // The broker accepts in order: once it answers the ping below, it has
+    // admitted both connections, however late their requests are written.
+    let first_stream = UnixStream::connect(&path).await.unwrap();
     let first = tokio::spawn(async move {
-        request(
-            &first_path,
+        exchange(
+            first_stream,
             json!({
                 "jsonrpc":"2.0",
                 "id":1,
@@ -427,10 +433,10 @@ async fn python_sigterm_completes_admitted_requests_and_releases_the_store() {
         )
         .await
     });
-    let second_path = path.clone();
+    let second_stream = UnixStream::connect(&path).await.unwrap();
     let second = tokio::spawn(async move {
-        request(
-            &second_path,
+        exchange(
+            second_stream,
             json!({
                 "jsonrpc":"2.0",
                 "id":2,

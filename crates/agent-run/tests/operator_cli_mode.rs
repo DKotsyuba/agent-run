@@ -608,6 +608,38 @@ fn operator_agents_follow_preserves_snapshots_and_ctrl_c() {
     fixture.assert_homes_absent();
 }
 
+/// The reply of a failed execution says who failed; its answer stays readable.
+#[test]
+fn operator_answer_returns_a_failed_execution() {
+    let fixture = Fixture::new();
+    let digest = agent_run_platform::fs::sha256(b"abc");
+    let metadata = json!({"answer":{"agent_id":AGENT_ID,"status":"failed",
+        "available":true,"path":"/private/answer.md","size_bytes":3,"sha256":digest,
+        "content":null,"inline_complete":false,"relative_path":"answer.md",
+        "kind":"agent_answer","media_type":agent_run_platform::verify::MEDIA_TYPE,"proof_version":2,
+        "failure_kind":"worker_partial","failure_source":"worker"},
+        "sequence":1,"inline":true,"proof_token":"f".repeat(64)});
+    let chunk = json!({"agent_id":AGENT_ID,"sequence":1,"sha256":digest,"total_bytes":3,
+        "offset_bytes":0,"next_offset":3,"content":"abc","complete":true});
+    let server = serve(&fixture.socket, vec![metadata, chunk]);
+    let output = fixture
+        .operator(None)
+        .args(["answer", AGENT_ID])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["content"], "abc");
+    assert_eq!(answer["failure_kind"], "worker_partial");
+    assert_eq!(answer["failure_source"], "worker");
+    server.join().unwrap();
+}
+
 /// Corrupt page cursors or bytes cannot produce even a partial CLI answer.
 #[test]
 fn operator_answer_rejects_corrupt_pages_before_output() {

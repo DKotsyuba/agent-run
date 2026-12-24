@@ -77,6 +77,15 @@ fn main() {
         );
         std::process::exit(2);
     }
+    // Only Agent Bridge may put text into an agent session; reviewed exceptions
+    // live in bridge-only.allow.
+    let status = Command::new("sh")
+        .arg("scripts/check-bridge-only.sh")
+        .status()
+        .expect("sh must be executable");
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
     // Workspace test-fixtures features exist: default and all-feature Clippy and
     // tests each protect a supported configuration.
     for arguments in [

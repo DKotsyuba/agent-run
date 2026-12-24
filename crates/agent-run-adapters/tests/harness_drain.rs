@@ -87,9 +87,16 @@ async fn continuous_descendant_output_does_not_postpone_escalation() {
             other => panic!("unexpected event: {other:?}"),
         }
     }
-    assert!(matches!(
+    // The kernel closes a killed writer's pipe before it marks the process dead.
+    while !matches!(
         process::observe(Some(child.pid), Some(&child.token), Some(child.birth)),
         ProcessState::Dead | ProcessState::Reused
-    ));
+    ) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the writer survived escalation"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(fixture.0.reap().await, Some(0));
 }
