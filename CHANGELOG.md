@@ -4,6 +4,9 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- `agent-run answer` returns the answer of a failed run again, for example one a worker finished as `partial`. It stopped with `AnswerIntegrityError` ("broker returned invalid answer evidence") because the reply also says why the run failed. An answer of a failed run too large for one socket reply now keeps its metadata too, instead of ending as `response exceeds maximum size`.
+- `cargo xtask check` refuses code that writes text into an agent session without Agent Bridge (`scripts/check-bridge-only.sh`); reviewed exceptions are listed in `bridge-only.allow`.
+
 ## 0.44.1
 
 - A fresh start no longer waits for a disk flush after every file of its new home. On Linux the home is written first and flushed once, concurrently, before its identity is sealed; moving its skills into the shared store works the same way before the layout is committed. With 90 skills on a disk where one flush takes about 9 ms, both steps together take about 1 second instead of about 30. What survives a crash or power loss is unchanged, and so are the files on disk. The first start after a skill changes still publishes that skill to the shared store with a flush per object. macOS is unchanged.

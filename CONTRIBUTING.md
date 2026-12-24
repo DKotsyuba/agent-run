@@ -25,7 +25,7 @@ handoff boundary:
 cargo xtask check
 ```
 
-That command checks formatting, lints with all targets and features, and runs
+That command refuses text delivery that bypasses Agent Bridge, checks formatting, lints with all targets and features, and runs
 the full workspace test suite offline. Before a release-affecting change also run:
 
 ```bash

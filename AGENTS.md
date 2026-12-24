@@ -80,6 +80,10 @@ cargo build --locked --release --package agent-run --bin agent-run
 node --test scripts/check-desktop-transport.cjs
 ```
 
+`cargo xtask check` starts with `scripts/check-bridge-only.sh`, which refuses
+tracked code that writes text into an agent session without Agent Bridge. Add a
+reviewed exception to `bridge-only.allow` with its reason.
+
 `cargo xtask check` requires cargo-nextest: tests run one process per test
 with every failure reported, doctests and the custom-harness `launch_fd6`
 target run under `cargo test`, and test temporaries go to a private tmpfs

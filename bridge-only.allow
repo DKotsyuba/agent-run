@@ -1,0 +1,44 @@
+# Reviewed exceptions of scripts/check-bridge-only.sh: path|literal substring of the line.
+
+# Run starts its own worker: the first turn carries the task it was given.
+crates/agent-run-core/src/codex.rs|.rpc("turn/start", turn_params, Duration::from_secs(30))
+crates/agent-run-core/src/stream.rs|"--input-format"
+crates/agent-run-adapters/src/provider.rs|"--input-format".into(),
+
+# Owner side of the Bridge route: Run writes the exact text of an input that
+# Bridge admitted through the owner socket. The OpenCode route also carries the
+# first task of a run.
+crates/agent-run-core/src/codex.rs|.rpc_exchange_until("turn/start", input, deadline)
+crates/agent-run-core/src/codex.rs|"turn/steer",
+crates/agent-run-core/src/codex.rs|/// Wake an idle thread with turn/start
+crates/agent-run-core/src/opencode.rs|&format!("/api/session/{session}/prompt"),
+
+# Reads native state or events; sends no text.
+crates/agent-run-adapters/src/io.rs|matches!(method, "turn/steer" | "turn/interrupt")
+crates/agent-run-core/src/codex.rs|method == "turn/started"
+crates/agent-run-core/src/codex/subagents.rs|"turn/started"
+crates/agent-run-core/src/opencode.rs|/message?limit=100
+crates/agent-run-core/src/continuity.rs|/// Codex binds the `turn/start` id
+crates/agent-run-core/src/supervisor.rs|/// `turn/start` and `thread/resume` takes none
+
+# Stores a harness's own system message in the transcript.
+crates/agent-run-core/src/persist.rs|prepare_system_message_fragment(
+crates/agent-run-store/src/journal.rs|pub fn prepare_system_message_fragment(
+
+# Answers a permission request; carries no text.
+crates/agent-run-adapters/src/codex.rs|"hookEventName":"PermissionRequest"
+
+# Refuses a plugin setting.
+crates/agent-run-adapters/src/plugins.rs|additionalContextLimit
+
+# The retired `hook context` prints an empty object for old hook files.
+crates/agent-run-core/src/dispatch.rs|// The retired `hook context`
+crates/agent-run/src/cli.rs|retired `hook context`
+crates/agent-run/src/main.rs|/// The retired `hook context`
+
+# Unit test fixtures inside source files.
+crates/agent-run-adapters/src/opencode.rs|"/api/session/ses_one/prompt"
+crates/agent-run-core/src/native_owner.rs|"turn/start",
+crates/agent-run-core/src/opencode.rs|/api/session/ses_one/prompt
+crates/agent-run/src/cli.rs|"agent-run", "hook", "context"
+crates/agent-run/src/cli.rs|let older = serde_json::json!({"hookSpecificOutput"
