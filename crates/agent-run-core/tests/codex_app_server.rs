@@ -1734,11 +1734,12 @@ async fn commands_without_the_bridge_route_are_refused_unwritten() {
     let fixture = common::Home::new();
     let captured = fixture.path.join("captured");
     // The engine reads whatever arrives for a moment after it started the turn.
+    // macOS has no  command, so a background reader is stopped instead.
     let script = r#"n=0; while IFS= read -r line; do n=$((n+1)); case "$n" in
             1) printf '%s\n' '{"id":1,"result":{}}' ;;
             3) printf '%s\n' '{"id":2,"result":{"data":[{"id":"fixture"}]}}' ;;
             4) case "$line" in *'"permissions"'*) printf '%s\n' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","runtimeWorkspaceRoots":["/private/tmp"],"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never","activePermissionProfile":{"id":":read-only"},"threadId":"thread"}}' ;; *) printf '%s\n' '{"id":3,"result":{"model":"fixture","cwd":"/private/tmp","roots":["/private/tmp"],"writableRoots":[],"sandbox":"read-only","approvalPolicy":"never","threadId":"thread"}}' ;; esac ;;
-            5) printf '%s\n' '{"id":4,"result":{"turn":{"id":"turn"}}}'; timeout 2 head -n 1 > CAPTURED; printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}' ;;
+            5) printf '%s\n' '{"id":4,"result":{"turn":{"id":"turn"}}}'; exec 3<&0; head -n 1 <&3 > CAPTURED & reader=$!; sleep 2; kill $reader 2>/dev/null; wait $reader; printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}' ;;
         esac; done"#;
     let mut plan = fake_plan();
     plan.args[1] = script
