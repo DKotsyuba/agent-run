@@ -214,6 +214,68 @@ fn dead_pre_spawn_supervisor_cleans_journaled_mcp_discovery() {
     );
 }
 
+/// Discovery processes confirmed gone are not looked for again while their
+/// attempt stays unprovable; a later discovery observation is still cleaned.
+/// The live child stands in for work a repeated scan would do: it is untouched
+/// while the recorded confirmation is newer than its journal entry.
+#[test]
+fn settled_mcp_discovery_is_not_rescanned_for_an_unprovable_attempt() {
+    use std::os::unix::process::CommandExt;
+    /// Owns and reaps only the finite fixture process, including assertion failures.
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        /// Terminates the exact unreaped child; no PID search or group guessing.
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut command = Command::new("/bin/sleep");
+    command.arg("10").process_group(0);
+    let mut child = Child(command.spawn().unwrap());
+    let mut owned = process::OwnedProcess::capture(child.0.id() as i32);
+    owned.refresh();
+    let journal = serde_json::to_value(owned.snapshot().unwrap()).unwrap();
+    let home = common::Home::new();
+    let mut store = home.store();
+    let id = admitted(&home, &mut store);
+    active(&store, &id, 4248, "fixture:dead:8", 8.0);
+    store.conn.execute("INSERT INTO attempts(id,agent_id,number,state,adapter_state_json,created_at,phase,ownership_active) VALUES('att_settled',?,1,'spawning','{}',?,'spawning',1)",rusqlite::params![id.as_str(),agent_run_core::domain::now()]).unwrap();
+    store.bind_attempt("att_settled");
+    store
+        .event(&id, "mcp_discovery_ownership", &journal)
+        .unwrap();
+    store
+        .event(
+            &id,
+            "attempt_cleanup_unresolved",
+            &serde_json::json!({"reason":"no_process_evidence"}),
+        )
+        .unwrap();
+    reconcile_with(&mut store, 10, |_, _, _| ProcessState::Dead).unwrap();
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "confirmed discovery cleanup is repeated"
+    );
+    store
+        .event(&id, "mcp_discovery_ownership", &journal)
+        .unwrap();
+    reconcile_with(&mut store, 10, |_, _, _| ProcessState::Dead).unwrap();
+    assert!(
+        child.0.try_wait().unwrap().is_some(),
+        "a later discovery observation is still cleaned"
+    );
+    let owned: i64 = store
+        .conn
+        .query_row(
+            "SELECT ownership_active FROM attempts WHERE id='att_settled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owned, 1, "the unprovable attempt keeps its reservation");
+}
+
 /// A missing group does not prove that an attempt already claiming spawn left
 /// no child; reconciliation records loss but retains its ownership reservation.
 #[test]

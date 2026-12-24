@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- An idle broker no longer scans the whole process table many times a second. After a launch lost before its process was recorded, every one-second pass looked again for the MCP discovery processes of that launch, although they were already confirmed gone. On a server with about 650 processes one such launch cost about a quarter of a CPU core, permanently. The first cleanup is unchanged, and a discovery process recorded later is still cleaned up.
+
 ## 0.44.2
 
 - `agent-run answer` returns the answer of a failed run again, for example one a worker finished as `partial`. It stopped with `AnswerIntegrityError` ("broker returned invalid answer evidence") because the reply also says why the run failed. An answer of a failed run too large for one socket reply now keeps its metadata too, instead of ending as `response exceeds maximum size`.
