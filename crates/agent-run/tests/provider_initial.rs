@@ -3678,6 +3678,13 @@ async fn provider_resume_continues_the_proven_native_session() {
         refused.contains("recorded no native history seal"),
         "{refused}"
     );
+    // The refusal names why the seal is missing.
+    set_state(r#"{"native_history_unavailable":"continuation_unavailable: fixture cause"}"#);
+    let refused = resume("resume-1").await.unwrap_err().to_string();
+    assert!(
+        refused.contains("recorded no native history seal: fixture cause"),
+        "{refused}"
+    );
     set_state(&recorded);
     assert_eq!(children(), 0, "a refusal admits nothing");
 

@@ -208,11 +208,23 @@ where
 /// Grace between SIGTERM and SIGKILL when recovering an orphaned attempt.
 const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Whether an earlier pass already confirmed every journaled discovery process gone.
+///
+/// Reconciliation records `attempt_cleanup_unresolved` only after that
+/// confirmation, so such an event with no later discovery observation is the
+/// durable proof. An attempt whose own process stays unprovable is examined on
+/// every one-second pass; without this check each pass would scan the whole
+/// process table several times per journaled discovery root, forever.
+const DISCOVERY_SETTLED_SQL: &str = "SELECT COALESCE(\
+     (SELECT MAX(seq) FROM events WHERE agent_id=(SELECT agent_id FROM attempts WHERE id=?1) AND attempt_id=?1 AND kind='attempt_cleanup_unresolved')\
+     >(SELECT COALESCE(MAX(seq),0) FROM events WHERE agent_id=(SELECT agent_id FROM attempts WHERE id=?1) AND attempt_id=?1 AND kind='mcp_discovery_ownership'),0)";
+
 /// Recovers a terminal attempt's temporary MCP discovery processes from journaled
 /// identities before releasing its reservation. The owning supervisor may also call
 /// this after discovery stops. Never call it concurrently with a live discovery.
 /// Root-bearing deltas are merged by immutable identity, including old full snapshots.
 /// Earlier escaped descendants must survive a later batch that mentions only the root.
+/// Returns at once, without a process scan, when [`DISCOVERY_SETTLED_SQL`] holds.
 pub(crate) fn cleanup_mcp_discovery(store: &Store, attempt: &str) -> Result<bool> {
     /// Union of all durable observations for one discovery child; metadata grants no new ownership.
     struct Root {
@@ -222,6 +234,12 @@ pub(crate) fn cleanup_mcp_discovery(store: &Store, attempt: &str) -> Result<bool
         members: std::collections::BTreeMap<(i32, String), process::Identity>,
         /// Whether at least one observation established a live root.
         observed: bool,
+    }
+    if store
+        .conn
+        .query_row(DISCOVERY_SETTLED_SQL, [attempt], |row| row.get(0))?
+    {
+        return Ok(true);
     }
     let mut query = store.conn.prepare("SELECT data_json FROM events WHERE agent_id=(SELECT agent_id FROM attempts WHERE id=?1) AND attempt_id=?1 AND kind='mcp_discovery_ownership' ORDER BY seq")?;
     let rows = query.query_map([attempt], |row| row.get::<_, String>(0))?;
