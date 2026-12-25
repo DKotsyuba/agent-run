@@ -546,7 +546,7 @@ mod tests {
                 run_attempt: 1,
             }),
             target: delivery::MAC_TARGET.into(),
-            toolchain: "1.98.1".into(),
+            toolchain: "1.101.0".into(),
             standard_version: "fixture".into(),
             devkit_version: "fixture".into(),
             baseline: "fixture".into(),

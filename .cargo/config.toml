@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --locked --package xtask --"
+
+# Do not resolve to releases younger than a week, unless already locked.
+[registry]
+global-min-publish-age = "7 days"

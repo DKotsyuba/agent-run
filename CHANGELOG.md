@@ -4,6 +4,10 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+- Rust 1.101.0 builds and checks the project. New dependency releases are resolved
+  only after they are a week old. Unused dependencies fail the lint check. Release
+  binaries no longer contain build machine paths.
+
 ## 0.44.4
 
 - Finished Claude runs can be resumed again when Claude Code repaired a tool call's input before recording it, for example `path` to `file_path` or a trimmed trailing space. The history check took the repair for a changed call and recorded no seal. It no longer compares the input of repeated calls; the name, the other fields and the seal digest are still checked. Runs that already finished without a seal stay unresumable.

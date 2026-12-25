@@ -1091,7 +1091,7 @@ mod tests {
                 run_attempt: 2,
             }),
             target: "aarch64-apple-darwin".into(),
-            toolchain: "1.98.1".into(),
+            toolchain: "1.101.0".into(),
             standard_version: "1.0.0-rc.2".into(),
             devkit_version: "0.2.0".into(),
             baseline: "rust-macos-2026-09-candidate1".into(),
@@ -1187,7 +1187,7 @@ mod tests {
         };
         let value = serde_json::to_value(evidence).unwrap();
         assert!(value["identity"]["workflow"].is_null());
-        assert_eq!(value["identity"]["toolchain"], "1.98.1");
+        assert_eq!(value["identity"]["toolchain"], "1.101.0");
         assert_eq!(value["qualified_hosts"], serde_json::json!([]));
         let mut bad = manifest;
         bad.workflow.run_attempt = 0;
