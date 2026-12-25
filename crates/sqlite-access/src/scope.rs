@@ -26,7 +26,7 @@ impl<'connection> WriteScope<'connection> {
             None
         } else {
             let id = NEXT_SCOPE
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
             let name = format!("sqlite_access_{id}");
             connection.execute_batch(&format!("SAVEPOINT {name}"))?;

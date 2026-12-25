@@ -57,7 +57,7 @@ impl Fixture {
         fs::write(root.join("family.toml"),"standard_version = \"1.0.0-rc.2\"\ndevkit_version = \"0.2.1\"\nbaseline = \"fixture-baseline\"\n[release]\nenabled = true\ntrust_profile = \"github-attestation\"\n[compatibility]\nqualified_targets = [\"aarch64-apple-darwin\"]\n").unwrap();
         fs::write(
             root.join("rust-toolchain.toml"),
-            "[toolchain]\nchannel = \"1.98.1\"\n",
+            "[toolchain]\nchannel = \"1.101.0\"\n",
         )
         .unwrap();
         fs::write(
@@ -108,7 +108,7 @@ impl Fixture {
             commit: "a".repeat(40),
             workflow: Some(workflow.clone()),
             target: "aarch64-apple-darwin".into(),
-            toolchain: "1.98.1".into(),
+            toolchain: "1.101.0".into(),
             standard_version: "1.0.0-rc.2".into(),
             devkit_version: "0.2.1".into(),
             baseline: "fixture-baseline".into(),

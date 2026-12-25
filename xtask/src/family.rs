@@ -534,7 +534,7 @@ mod tests {
     edition = "2024"
     publish = false
     license = "MIT"
-    rust-version = "1.98.1"
+    rust-version = "1.101.0"
     [workspace.dependencies]
     rmcp = {version = "=3.4.0"}
     [workspace.lints.rust]
@@ -561,7 +561,7 @@ mod tests {
         adopted(
             root,
             "rust-toolchain.toml",
-            "[toolchain]\nchannel = '1.98.1'\ncomponents = ['rustfmt', 'clippy']\n",
+            "[toolchain]\nchannel = '1.101.0'\ncomponents = ['rustfmt', 'clippy']\n",
         );
         adopted(
             root,
@@ -593,7 +593,7 @@ mod tests {
                 "workspace = true",
                 "workspace = false",
             ),
-            ("rust-toolchain.toml", "1.98.1", "stable"),
+            ("rust-toolchain.toml", "1.101.0", "stable"),
             ("Cargo.lock", "3.4.0", "3.3.0"),
             (
                 ".github/workflows/ci.yml",

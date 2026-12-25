@@ -8,17 +8,17 @@
 //! - Codex: the harness keeps the capability because its MCP children receive
 //!   only the explicitly forwarded `env_vars`; the generated
 //!   `shell_environment_policy.exclude` removes every `AGENT_RUN_*` name from
-//!   tool shells ([`CODEX_SHELL_EXCLUDE`](crate::worker_scope::CODEX_SHELL_EXCLUDE)).
+//!   tool shells ([`CODEX_SHELL_EXCLUDE`]).
 //! - Claude: Claude Code passes its whole environment to Bash and every other
 //!   child, so
-//!   [`scope_claude_worker_mcp`](crate::worker_scope::scope_claude_worker_mcp)
+//!   [`scope_claude_worker_mcp`]
 //!   removes the capability from the harness environment and writes it only
 //!   into the worker MCP entry of a private per-attempt copy of the sealed
 //!   `--mcp-config`.
 //! - OpenCode: `serve` passes its whole environment to every local MCP server
 //!   and to its native shell tool, and its per-server `environment` setting
 //!   can override but never remove an inherited name. So
-//!   [`scope_opencode_worker_mcp`](crate::worker_scope::scope_opencode_worker_mcp)
+//!   [`scope_opencode_worker_mcp`]
 //!   removes every private name from the `serve` environment and writes the
 //!   worker variables only into a private per-attempt context file that the
 //!   rendered worker MCP command (`_worker-mcp --context-file <path>`) reads.
