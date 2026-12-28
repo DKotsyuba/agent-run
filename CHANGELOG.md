@@ -4,6 +4,8 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## Unreleased
 
+## 0.44.5
+
 - Finished runs of Claude Code workers keep their token usage and cost. After an accepted finish Run waited 2 seconds for Claude's final result, the only place that reports usage; Opus and Sonnet usually need longer to write their closing reply, so most of their runs, and DeepSeek runs through Claude Code, were recorded without usage. Run now waits up to 15 seconds and still ends the run as soon as the result arrives. Runs already recorded without usage stay that way.
 - Rust 1.101.0 builds and checks the project. New dependency releases are resolved
   only after they are a week old. Unused dependencies fail the lint check. Release
