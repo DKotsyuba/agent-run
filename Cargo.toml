@@ -25,7 +25,7 @@ publish = false
 bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "901460838842fd0daa569f0d5c1063454f8431b5" }
 # Stack-wide naming rule (adjective + noun from a stable ID); see docs/api.md.
 agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "e9363cfea62b7930267d64bd30245969fb9a88d7" } # tag names-v0.1.0
-jsonschema = { version = "=0.33.0", default-features = false }
+jsonschema = { version = "=0.61.2", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 curve25519-dalek = { version = "=5.1.0", default-features = false }
