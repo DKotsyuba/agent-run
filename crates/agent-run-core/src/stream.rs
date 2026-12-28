@@ -263,6 +263,11 @@ struct ResultInputs {
 /// replays it as soon as the next turn starts; without a replay the worker is idle.
 const UNREAD_INPUT_SECONDS: u64 = 5;
 
+/// Longest wait for the native result after an accepted finish. Claude first writes
+/// a closing reply and only then reports the run's usage; measured replies of the
+/// larger models take up to about 5.5 s. The run ends as soon as the result arrives.
+const FINISH_USAGE_WAIT: Duration = Duration::from_secs(15);
+
 /// Recognize the native replay of the exact continuation submitted to Claude.
 fn is_resume_ack(frame: &Value, session: &str, input_id: &str) -> bool {
     frame.get("type").and_then(Value::as_str) == Some("user")
@@ -1339,7 +1344,7 @@ async fn run_inner(
                 closing_at = Some(tokio::time::Instant::now());
                 process.input.take();
             }
-            if closing_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            if closing_at.is_some_and(|at| at.elapsed() >= FINISH_USAGE_WAIT) {
                 if store.bound_attempt().is_some()
                     && let Some(root_context) = root_context.as_mut()
                     && let Some(sample) = root_context.flush(crate::domain::now())

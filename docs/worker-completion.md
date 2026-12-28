@@ -107,7 +107,9 @@ Without a pending producer, the run also remains idle. The runtime sends no
 inferred nudge or repeated question; only an admitted event starts another turn.
 
 After a receipt, a short native closing grace collects the final turn/usage when
-available, then normal birth-verified cleanup settles owned processes. This is
+available: up to 15 seconds for Claude Code, which reports usage only after its
+closing reply, and 2 seconds for Codex. It ends early once the final turn is
+observed, then normal birth-verified cleanup settles owned processes. This is
 an IPC/cleanup bound after declared completion, never an agent lifetime timeout.
 If final usage cannot be observed, it stays unknown instead of reporting an
 earlier partial turn as complete billing. A broker restart does not replace a

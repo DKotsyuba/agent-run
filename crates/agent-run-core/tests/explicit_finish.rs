@@ -186,13 +186,15 @@ sleep 1
     process.reap().await;
 }
 
-/// At a verified finish, EOF and grace expiry retain a pending message.
+/// At a verified finish, EOF and grace expiry retain a pending message. A native
+/// result that takes a few seconds, as larger models do, still supplies usage.
 #[tokio::test]
 async fn explicit_finish_persists_root_context_once_with_or_without_native_result() {
     for (ending, native_result) in [
         ("", false),
-        ("sleep 8", false),
+        ("sleep 40", false),
         ("printf '%s\n' \"$1\"", true),
+        ("sleep 4; printf '%s\n' \"$1\"", true),
     ] {
         let home = common::Home::new();
         let mut req = home.request();
@@ -253,7 +255,7 @@ printf '{{"type":"user","session_id":"s","message":{{"role":"user","content":[{{
                 .unwrap();
             std::fs::write(home.path.join("receipt"), format!("{}\n", receipt.sha256)).unwrap();
         };
-        let result = tokio::time::timeout(Duration::from_secs(6), async {
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
             let (result, ()) = tokio::join!(
                 stream::run(&mut process, &mut persist, &row, &row, Some("initial\n")),
                 driver,
